@@ -423,3 +423,87 @@ fn incompatible_jobs_keep_their_errors_edits_and_outputs_across_entry_points() {
         assert_eq!(fs::read(&f.output).unwrap(), original);
     }
 }
+
+#[test]
+fn simultaneous_cli_edits_survive_in_the_same_epub_and_report() {
+    use std::{io::Read, sync::Barrier};
+    let f = Fixture::new();
+    let rows = f.store.segment_records(&f.job_id).unwrap();
+    assert_eq!(rows.len(), 2);
+    let start = Barrier::new(rows.len());
+    std::thread::scope(|scope| {
+        for (index, row) in rows.iter().enumerate() {
+            let mut cmd = f.command();
+            let start = &start;
+            let changes = f.store.load_block_translations(&f.job_id).unwrap().into_iter()
+                .filter(|block| block.segment_id == row.id)
+                .map(|block| serde_json::json!({"block_id": block.block_id, "text": format!("Revised passage {index}")}))
+                .collect::<Vec<_>>();
+            let path = f.dir.path().join(format!("edit-{index}.json"));
+            fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({"blocks": changes})).unwrap(),
+            )
+            .unwrap();
+            cmd.args(["correct", &f.job_id, "--segment", &row.id, "--from-file"])
+                .arg(path);
+            scope.spawn(move || {
+                start.wait();
+                cmd.assert().success();
+            });
+        }
+    });
+    let mut zip = zip::ZipArchive::new(fs::File::open(&f.output).unwrap()).unwrap();
+    let mut contents = String::new();
+    for file in ["content.opf", "chapter.xhtml"] {
+        zip.by_name(file)
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+    }
+    for i in 0..rows.len() {
+        assert!(
+            contents.contains(&format!("Revised passage {i}")),
+            "{contents}"
+        );
+    }
+    let report: Value =
+        serde_json::from_slice(&fs::read(f.dir.path().join("translated.report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["corrected_segments"], 2);
+}
+
+#[test]
+fn a_stopped_job_keeps_draft_edits_until_resume() {
+    let f = Fixture::new();
+    let segment = f.store.segment_records(&f.job_id).unwrap().remove(0).id;
+    let original = fs::read(&f.output).unwrap();
+    f.store.mark_job_stopped(&f.job_id).unwrap();
+    f.command()
+        .args([
+            "correct",
+            &f.job_id,
+            "--segment",
+            &segment,
+            "--text",
+            "Draft title",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Draft correction saved"));
+    assert_eq!(
+        f.store.get_job(&f.job_id).unwrap().unwrap().status,
+        "stopped"
+    );
+    assert!(
+        f.store
+            .translation_is_human_corrected(&f.job_id, &segment)
+            .unwrap()
+    );
+    assert_eq!(fs::read(&f.output).unwrap(), original);
+    f.command()
+        .args(["resume", &f.job_id, "--ui", "quiet"])
+        .assert()
+        .success();
+    assert_ne!(fs::read(&f.output).unwrap(), original);
+}

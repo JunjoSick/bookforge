@@ -147,6 +147,7 @@ where
         return Ok(());
     }
 
+    let _publication = crate::commands::output::lock_job(store, &job.id)?;
     loop {
         if !wait_for_finalize_stage_control(&mut control_poller, &pause_signal).await? {
             print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));

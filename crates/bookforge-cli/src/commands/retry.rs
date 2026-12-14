@@ -63,6 +63,7 @@ pub enum RetryScope {
 
 pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()> {
     let store = JobStore::open_default()?;
+    let publication = super::output::lock_job(&store, &args.job_id)?;
     let Some(job) = store.get_job(&args.job_id)? else {
         anyhow::bail!("job '{}' was not found", args.job_id);
     };
@@ -133,6 +134,7 @@ pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()>
         return Ok(());
     }
 
+    drop(publication);
     let reporter = ProgressReporter::spawn_with_options(
         args.ui.unwrap_or(UiMode::Auto),
         None,

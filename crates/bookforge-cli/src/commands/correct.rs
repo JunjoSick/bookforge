@@ -65,6 +65,7 @@ pub(crate) struct CorrectionOutcome {
     pub corrected_blocks: usize,
     pub output_path: String,
     pub job_status: String,
+    pub published: bool,
 }
 
 pub async fn run(args: CorrectArgs) -> Result<()> {
@@ -86,7 +87,11 @@ pub async fn run(args: CorrectArgs) -> Result<()> {
         "Corrected {} block(s) in segment {}",
         outcome.corrected_blocks, outcome.segment_id
     );
-    println!("Output: {}", outcome.output_path);
+    if outcome.published {
+        println!("Output: {}", outcome.output_path);
+    } else {
+        println!("Draft correction saved. Resume the job to publish the updated EPUB.");
+    }
     println!("Job status: {}", outcome.job_status);
     Ok(())
 }
@@ -97,6 +102,7 @@ pub(crate) fn correct_job_segment(
     segment_id: &str,
     payload: CorrectionPayload,
 ) -> Result<CorrectionOutcome> {
+    let _publication = super::output::lock_job(store, job_id)?;
     let job = store
         .get_job(job_id)?
         .ok_or_else(|| anyhow::anyhow!("job '{job_id}' was not found"))?;
@@ -104,13 +110,6 @@ pub(crate) fn correct_job_segment(
         .load_job_config_snapshot(job_id)?
         .ok_or_else(|| anyhow::anyhow!("job '{job_id}' has no run configuration snapshot"))?;
     let input = resolve_job_input(&job, &snapshot)?;
-    super::output::preflight_saved_job(
-        store,
-        &job,
-        &snapshot,
-        &job.output_path,
-        job.events_path.as_deref(),
-    )?;
     let book = bookforge_epub::read_epub(&input)?;
     let segments = build_segments(&book, &snapshot.settings.to_settings().segmentation)?;
     super::resume::check_loaded_plan(store, job_id, &snapshot, &segments)?;
@@ -164,6 +163,41 @@ pub(crate) fn correct_job_segment(
         );
     }
 
+    let translated_text = corrected
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    // A stopped or interrupted run can still contain untranslated chapters.
+    // Keep an edit durable without publishing a partial book or changing
+    // the user's decision to stop the worker.
+    if matches!(
+        job.status.as_str(),
+        "stopped" | "interrupted" | "retry_pending"
+    ) {
+        store.save_manual_correction(SaveManualCorrection {
+            job_id,
+            segment_id,
+            translated_text: &translated_text,
+            blocks: &corrected,
+        })?;
+        return Ok(CorrectionOutcome {
+            job_id: job_id.to_owned(),
+            segment_id: segment_id.to_owned(),
+            corrected_blocks: corrected.len(),
+            job_status: job.status,
+            output_path: job.output_path.display().to_string(),
+            published: false,
+        });
+    }
+    super::output::preflight_saved_job(
+        store,
+        &job,
+        &snapshot,
+        &job.output_path,
+        job.events_path.as_deref(),
+    )?;
     // Rebuild to a staged sibling of the final output *before* touching the
     // database or the real output file. Only once the staged EPUB passes
     // structural validation do we persist the correction and atomically swap
@@ -192,11 +226,6 @@ pub(crate) fn correct_job_segment(
         );
     }
 
-    let translated_text = corrected
-        .iter()
-        .map(|block| block.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
     if let Err(error) = store.save_manual_correction(SaveManualCorrection {
         job_id,
         segment_id,
@@ -252,6 +281,7 @@ pub(crate) fn correct_job_segment(
         corrected_blocks: corrected.len(),
         output_path: job.output_path.display().to_string(),
         job_status: status,
+        published: true,
     })
 }
 

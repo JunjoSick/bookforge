@@ -546,7 +546,12 @@ impl JobStore {
         tx.commit()?;
         drop(conn);
 
-        self.recompute_job_status(request.job_id)?;
+        if !matches!(
+            JobStatus::from_db_text(&job_status),
+            JobStatus::Stopped | JobStatus::Interrupted | JobStatus::RetryPending
+        ) {
+            self.recompute_job_status(request.job_id)?;
+        }
         Ok(())
     }
 

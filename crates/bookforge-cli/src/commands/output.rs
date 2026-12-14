@@ -25,6 +25,23 @@ pub(crate) fn ensure_distinct_paths(label: &str, left: &Path, right: &Path) -> R
     Ok(())
 }
 
+/// Serialize the complete read-modify-publish cycle, even between
+/// different CLI processes and the dashboard. Never unlink the lock.
+pub(crate) fn lock_job(
+    store: &bookforge_store::JobStore,
+    job_id: &str,
+) -> Result<crate::control::ProcessFileLock> {
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(job_id.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name = format!("publish-{digest}.lock");
+    let path = store.path().with_file_name("locks").join(name);
+    crate::control::ProcessFileLock::acquire(&path, std::time::Duration::from_secs(10))
+        .context("waiting to publish changes for this job")
+}
+
 /// Check the entire write set before opening even the progress log.
 /// An explicit log is opened with truncation on a new translation.
 pub(crate) fn preflight_paths<'a>(

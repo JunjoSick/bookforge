@@ -207,6 +207,10 @@ pub async fn run(
     // overrides, paths, and flags BEFORE acquiring the launch claim or
     // touching the job's status/control state. A failed validation leaves the
     // prior status and control file exactly as they were.
+    let _publication = super::output::lock_job(&store, &job.id)?;
+    let job = store
+        .get_job(&args.job_id)?
+        .ok_or_else(|| anyhow::anyhow!("unknown job '{}'", args.job_id))?;
     let mut snapshot = check_saved_plan(&store, &job)?;
     let overrides = load_resume_overrides_for_status(&args.job_id, &job.status)?;
     let output = resume_output_path(&args, &snapshot)?;
