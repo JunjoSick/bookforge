@@ -898,6 +898,8 @@ fn epub_language_tag(language: &str) -> String {
         "brazilian portuguese" | "portuguese (brazil)" => "pt-BR",
         "japanese" => "ja",
         "chinese" => "zh",
+        "chinese (simplified)" | "simplified chinese" => "zh-Hans",
+        "chinese (traditional)" | "traditional chinese" => "zh-Hant",
         "korean" => "ko",
         "russian" => "ru",
         "arabic" => "ar",
@@ -2703,6 +2705,23 @@ mod tests {
             r#"<p>Original -- <span class="bookforge-translation" lang="it">Tradotto</span></p>"#
         ));
         validate_xml(&outcome.xhtml).expect("append-text output should re-parse");
+    }
+
+    #[test]
+    fn dashboard_language_choices_have_epub_tags() {
+        for (label, tag) in [
+            ("Italian", "it"),
+            ("Spanish", "es"),
+            ("French", "fr"),
+            ("German", "de"),
+            ("Japanese", "ja"),
+            ("Korean", "ko"),
+            ("Portuguese", "pt"),
+            ("Chinese (Simplified)", "zh-Hans"),
+            ("Chinese (Traditional)", "zh-Hant"),
+        ] {
+            assert_eq!(epub_language_tag(label), tag);
+        }
     }
 
     #[test]
