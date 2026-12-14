@@ -25,6 +25,96 @@ pub(crate) fn ensure_distinct_paths(label: &str, left: &Path, right: &Path) -> R
     Ok(())
 }
 
+/// Check the entire write set before opening even the progress log.
+/// An explicit log is opened with truncation on a new translation.
+pub(crate) fn preflight_paths<'a>(
+    sources: impl IntoIterator<Item = &'a Path>,
+    db: &Path,
+    output: &Path,
+    log: Option<&Path>,
+) -> Result<()> {
+    let reports = crate::report::report_paths(output);
+    // Runtime controls can enable validation while the worker is running.
+    let validation = super::validate::default_report_path(output);
+    let mut writes = vec![
+        ("output", output),
+        ("JSON report", &reports.json),
+        ("validation report", &validation),
+        ("Markdown report", &reports.markdown),
+    ];
+    if let Some(log) = log {
+        writes.push(("progress log", log));
+    }
+    let mut protected = vec![db.to_owned()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        protected.push(PathBuf::from(path));
+    }
+    for source in sources {
+        for &(name, path) in &writes {
+            ensure_distinct_paths(&format!("input/{name}"), source, path)?;
+        }
+        for database in &protected {
+            ensure_distinct_paths("input/database", source, database)?;
+        }
+    }
+    for (i, &(name, path)) in writes.iter().enumerate() {
+        for database in &protected {
+            ensure_distinct_paths(&format!("database/{name}"), database, path)?;
+        }
+        for &(other, previous) in &writes[..i] {
+            ensure_distinct_paths(&format!("{other}/{name}"), previous, path)?;
+        }
+        if path.file_name().is_none() {
+            bail!("invalid {name} path '{}'", path.display());
+        }
+    }
+    // Probe only after all comparisons. Never open an existing book or
+    // report for writing. The reporter appends or truncates the log itself.
+    for &(name, path) in &writes {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating {name} directory {}", parent.display()))?;
+        }
+    }
+    for &(name, path) in &writes {
+        if path.try_exists()? {
+            if !path.is_file() {
+                bail!("{name} path '{}' is not a regular file", path.display());
+            }
+            if Some(path) == log {
+                OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .with_context(|| format!("checking {name} {}", path.display()))?;
+            }
+        } else if path.is_symlink() {
+            bail!("{name} path '{}' is a dangling symlink", path.display());
+        }
+        let (probe, file) = create_sibling_file(path, "preflight")
+            .with_context(|| format!("checking {name} destination {}", path.display()))?;
+        drop(file);
+        fs::remove_file(probe)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight_saved_job(
+    store: &bookforge_store::JobStore,
+    job: &bookforge_store::JobRecord,
+    snapshot: &bookforge_core::RunConfigSnapshot,
+    output: &Path,
+    log: Option<&Path>,
+) -> Result<()> {
+    let sources = [&job.input_path, &snapshot.input_path]
+        .into_iter()
+        .chain(job.input_snapshot_path.iter())
+        .chain(snapshot.input_snapshot_path.iter())
+        .map(PathBuf::as_path);
+    preflight_paths(sources, store.path(), output, log)
+}
+
 /// Write an artifact away from its final path, then publish it only after the
 /// complete byte stream has been produced. Existing good reports remain in
 /// place if serialization or writing fails.

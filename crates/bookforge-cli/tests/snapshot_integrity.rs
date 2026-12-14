@@ -244,3 +244,102 @@ fn job_row_hash_is_checked_when_the_run_snapshot_has_none() {
         .failure()
         .stderr(predicates::str::contains("input snapshot SHA-256 mismatch"));
 }
+
+#[test]
+fn translate_rejects_aliases_before_opening_logs_or_creating_a_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input.epub");
+    build_epub(&source, "");
+    let original = fs::read(&source).unwrap();
+    fs::hard_link(&source, dir.path().join("linked.epub")).unwrap();
+    for (out, log) in [
+        ("./input.epub", "new.jsonl"),
+        ("out.epub", "input.epub"),
+        ("linked.epub", "new.jsonl"),
+        ("out.epub", "out.report.json"),
+        ("out.epub", "out.validation.json"),
+        ("out.epub", "./out.epub"),
+        ("out.epub", ".bookforge/jobs.sqlite"),
+        ("out.epub", ".bookforge/jobs.sqlite-wal"),
+        ("new/book.epub", "new/book.report.md"),
+    ] {
+        command(dir.path())
+            .args([
+                "translate",
+                "input.epub",
+                "--provider",
+                "mock",
+                "--target",
+                "it",
+                "--out",
+                out,
+                "--progress-jsonl",
+                log,
+                "--ui",
+                "quiet",
+            ])
+            .assert()
+            .failure();
+        assert_eq!(fs::read(&source).unwrap(), original);
+        for unused in [
+            "new.jsonl",
+            ".bookforge/jobs.sqlite",
+            "out.epub",
+            "new/book.epub",
+        ] {
+            assert!(!dir.path().join(unused).exists(), "unexpected {unused}");
+        }
+    }
+}
+
+#[test]
+fn resume_protects_the_snapshot_and_original_before_opening_progress() {
+    let fixture = Fixture::new();
+    let saved = fixture.saved_input();
+    let bytes = fs::read(&saved).unwrap();
+    let output = fs::read(&fixture.output).unwrap();
+    for (option, path) in [
+        ("--output", &saved),
+        ("--output", &fixture.source),
+        ("--progress-jsonl", &saved),
+        ("--progress-jsonl", &fixture.output),
+    ] {
+        fixture
+            .command()
+            .args(["resume", &fixture.job_id, "--ui", "quiet", option])
+            .arg(path)
+            .assert()
+            .failure();
+        assert_eq!(fs::read(&saved).unwrap(), bytes);
+        assert_eq!(fs::read(&fixture.source).unwrap(), bytes);
+        assert_eq!(fs::read(&fixture.output).unwrap(), output);
+        let job = fixture.store.get_job(&fixture.job_id).unwrap().unwrap();
+        assert_eq!(job.status, "succeeded");
+        assert_eq!(job.output_path, fixture.output);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn fresh_paths_below_a_symlink_are_checked_without_creating_the_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    build_epub(&dir.path().join("input.epub"), "");
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("alias")).unwrap();
+    command(dir.path())
+        .args([
+            "translate",
+            "input.epub",
+            "--provider",
+            "mock",
+            "--target",
+            "it",
+            "--out",
+            "missing/new/book.epub",
+            "--progress-jsonl",
+            "alias/missing/new/book.report.json",
+        ])
+        .assert()
+        .failure();
+    assert!(!dir.path().join("missing").exists());
+    assert!(!dir.path().join(".bookforge").exists());
+}

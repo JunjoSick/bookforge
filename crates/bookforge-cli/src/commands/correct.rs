@@ -104,6 +104,13 @@ pub(crate) fn correct_job_segment(
         .load_job_config_snapshot(job_id)?
         .ok_or_else(|| anyhow::anyhow!("job '{job_id}' has no run configuration snapshot"))?;
     let input = resolve_job_input(&job, &snapshot)?;
+    super::output::preflight_saved_job(
+        store,
+        &job,
+        &snapshot,
+        &job.output_path,
+        job.events_path.as_deref(),
+    )?;
     let book = bookforge_epub::read_epub(&input)?;
     let segments = build_segments(&book, &snapshot.settings.to_settings().segmentation)?;
     let segment = segments

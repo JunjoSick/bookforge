@@ -13,6 +13,18 @@ pub async fn run(
         .out
         .clone()
         .unwrap_or_else(|| default_output_path(&args.input, &args.language.target));
+    let inputs = std::iter::once(&args.input)
+        .chain(&args.glossary)
+        .chain(&args.entities)
+        .chain(&args.style)
+        .chain(&args.bilingual_css)
+        .map(PathBuf::as_path);
+    crate::commands::output::preflight_paths(
+        inputs,
+        std::path::Path::new(".bookforge/jobs.sqlite"),
+        &output,
+        args.progress_jsonl.as_deref(),
+    )?;
     let config = TranslationConfig {
         source_language: args.language.source.clone(),
         target_language: args.language.target.clone(),

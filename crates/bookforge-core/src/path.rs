@@ -134,7 +134,28 @@ fn comparison_path(path: &Path) -> io::Result<Comparison> {
                         format!("path has no file name: {}", path.display()),
                     )
                 })?;
-                let canonical = fs::canonicalize(parent)?.join(file_name);
+                // Preflight also runs before the output or database directory
+                // exists. Resolve the nearest real ancestor, including any
+                // symlink, without creating directories just to compare paths.
+                let mut ancestor = parent;
+                let mut tail = vec![file_name];
+                let mut canonical = loop {
+                    match fs::canonicalize(ancestor) {
+                        Ok(dir) => break dir,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            // Fail closed on ambiguous missing/../ paths.
+                            tail.push(ancestor.file_name().ok_or(err)?);
+                            ancestor = ancestor
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
+                for part in tail.into_iter().rev() {
+                    canonical.push(part);
+                }
                 return Ok(Comparison {
                     canonical,
                     identity: None,

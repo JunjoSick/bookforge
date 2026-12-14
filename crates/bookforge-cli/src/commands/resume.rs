@@ -189,7 +189,18 @@ pub async fn run(
     let overrides = load_resume_overrides_for_status(&args.job_id, &job.status)?;
     validate_resume_snapshot(&args.job_id, &snapshot)?;
     let _validated_input = resolve_job_input(&job, &snapshot)?;
-    let _validated_output = resume_output_path(&args, &snapshot)?;
+    let output = resume_output_path(&args, &snapshot)?;
+    let progress_jsonl = args
+        .progress_jsonl
+        .clone()
+        .or_else(|| snapshot.events_path.clone());
+    super::output::preflight_saved_job(
+        &store,
+        &job,
+        &snapshot,
+        &output,
+        progress_jsonl.as_deref(),
+    )?;
     // Flag validation is cheap and IO-free; run it up front so a bad flag
     // combination (e.g. --fallback-provider without --fallback-model) never
     // reaches a mutated job.
@@ -211,10 +222,6 @@ pub async fn run(
     if !args.force {
         ensure_no_live_worker(&args.job_id)?;
     }
-    let progress_jsonl = args
-        .progress_jsonl
-        .clone()
-        .or_else(|| snapshot.events_path.clone());
     // UI-2: hand the TUI the worker's cancel token so quitting an attached
     // `resume --ui tui` actually cancels the run at the next safe boundary
     // instead of leaving a headless worker spending in the background.
@@ -386,16 +393,6 @@ fn resume_output_path(args: &ResumeArgs, snapshot: &RunConfigSnapshot) -> Result
         .unwrap_or_else(|| snapshot.output_path.clone());
     if output.is_dir() {
         anyhow::bail!("output path '{}' is a directory", output.display());
-    }
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            anyhow::anyhow!(
-                "cannot create output directory '{}': {error}",
-                parent.display()
-            )
-        })?;
     }
     Ok(output)
 }
