@@ -182,7 +182,12 @@ impl CollapsedQaIssue {
 }
 
 pub(crate) fn write_report(input: ReportInput<'_>) -> Result<ReportFiles> {
-    let files = report_paths(input.output);
+    let output = input.output;
+    write_report_at(input, output)
+}
+
+pub(crate) fn write_report_at(input: ReportInput<'_>, destination: &Path) -> Result<ReportFiles> {
+    let files = report_paths(destination);
     let report = QaReport {
         job_id: input.job.id.clone(),
         status: input.summary.status.clone(),
@@ -224,8 +229,8 @@ pub(crate) fn write_report(input: ReportInput<'_>) -> Result<ReportFiles> {
     if let Some(parent) = files.json.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&files.json, serde_json::to_string_pretty(&report)?)?;
-    fs::write(&files.markdown, render_markdown(&report))?;
+    crate::commands::output::write_atomic(&files.json, &serde_json::to_vec_pretty(&report)?)?;
+    crate::commands::output::write_atomic(&files.markdown, render_markdown(&report).as_bytes())?;
     Ok(files)
 }
 

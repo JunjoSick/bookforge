@@ -174,7 +174,10 @@ where
         validation_runtime.validate_output,
         cli_args.strict_epubcheck,
         human_stdout_enabled(cli_args.ui),
-    )?;
+    )
+    .inspect_err(|_| {
+        let _ = store.mark_job_failed(&job.id);
+    })?;
     let summary = store
         .summary(&job.id)?
         .ok_or_else(|| anyhow::anyhow!("job '{}' summary unavailable", job.id))?;

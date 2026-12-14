@@ -25,6 +25,12 @@ pub async fn run(
         &output,
         args.progress_jsonl.as_deref(),
     )?;
+    let _export = crate::commands::output::reserve_export(
+        &JobStore::open_default()?,
+        None,
+        &output,
+        args.progress_jsonl.as_deref(),
+    )?;
     let config = TranslationConfig {
         source_language: args.language.source.clone(),
         target_language: args.language.target.clone(),

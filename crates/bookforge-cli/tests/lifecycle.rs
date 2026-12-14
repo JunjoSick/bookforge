@@ -379,6 +379,10 @@ exit 0
     .expect("QA report should be JSON");
     assert_eq!(report["status"], "failed");
     assert!(
+        !output.exists(),
+        "strict validation must precede publication"
+    );
+    assert!(
         temp.path().join("out.validation.json").exists(),
         "validation report should be written"
     );

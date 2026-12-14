@@ -36,7 +36,7 @@ use crate::{
     QaMode,
     commands::{reconfigure, validate},
     performance::performance_summary_from_events,
-    report::{ReportInput, TranslationQaInput, persist_qa_reviews_best_effort, write_report},
+    report::{ReportInput, TranslationQaInput, persist_qa_reviews_best_effort},
 };
 
 use super::translate::{
@@ -97,7 +97,7 @@ pub struct ResumeArgs {
     #[arg(long, default_value_t = false)]
     pub validate_output: bool,
 
-    /// Treat EPUBCheck warnings as errors. Implies --validate-output.
+    /// Require EPUBCheck and treat its warnings as errors. Implies --validate-output.
     #[arg(long, default_value_t = false)]
     pub strict_epubcheck: bool,
 
@@ -225,6 +225,8 @@ pub async fn run(
         &output,
         progress_jsonl.as_deref(),
     )?;
+    let _export =
+        super::output::reserve_export(&store, Some(&job), &output, progress_jsonl.as_deref())?;
     // Flag validation is cheap and IO-free; run it up front so a bad flag
     // combination (e.g. --fallback-provider without --fallback-model) never
     // reaches a mutated job.
@@ -1051,19 +1053,26 @@ async fn run_pipeline(
     }
     let block_translations = rebuild_block_translations(&segments, &stored_blocks, &translations);
     let rebuild_options = super::translate::rebuild_options_from_snapshot(snapshot);
-    rebuild_epub_with_options(&book, &block_translations, &output, &rebuild_options)?;
+    let publication = super::output::Publication::new(&output)?;
+    rebuild_epub_with_options(
+        &book,
+        &block_translations,
+        &publication.staged,
+        &rebuild_options,
+    )?;
     let validation_runtime = job_runtime_settings.borrow().clone();
     if validation_runtime.validate_output {
         let validation_path = validate::default_report_path(&output);
-        let validation = validate::validate_and_write(&output, &validation_path, strict_epubcheck)?;
+        let failed = publication.validate(strict_epubcheck)?;
         if print_stdout {
             println!("Validation report: {}", validation_path.display());
         }
-        if validation.failed {
+        if failed {
             store.mark_job_failed(&job.id)?;
+            let recovery = publication.keep_failed();
             anyhow::bail!(
-                "rebuilt EPUB failed validation; see {}",
-                validation_path.display()
+                "rebuilt EPUB failed validation. Inspect the draft and report in {}",
+                recovery.display()
             );
         }
     }
@@ -1109,28 +1118,55 @@ async fn run_pipeline(
         .iter()
         .filter(|translation| translation.human_corrected)
         .count();
-    let report = write_report(ReportInput {
-        job: &job,
-        summary: &summary,
-        segments: &segments,
-        segment_records: &segment_records,
-        translations: &qa_inputs,
-        qa_reviews: &qa_reviews,
-        qa_findings: store.segment_qa_findings(&job.id)?,
-        performance: snapshot
-            .events_path
-            .as_ref()
-            .and_then(|path| performance_summary_from_events(path).ok().flatten()),
-        output: &output,
-        corrected_segments,
+    // A repeat resume may still have unresolved work. Keep the existing
+    // export intact and make the draft and its reports discoverable.
+    let draft = (summary.failed > 0 || summary.needs_review > 0) && output.try_exists()?;
+    let artifact = if draft {
+        publication.staged.clone()
+    } else {
+        output.clone()
+    };
+    let report = (|| -> Result<crate::report::ReportFiles> {
+        crate::report::write_report_at(
+            ReportInput {
+                job: &job,
+                summary: &summary,
+                segments: &segments,
+                segment_records: &segment_records,
+                translations: &qa_inputs,
+                qa_reviews: &qa_reviews,
+                qa_findings: store.segment_qa_findings(&job.id)?,
+                performance: snapshot
+                    .events_path
+                    .as_ref()
+                    .and_then(|path| performance_summary_from_events(path).ok().flatten()),
+                output: &artifact,
+                corrected_segments,
+            },
+            &publication.staged,
+        )?;
+        let report = if draft {
+            let folder = publication.keep_failed();
+            eprintln!(
+                "Previous export preserved. Draft and reports in {}",
+                folder.display()
+            );
+            crate::report::report_paths(&artifact)
+        } else {
+            publication.finish(false, false)?
+        };
+        store.update_job_report_paths(&job.id, &report.json, &report.markdown)?;
+        snapshot.report_json_path = Some(report.json.clone());
+        snapshot.report_markdown_path = Some(report.markdown.clone());
+        store.update_job_config_snapshot(&job.id, snapshot)?;
+        Ok(report)
+    })()
+    .inspect_err(|_| {
+        let _ = store.mark_job_failed(&job.id);
     })?;
-    store.update_job_report_paths(&job.id, &report.json, &report.markdown)?;
-    snapshot.report_json_path = Some(report.json.clone());
-    snapshot.report_markdown_path = Some(report.markdown.clone());
-    store.update_job_config_snapshot(&job.id, snapshot)?;
     reconfigure::clear_overrides_for_job(&job.id)?;
     progress.emit(ProgressEvent::ArtifactWritten {
-        path: output.display().to_string(),
+        path: artifact.display().to_string(),
         timestamp_ms: now_ms(),
     });
     progress.emit(ProgressEvent::TranslationFinished {
@@ -1149,7 +1185,7 @@ async fn run_pipeline(
             &summary,
             &job.provider,
             &job.model,
-            &output,
+            &artifact,
             &report.markdown,
             &job.id,
         );

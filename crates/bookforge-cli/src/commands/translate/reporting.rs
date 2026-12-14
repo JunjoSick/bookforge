@@ -92,24 +92,24 @@ pub fn print_summary_rebuild_and_report(
     strict_epubcheck: bool,
     print_stdout: bool,
 ) -> Result<()> {
+    let publication = crate::commands::output::Publication::new(&config.output)?;
     let block_translations = block_translations(translations);
     rebuild_epub_for_job(
         store,
         job,
         book,
         &block_translations,
-        &config.output,
+        &publication.staged,
         rebuild_options,
     )?;
     let mut validation_failure = None;
     if validate_output || strict_epubcheck {
         let validation_path = validate::default_report_path(&config.output);
-        let validation =
-            validate::validate_and_write(&config.output, &validation_path, strict_epubcheck)?;
+        let failed = publication.validate(strict_epubcheck)?;
         if print_stdout {
             println!("Validation report: {}", validation_path.display());
         }
-        if validation.failed {
+        if failed {
             store.mark_job_failed(&job.id)?;
             validation_failure = Some(validation_path);
         }
@@ -144,18 +144,25 @@ pub fn print_summary_rebuild_and_report(
         .iter()
         .filter(|translation| translation.human_corrected)
         .count();
-    let report = write_report(ReportInput {
-        job: &report_job,
-        summary: &summary,
-        segments,
-        segment_records: &segment_records,
-        translations: &qa_inputs,
-        qa_reviews,
-        qa_findings: store.segment_qa_findings(&job.id)?,
-        performance,
-        output: &config.output,
-        corrected_segments,
-    })?;
+    crate::report::write_report_at(
+        ReportInput {
+            job: &report_job,
+            summary: &summary,
+            segments,
+            segment_records: &segment_records,
+            translations: &qa_inputs,
+            qa_reviews,
+            qa_findings: store.segment_qa_findings(&job.id)?,
+            performance,
+            output: &config.output,
+            corrected_segments,
+        },
+        &publication.staged,
+    )?;
+    let report = publication.finish(
+        validation_failure.is_some(),
+        summary.failed > 0 || summary.needs_review > 0,
+    )?;
     store.update_job_report_paths(&job.id, &report.json, &report.markdown)?;
 
     if let Some(validation_path) = validation_failure {

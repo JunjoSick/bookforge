@@ -78,6 +78,12 @@ pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()>
         &snapshot.output_path,
         snapshot.events_path.as_deref(),
     )?;
+    let export = super::output::reserve_export(
+        &store,
+        Some(&job),
+        &snapshot.output_path,
+        snapshot.events_path.as_deref(),
+    )?;
     // Preflight before any supervision: without a run snapshot the
     // replacement worker can only die repeatedly; a live worker or a
     // mid-launch rival means spawning would double-run the job. When the
@@ -134,6 +140,7 @@ pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()>
         return Ok(());
     }
 
+    drop(export);
     drop(publication);
     let reporter = ProgressReporter::spawn_with_options(
         args.ui.unwrap_or(UiMode::Auto),

@@ -198,6 +198,12 @@ pub(crate) fn correct_job_segment(
         &job.output_path,
         job.events_path.as_deref(),
     )?;
+    let _export = super::output::reserve_export(
+        store,
+        Some(&job),
+        &job.output_path,
+        job.events_path.as_deref(),
+    )?;
     // Rebuild to a staged sibling of the final output *before* touching the
     // database or the real output file. Only once the staged EPUB passes
     // structural validation do we persist the correction and atomically swap

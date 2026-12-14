@@ -93,7 +93,7 @@ pub struct TranslateArgs {
     #[arg(long, default_value_t = false)]
     pub validate_output: bool,
 
-    /// Treat EPUBCheck warnings as errors. Implies --validate-output.
+    /// Require EPUBCheck and treat its warnings as errors. Implies --validate-output.
     #[arg(long, default_value_t = false)]
     pub strict_epubcheck: bool,
 

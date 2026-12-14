@@ -507,3 +507,68 @@ fn a_stopped_job_keeps_draft_edits_until_resume() {
         .success();
     assert_ne!(fs::read(&f.output).unwrap(), original);
 }
+
+#[test]
+fn second_job_cannot_claim_a_previous_export_even_if_the_epub_was_moved() {
+    let f = Fixture::new();
+    let report = f.dir.path().join("translated.report.json");
+    let previous = fs::read(&report).unwrap();
+    let run = || {
+        f.command()
+            .args([
+                "translate",
+                "source.epub",
+                "--target",
+                "it",
+                "--provider",
+                "mock",
+                "--out",
+                "translated.epub",
+                "--progress-jsonl",
+                "second.log",
+            ])
+            .assert()
+            .failure();
+        assert!(!f.dir.path().join("second.log").exists());
+        assert_eq!(f.store.list_job_ids().unwrap(), vec![f.job_id.clone()]);
+    };
+    run();
+    assert_eq!(fs::read(&report).unwrap(), previous);
+    for filename in [
+        "translated.epub",
+        "translated.report.json",
+        "translated.report.md",
+    ] {
+        fs::rename(
+            f.dir.path().join(filename),
+            f.dir.path().join(format!("old-{filename}")),
+        )
+        .unwrap();
+    }
+    run();
+}
+
+#[test]
+fn strict_resume_without_epubcheck_preserves_the_published_generation() {
+    let f = Fixture::new();
+    let paths = [
+        &f.output,
+        &f.dir.path().join("translated.report.json"),
+        &f.dir.path().join("translated.report.md"),
+    ];
+    let previous = paths.map(|p| fs::read(p).unwrap());
+    f.command()
+        .env(
+            "BOOKFORGE_EPUBCHECK",
+            f.dir.path().join("missing-validator"),
+        )
+        .args(["resume", &f.job_id, "--ui", "quiet", "--strict-epubcheck"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("failed validation"));
+    assert_eq!(paths.map(|p| fs::read(p).unwrap()), previous);
+    assert_eq!(
+        f.store.get_job(&f.job_id).unwrap().unwrap().status,
+        "failed"
+    );
+}

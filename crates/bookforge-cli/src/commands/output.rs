@@ -42,6 +42,183 @@ pub(crate) fn lock_job(
         .context("waiting to publish changes for this job")
 }
 
+/// Serialize claims on the same book and its derived reports. Two different
+/// extensions can still have the same report stem. Recheck ownership under
+/// the lock, including stopped jobs which have not yet written a file.
+pub(crate) fn reserve_export(
+    store: &bookforge_store::JobStore,
+    owner: Option<&bookforge_store::JobRecord>,
+    output: &Path,
+    log: Option<&Path>,
+) -> Result<crate::control::ProcessFileLock> {
+    let reports = crate::report::report_paths(output);
+    let validation = super::validate::default_report_path(output);
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let key = parent
+        .canonicalize()?
+        .join(reports.json.file_name().unwrap());
+    let guard = lock_job(
+        store,
+        &format!("destination:{}", key.to_string_lossy().to_lowercase()),
+    )?;
+    let same_output = owner
+        .map(|job| paths_are_aliases(output, &job.output_path))
+        .transpose()?
+        .unwrap_or(false);
+    let destinations = [output, &reports.json, &reports.markdown, &validation];
+    if !same_output {
+        for path in destinations {
+            if path.try_exists()? {
+                bail!(
+                    "destination '{}' already exists. Choose a fresh --out path or resume the original job",
+                    path.display()
+                );
+            }
+        }
+    }
+    for id in store.list_job_ids()? {
+        if owner.is_some_and(|job| job.id == id) {
+            continue;
+        }
+        let Some(other) = store.get_job(&id)? else {
+            continue;
+        };
+        let other_reports = crate::report::report_paths(&other.output_path);
+        let other_validation = super::validate::default_report_path(&other.output_path);
+        let protected = [
+            &other.output_path,
+            &other.input_path,
+            &other_reports.json,
+            &other_reports.markdown,
+            &other_validation,
+        ];
+        for path in protected
+            .into_iter()
+            .chain(other.input_snapshot_path.iter())
+            .chain(other.events_path.iter())
+        {
+            for new in destinations.into_iter().chain(log) {
+                if paths_are_aliases(path, new)? {
+                    bail!(
+                        "destination '{}' belongs to job '{id}'. Choose a fresh output and log path",
+                        new.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(guard)
+}
+
+/// Stage related files on the destination filesystem. Publish the book
+/// last, so validation or serialization errors keep the last good export.
+/// A normal rename failure rolls back already-promoted sidecars.
+pub(crate) struct Publication<'a> {
+    dir: tempfile::TempDir,
+    target: &'a Path,
+    pub staged: PathBuf,
+}
+
+impl<'a> Publication<'a> {
+    pub fn new(target: &'a Path) -> Result<Self> {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let dir = tempfile::Builder::new()
+            .prefix(".bookforge-stage-")
+            .tempdir_in(parent)?;
+        let staged = dir
+            .path()
+            .join(target.file_name().context("missing output file name")?);
+        Ok(Self {
+            dir,
+            target,
+            staged,
+        })
+    }
+
+    pub fn keep_failed(self) -> PathBuf {
+        self.dir.keep()
+    }
+
+    pub fn validate(&self, strict: bool) -> Result<bool> {
+        let mut outcome = super::validate::validate_path(&self.staged, strict);
+        outcome.report.epub_path = self.target.display().to_string();
+        let path = super::validate::default_report_path(&self.staged);
+        write_atomic(&path, &serde_json::to_vec_pretty(&outcome.report)?)?;
+        Ok(outcome.failed)
+    }
+
+    pub fn finish(
+        self,
+        validation_failed: bool,
+        incomplete: bool,
+    ) -> Result<crate::report::ReportFiles> {
+        let reports = crate::report::report_paths(self.target);
+        let validation = super::validate::default_report_path(self.target);
+        let staged_validation = super::validate::default_report_path(&self.staged);
+        if (validation_failed || incomplete) && self.target.try_exists()? {
+            let details = self.dir.keep();
+            bail!(
+                "new EPUB is incomplete or failed validation. Preserved previous export. Inspect the draft and reports in {}",
+                details.display()
+            );
+        }
+        let staged = crate::report::report_paths(&self.staged);
+        let mut files: Vec<(PathBuf, &Path)> = vec![
+            (staged.json, &reports.json),
+            (staged.markdown, &reports.markdown),
+        ];
+        if staged_validation.try_exists()? {
+            files.push((staged_validation, &validation));
+        }
+        if !validation_failed {
+            files.push((self.staged.clone(), self.target));
+        }
+        let mut backups = Vec::new();
+        for (index, (src, dest)) in files.iter().enumerate() {
+            if !src.is_file() {
+                bail!("missing staged artifact {}", src.display());
+            }
+            let backup = self.dir.path().join(format!("old-{index}"));
+            if dest.try_exists()? {
+                if !dest.is_file() {
+                    bail!("destination '{}' is not a file", dest.display());
+                }
+                fs::hard_link(dest, &backup).or_else(|_| fs::copy(dest, &backup).map(|_| ()))?;
+                backups.push(Some(backup));
+            } else {
+                backups.push(None);
+            }
+        }
+        for (i, (src, dest)) in files.iter().enumerate() {
+            if let Err(error) = publish(src, dest) {
+                for j in (0..i).rev() {
+                    let current = files[j].1;
+                    let restore = match &backups[j] {
+                        Some(old) => publish(old, current),
+                        None => fs::remove_file(current).map_err(Into::into),
+                    };
+                    if let Err(rollback) = restore {
+                        let recovery = self.dir.keep();
+                        bail!(
+                            "publication failed ({error}). Restore failed ({rollback}). Recover from {}",
+                            recovery.display()
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(reports)
+    }
+}
+
 /// Check the entire write set before opening even the progress log.
 /// An explicit log is opened with truncation on a new translation.
 pub(crate) fn preflight_paths<'a>(

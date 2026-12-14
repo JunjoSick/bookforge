@@ -388,11 +388,34 @@ cargo run -p bookforge-cli -- translate book.epub \
 Local Ollama and llama.cpp recipes are documented in
 [docs/local-models.md](docs/local-models.md).
 
-Resume a job:
+### Protecting previous work
+
+Give each new translation a fresh output filename and a separate progress log.
+The CLI checks the source, database, saved input, reports and log before
+opening the log. It refuses to claim another job’s export, including an
+unfinished job whose book has yet to be published. Choose a new `--out`
+path for another run. Use `resume` to continue the same job.
+
+Before upgrading, keep an independent copy of the database, run directories,
+original books and exports. On a working copy, check the producing version,
+saved input and segment plan without launching a worker or migrating the
+database. Check any absolute paths in the copy before resuming.
 
 ```bash
-cargo run -p bookforge-cli -- resume <job-id> --timeout-seconds 120
+bookforge resume JOB_ID --check
+bookforge resume JOB_ID --timeout-seconds 120
 ```
+
+If the check reports incompatible segmentation, use the producing build on
+a separate copy to finish or recover the original job. A new job can start
+from a verified source. Never remove an input checksum to force a resume.
+
+Manual corrections on stopped, interrupted or retry-pending jobs are drafts.
+The CLI saves them to the database and preserves the previous book. Resume
+to produce an updated export. During publication, the CLI stages the EPUB
+and reports together and runs the requested validation before replacing the
+book. An incomplete resume keeps an existing export and reports the separate
+draft location.
 
 Generate a side-by-side review page:
 
@@ -476,8 +499,9 @@ cargo run -p bookforge-cli -- validate book.it.epub \
 
 BookForge invokes EPUBCheck when it is available. Set
 `BOOKFORGE_EPUBCHECK` to an executable, its containing directory, or an
-`epubcheck.jar`. Missing EPUBCheck is reported as `status: unavailable` and is
-non-fatal. Use `--strict-epubcheck` to make warnings fail validation.
+`epubcheck.jar`. A missing EPUBCheck is reported as `unavailable`. By default
+the built-in checks can still pass. Use `--strict-epubcheck` to require a
+successful external check without warnings.
 
 Generate an audiobook from an EPUB with OpenAI-compatible, Gemini, ElevenLabs,
 or local text-to-speech providers:
