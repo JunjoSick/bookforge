@@ -255,6 +255,9 @@ pub struct FallbackRunConfigSnapshot {
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct FinalizeCheckpointSnapshot {
+    /// Producing CLI revision and inline marker schema. Missing on legacy jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<String>,
     pub double_check_complete: bool,
     /// The offline plan applied when this job was created. This stays beside
     /// the other durable run-evolution metadata so later reconfiguration can

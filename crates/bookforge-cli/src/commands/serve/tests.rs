@@ -1530,8 +1530,15 @@ fn build_mutation_fixture_for_provider(
         "fixture EPUB (one paragraph per chapter) should yield exactly two chapter segments"
     );
 
+    let namespace = bookforge_core::segment::compute_cache_namespace_v1(
+        settings.segmentation.max_segment_tokens,
+        settings.segmentation.context_tokens,
+        settings.profile.namespace_str(),
+        settings.batch.enabled,
+        "v1",
+    );
     store
-        .insert_segments(&job.id, &segments, "v1", provider, model, "test_ns")
+        .insert_segments(&job.id, &segments, "v1", provider, model, &namespace)
         .expect("segments should insert");
 
     for segment in &segments {
@@ -1592,7 +1599,7 @@ fn build_mutation_fixture_for_provider(
         profile: settings.profile,
         provider_preset: None,
         prompt_version: "v1".to_string(),
-        cache_namespace: "test_ns".to_string(),
+        cache_namespace: namespace,
         book_id: None,
         series_id: None,
         glossary_budget_tokens: 800,

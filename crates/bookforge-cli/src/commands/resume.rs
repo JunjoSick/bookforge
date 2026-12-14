@@ -48,6 +48,10 @@ use super::translate::{
 
 #[derive(Debug, Args)]
 pub struct ResumeArgs {
+    /// Check saved input, extraction rules and all segments without resuming or migrating the job.
+    #[arg(long)]
+    pub check: bool,
+
     pub job_id: String,
 
     #[arg(long)]
@@ -166,6 +170,24 @@ pub async fn run(
     args: ResumeArgs,
     cancel_token: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    if args.check {
+        let store = JobStore::open_read_only(".bookforge/jobs.sqlite")?;
+        let job = store
+            .get_job(&args.job_id)?
+            .ok_or_else(|| anyhow::anyhow!("job '{}' was not found", args.job_id))?;
+        let snapshot = check_saved_plan(&store, &job)?;
+        println!("Compatible input and segment plan for job {}", job.id);
+        println!(
+            "Producer: {}",
+            snapshot
+                .finalize
+                .producer
+                .as_deref()
+                .unwrap_or("unknown (legacy job)")
+        );
+        println!("Current build: {}", super::translate::producer());
+        return Ok(());
+    }
     let store = JobStore::open_default()?;
     // Canonical open point: drain warn-on-open storage diagnostics so legacy
     // unknown statuses / skipped hardening are visible at resume start.
@@ -185,10 +207,8 @@ pub async fn run(
     // overrides, paths, and flags BEFORE acquiring the launch claim or
     // touching the job's status/control state. A failed validation leaves the
     // prior status and control file exactly as they were.
-    let mut snapshot = load_resume_snapshot(&store, &args.job_id)?;
+    let mut snapshot = check_saved_plan(&store, &job)?;
     let overrides = load_resume_overrides_for_status(&args.job_id, &job.status)?;
-    validate_resume_snapshot(&args.job_id, &snapshot)?;
-    let _validated_input = resolve_job_input(&job, &snapshot)?;
     let output = resume_output_path(&args, &snapshot)?;
     let progress_jsonl = args
         .progress_jsonl
@@ -383,9 +403,101 @@ fn validate_resume_snapshot(job_id: &str, snapshot: &RunConfigSnapshot) -> Resul
     Ok(())
 }
 
-/// Resolve and sanity-check the output path before any mutation. Creates the
-/// parent directory (idempotent) so a later rebuild cannot fail on a missing
-/// parent after the job was already marked running.
+fn compatible_namespace(
+    job_id: &str,
+    snapshot: &RunConfigSnapshot,
+    settings: &ResolvedRunSettings,
+    fingerprint: &str,
+) -> Result<String> {
+    let prompt_version = snapshot.prompt_version.as_str();
+    let cache_namespace = if snapshot.glossary_fingerprint.is_empty() {
+        compute_cache_namespace_v1(
+            settings.segmentation.max_segment_tokens,
+            settings.segmentation.context_tokens,
+            settings.profile.namespace_str(),
+            settings.batch.enabled,
+            prompt_version,
+        )
+    } else {
+        compute_cache_namespace(
+            settings.segmentation.max_segment_tokens,
+            settings.segmentation.context_tokens,
+            settings.profile.namespace_str(),
+            settings.batch.enabled,
+            prompt_version,
+            fingerprint,
+            if snapshot.style_rendered_block.is_empty() {
+                ""
+            } else {
+                snapshot.style_fingerprint.as_str()
+            },
+            if snapshot.entities_rendered_block.is_empty() {
+                ""
+            } else {
+                snapshot.entities_fingerprint.as_str()
+            },
+        )
+    };
+    if cache_namespace != snapshot.cache_namespace {
+        anyhow::bail!(
+            "resume cache namespace mismatch for job '{job_id}': snapshot={}, recomputed={}. The segment rules or configuration changed. Finish on an isolated copy using the producing build ({}) or start a separate job from a verified original. Keep existing edits.",
+            snapshot.cache_namespace,
+            cache_namespace,
+            snapshot
+                .finalize
+                .producer
+                .as_deref()
+                .unwrap_or("unknown legacy build")
+        );
+    }
+    Ok(cache_namespace)
+}
+
+fn check_snapshot_namespace(job_id: &str, snapshot: &RunConfigSnapshot) -> Result<()> {
+    let fingerprint = super::translate::glossary_fingerprint(
+        snapshot.glossary_format,
+        snapshot.glossary_budget_tokens,
+        snapshot.prompt_extra.as_deref(),
+        &merge_scope_terms(&snapshot.glossary_terms),
+    );
+    compatible_namespace(
+        job_id,
+        snapshot,
+        &snapshot.settings.to_settings(),
+        &fingerprint,
+    )?;
+    Ok(())
+}
+
+fn check_segment_plan(store: &JobStore, job_id: &str, segments: &[Segment]) -> Result<()> {
+    if !store.matches_segment_plan(job_id, segments)? {
+        anyhow::bail!(
+            "job '{job_id}' has a different saved segment plan. Use a copy with the producing build or start a separate job from a verified original."
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn check_loaded_plan(
+    store: &JobStore,
+    job_id: &str,
+    snapshot: &RunConfigSnapshot,
+    segments: &[Segment],
+) -> Result<()> {
+    validate_resume_snapshot(job_id, snapshot)?;
+    check_snapshot_namespace(job_id, snapshot)?;
+    check_segment_plan(store, job_id, segments)
+}
+
+pub(super) fn check_saved_plan(store: &JobStore, job: &JobRecord) -> Result<RunConfigSnapshot> {
+    let snapshot = load_resume_snapshot(store, &job.id)?;
+    let input = resolve_job_input(job, &snapshot)?;
+    let book = read_epub(&input)?;
+    let segments = build_segments(&book, &snapshot.settings.to_settings().segmentation)?;
+    check_loaded_plan(store, &job.id, &snapshot, &segments)?;
+    Ok(snapshot)
+}
+
 fn resume_output_path(args: &ResumeArgs, snapshot: &RunConfigSnapshot) -> Result<PathBuf> {
     let output = args
         .output
@@ -635,42 +747,8 @@ async fn run_pipeline(
         }
     };
     glossary.run_config.guidance_by_segment = store.load_retry_guidance(&job.id)?;
-    let cache_namespace = if legacy_cache_namespace {
-        compute_cache_namespace_v1(
-            settings.segmentation.max_segment_tokens,
-            settings.segmentation.context_tokens,
-            settings.profile.namespace_str(),
-            settings.batch.enabled,
-            prompt_version,
-        )
-    } else {
-        compute_cache_namespace(
-            settings.segmentation.max_segment_tokens,
-            settings.segmentation.context_tokens,
-            settings.profile.namespace_str(),
-            settings.batch.enabled,
-            prompt_version,
-            &glossary.fingerprint,
-            if snapshot.style_rendered_block.is_empty() {
-                ""
-            } else {
-                snapshot.style_fingerprint.as_str()
-            },
-            if snapshot.entities_rendered_block.is_empty() {
-                ""
-            } else {
-                snapshot.entities_fingerprint.as_str()
-            },
-        )
-    };
-    if cache_namespace != snapshot.cache_namespace {
-        anyhow::bail!(
-            "resume cache namespace mismatch for job '{}': snapshot={}, recomputed={}",
-            job.id,
-            snapshot.cache_namespace,
-            cache_namespace
-        );
-    }
+    let cache_namespace =
+        compatible_namespace(&job.id, snapshot, &settings, &glossary.fingerprint)?;
     // The rebuilt contract matches, so this resume now owns the job. Until here
     // nothing was changed: a rejected resume leaves the status, the saved paths
     // and any pending control command exactly as they were.
@@ -3326,6 +3404,7 @@ mod tests {
 
     fn resume_args(job_id: &str) -> ResumeArgs {
         ResumeArgs {
+            check: false,
             job_id: job_id.to_string(),
             concurrency: None,
             max_attempts: None,

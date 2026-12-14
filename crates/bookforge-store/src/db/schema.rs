@@ -64,6 +64,15 @@ pub fn run_doctor(db_path: Option<PathBuf>) -> Result<StorageDoctor> {
 }
 
 impl JobStore {
+    /// Inspect an existing store without creating or migrating it. In
+    /// particular, do not set journal mode or rebuild legacy tables.
+    pub fn open_read_only(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(JobStore::new(conn, path))
+    }
+
     pub fn open_default() -> Result<Self> {
         Self::open(".bookforge/jobs.sqlite")
     }

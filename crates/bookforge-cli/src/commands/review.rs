@@ -155,6 +155,7 @@ pub(crate) fn generate_review_document(store: &JobStore, job_id: &str) -> Result
     let book = read_epub(&input)?;
     let settings = snapshot.settings.to_settings();
     let segments = build_segments(&book, &settings.segmentation)?;
+    super::resume::check_loaded_plan(store, job_id, &snapshot, &segments)?;
     let summary = store
         .summary(&job.id)?
         .ok_or_else(|| anyhow::anyhow!("job '{}' summary unavailable", job.id))?;

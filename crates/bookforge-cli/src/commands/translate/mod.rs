@@ -46,6 +46,15 @@ use crate::{
     default_output_path,
 };
 
+pub(crate) fn producer() -> String {
+    format!(
+        "BookForge {} ({}, marker schema {})",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("BOOKFORGE_REVISION").unwrap_or("unknown revision"),
+        bookforge_core::segment::INLINE_MARKER_SCHEMA_VERSION
+    )
+}
+
 pub mod args;
 mod cache;
 mod checkpointing;

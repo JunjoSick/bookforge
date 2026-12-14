@@ -91,6 +91,7 @@ pub(crate) fn persist_snapshot(
         bilingual_css,
         fallback: fallback_snapshot(cli_args, model),
         finalize: FinalizeCheckpointSnapshot {
+            producer: Some(super::producer()),
             applied_plan: applied_plan.cloned(),
             ..FinalizeCheckpointSnapshot::default()
         },

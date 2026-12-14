@@ -20,6 +20,26 @@ ON CONFLICT(job_id, segment_id) DO UPDATE SET
 WHERE human_corrected = 0";
 
 impl JobStore {
+    /// Rebuilding or retrying a job requires exactly the same ordered
+    /// segments and source payloads, including already completed rows.
+    pub fn matches_segment_plan(&self, job_id: &str, segments: &[Segment]) -> Result<bool> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn
+            .prepare("SELECT id, source_hash FROM segments WHERE job_id = ?1 ORDER BY ordinal")?;
+        let mut rows = stmt.query([job_id])?;
+        for segment in segments {
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            if row.get::<_, String>(0)? != segment.id.0
+                || row.get::<_, String>(1)? != segment.checksum
+            {
+                return Ok(false);
+            }
+        }
+        Ok(rows.next()?.is_none())
+    }
+
     pub fn insert_segments(
         &self,
         job_id: &str,

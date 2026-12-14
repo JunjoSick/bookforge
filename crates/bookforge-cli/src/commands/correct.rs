@@ -113,6 +113,7 @@ pub(crate) fn correct_job_segment(
     )?;
     let book = bookforge_epub::read_epub(&input)?;
     let segments = build_segments(&book, &snapshot.settings.to_settings().segmentation)?;
+    super::resume::check_loaded_plan(store, job_id, &snapshot, &segments)?;
     let segment = segments
         .iter()
         .find(|segment| segment.id.0 == segment_id)

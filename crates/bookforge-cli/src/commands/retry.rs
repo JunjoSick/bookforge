@@ -67,6 +67,26 @@ pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()>
         anyhow::bail!("job '{}' was not found", args.job_id);
     };
 
+    // Refuse permanent input and compatibility failures while the previous
+    // statuses, diagnostic details and retry guidance are still intact.
+    let snapshot = super::resume::check_saved_plan(&store, &job)?;
+    super::output::preflight_saved_job(
+        &store,
+        &job,
+        &snapshot,
+        &snapshot.output_path,
+        snapshot.events_path.as_deref(),
+    )?;
+    // Preflight before any supervision: without a run snapshot the
+    // replacement worker can only die repeatedly; a live worker or a
+    // mid-launch rival means spawning would double-run the job. When the
+    // preflight is clear it HANDS OVER the acquired launch claim so the
+    // supervisor can pass it to each replacement worker via the environment.
+    let launch_claim = match retry_launch_blocker(&store, &args.job_id)? {
+        RetryPreflight::Blocked(reason) => anyhow::bail!("{reason}"),
+        RetryPreflight::Ready(claim) => Some(claim),
+    };
+
     let mut guided = 0usize;
     if job.target_lang.eq_ignore_ascii_case("Toki Pona")
         && matches!(args.only, RetryScope::NeedsReview | RetryScope::All)
@@ -97,18 +117,21 @@ pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()>
         }
     }
     if count == 0 {
+        if store
+            .summary(&args.job_id)?
+            .is_some_and(|s| s.retry_pending > 0)
+        {
+            anyhow::bail!(
+                "job '{}' already has pending retries. Use bookforge resume {} to continue",
+                args.job_id,
+                args.job_id
+            );
+        }
+        if human_stdout {
+            println!("No segments matched this retry scope.");
+        }
         return Ok(());
     }
-
-    // Preflight before any supervision: without a run snapshot the
-    // replacement worker can only die repeatedly; a live worker or a
-    // mid-launch rival means spawning would double-run the job. When the
-    // preflight is clear it HANDS OVER the acquired launch claim so the
-    // supervisor can pass it to each replacement worker via the environment.
-    let launch_claim = match retry_launch_blocker(&store, &args.job_id)? {
-        RetryPreflight::Blocked(reason) => anyhow::bail!("{reason}"),
-        RetryPreflight::Ready(claim) => Some(claim),
-    };
 
     let reporter = ProgressReporter::spawn_with_options(
         args.ui.unwrap_or(UiMode::Auto),

@@ -343,3 +343,83 @@ fn fresh_paths_below_a_symlink_are_checked_without_creating_the_destination() {
     assert!(!dir.path().join("missing").exists());
     assert!(!dir.path().join(".bookforge").exists());
 }
+
+#[test]
+fn checking_a_job_never_creates_a_store_or_restarts_a_worker() {
+    let empty = tempfile::tempdir().unwrap();
+    command(empty.path())
+        .args(["resume", "unknown", "--check"])
+        .assert()
+        .failure();
+    assert!(!empty.path().join(".bookforge").exists());
+
+    let fixture = Fixture::new();
+    let events = fixture.dir.path().join("events.jsonl");
+    let before = fs::read(&events).unwrap();
+    fixture.store.mark_job_stopped(&fixture.job_id).unwrap();
+    fixture
+        .command()
+        .args(["resume", &fixture.job_id, "--check"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("marker schema"));
+    assert_eq!(fs::read(events).unwrap(), before);
+    assert_eq!(
+        fixture
+            .store
+            .get_job(&fixture.job_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "stopped"
+    );
+}
+
+#[test]
+fn incompatible_jobs_keep_their_errors_edits_and_outputs_across_entry_points() {
+    let f = Fixture::new();
+    let segment = f.store.segment_records(&f.job_id).unwrap().remove(0).id;
+    let mut snapshot = f
+        .store
+        .load_job_config_snapshot(&f.job_id)
+        .unwrap()
+        .unwrap();
+    snapshot.finalize.producer = None;
+    snapshot.cache_namespace = "older-version".to_owned();
+    f.store
+        .update_job_config_snapshot(&f.job_id, &snapshot)
+        .unwrap();
+    f.store
+        .mark_segment_failed(&f.job_id, &segment, "keep this diagnostic")
+        .unwrap();
+    f.store.mark_job_stopped(&f.job_id).unwrap();
+    let original = fs::read(&f.output).unwrap();
+    for args in [
+        vec!["resume", &f.job_id, "--check"],
+        vec!["resume", &f.job_id],
+        vec!["retry", &f.job_id, "--only", "failed"],
+        vec![
+            "correct",
+            &f.job_id,
+            "--segment",
+            &segment,
+            "--text",
+            "Changed",
+        ],
+        vec!["review", &f.job_id, "--out", "rejected"],
+    ] {
+        f.command()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("cache namespace mismatch"));
+        let row = f.store.segment_records(&f.job_id).unwrap().remove(0);
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.error.as_deref(), Some("keep this diagnostic"));
+        assert_eq!(
+            f.store.get_job(&f.job_id).unwrap().unwrap().status,
+            "stopped"
+        );
+        assert_eq!(fs::read(&f.output).unwrap(), original);
+    }
+}
