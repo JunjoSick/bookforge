@@ -94,21 +94,21 @@ fn runtime_lease_state_at(
         }
         Err(error) => return RuntimeLeaseState::Invalid(error.to_string()),
     };
+    // If the recorded owner PID is positively dead, do not hold the job
+    // hostage for the heartbeat grace window: an abruptly killed process
+    // should allow immediate restart recovery without `--force`. A live owner
+    // (including a suspended process whose heartbeat has gone stale) or an
+    // indeterminate probe always fails closed as Fresh.
+    match pid_liveness(lease.pid) {
+        OwnerLiveness::Gone => return RuntimeLeaseState::Stale(lease),
+        OwnerLiveness::Alive => return RuntimeLeaseState::Fresh(lease),
+        OwnerLiveness::Indeterminate => {}
+    }
     let age_ms = observed_at_ms.saturating_sub(lease.heartbeat_at_ms);
     if age_ms <= duration_ms(stale_after) {
         return RuntimeLeaseState::Fresh(lease);
     }
-    // The heartbeat is stale, but the lease is only reclaimable when its owner
-    // is positively dead. A live-but-suspended/slow owner still holds the lease
-    // (fail-closed): reclaiming at the heartbeat window would let a retry
-    // spawn a replacement worker over a live one. An owner whose liveness
-    // cannot be established is treated as ALIVE forever — takeover is never
-    // authorized by age alone, only by a positively established death.
-    match pid_liveness(lease.pid) {
-        OwnerLiveness::Alive => RuntimeLeaseState::Fresh(lease),
-        OwnerLiveness::Gone => RuntimeLeaseState::Stale(lease),
-        OwnerLiveness::Indeterminate => RuntimeLeaseState::Fresh(lease),
-    }
+    RuntimeLeaseState::Fresh(lease)
 }
 
 /// Whether [`atomic_replace`] may overwrite an existing destination.

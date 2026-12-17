@@ -29,6 +29,7 @@ mod flags;
 mod glossary;
 mod jobs;
 mod prune;
+mod publications;
 mod schema;
 mod status;
 mod translations;
@@ -51,6 +52,7 @@ pub use findings::{
 };
 pub use flags::RetryScope;
 pub use prune::{PruneJobDeletion, PruneJobsOptions, PruneJobsReport};
+pub use publications::{PendingPublicationFile, PendingPublicationRecord};
 pub use schema::run_doctor;
 #[cfg(test)]
 use schema::{restore_safe_status_harden, table_column_is_not_null};

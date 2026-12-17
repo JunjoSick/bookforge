@@ -150,12 +150,29 @@ where
     // The performance report reads the JSONL log while the reporter is still running.
     progress.flush().await?;
     let _publication = crate::commands::output::lock_job(store, &job.id)?;
+    let validation_runtime = job_runtime_settings.borrow().clone();
     loop {
         if !wait_for_finalize_stage_control(&mut control_poller, &pause_signal).await? {
             print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));
             return Ok(());
         }
-        if mark_job_finished(store, &job.id, translations)? {
+        let published = print_summary_rebuild_and_report(
+            store,
+            job,
+            book,
+            segments,
+            translations,
+            &qa_reviews,
+            config,
+            rebuild_options,
+            validation_runtime.validate_output,
+            cli_args.strict_epubcheck,
+            human_stdout_enabled(cli_args.ui),
+        )
+        .inspect_err(|_| {
+            let _ = store.mark_job_failed(&job.id);
+        })?;
+        if published {
             break;
         }
         if job_was_stopped(store, &job.id)? {
@@ -163,23 +180,6 @@ where
             return Ok(());
         }
     }
-    let validation_runtime = job_runtime_settings.borrow().clone();
-    print_summary_rebuild_and_report(
-        store,
-        job,
-        book,
-        segments,
-        translations,
-        &qa_reviews,
-        config,
-        rebuild_options,
-        validation_runtime.validate_output,
-        cli_args.strict_epubcheck,
-        human_stdout_enabled(cli_args.ui),
-    )
-    .inspect_err(|_| {
-        let _ = store.mark_job_failed(&job.id);
-    })?;
     let summary = store
         .summary(&job.id)?
         .ok_or_else(|| anyhow::anyhow!("job '{}' summary unavailable", job.id))?;
@@ -759,14 +759,11 @@ pub(super) fn mark_unfinished_segments_failed(
     Ok(())
 }
 
-pub(crate) fn mark_job_finished(
+pub(crate) fn compute_finished_job_status(
     store: &JobStore,
     job_id: &str,
     translations: &[SegmentTranslation],
-) -> Result<bool> {
-    if job_was_stopped(store, job_id)? || job_is_paused(store, job_id)? {
-        return Ok(false);
-    }
+) -> Result<bookforge_store::JobStatus> {
     let Some(summary) = store.summary(job_id)? else {
         anyhow::bail!("job '{job_id}' was not found");
     };
@@ -777,29 +774,36 @@ pub(crate) fn mark_job_finished(
     // again during a resume pass), so scanning only in-memory translations
     // would green-light a book whose output still contains raw source text
     // (H-4 / CLI-1).
-    if terminal_segments < summary.total_segments || summary.retry_pending > 0 {
-        store.mark_job_needs_review(job_id)?;
-        return Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?);
-    }
-    if summary.failed > 0 || summary.needs_review > 0 {
-        store.mark_job_needs_review(job_id)?;
-        return Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?);
-    }
-    if translations
-        .iter()
-        .any(|translation| translation.status == SegmentStatus::Failed)
+    if terminal_segments < summary.total_segments
+        || summary.retry_pending > 0
+        || summary.failed > 0
+        || summary.needs_review > 0
+        || translations.iter().any(|translation| {
+            matches!(
+                translation.status,
+                SegmentStatus::Failed | SegmentStatus::NeedsReview
+            )
+        })
     {
-        store.mark_job_needs_review(job_id)?;
-        return Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?);
+        Ok(bookforge_store::JobStatus::NeedsReview)
+    } else {
+        Ok(bookforge_store::JobStatus::Succeeded)
     }
-    if translations
-        .iter()
-        .any(|translation| translation.status == SegmentStatus::NeedsReview)
-    {
-        store.mark_job_needs_review(job_id)?;
-        return Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?);
+}
+
+#[cfg(test)]
+pub(crate) fn mark_job_finished(
+    store: &JobStore,
+    job_id: &str,
+    translations: &[SegmentTranslation],
+) -> Result<bool> {
+    if job_was_stopped(store, job_id)? || job_is_paused(store, job_id)? {
+        return Ok(false);
     }
-    store.mark_job_complete(job_id)?;
+    match compute_finished_job_status(store, job_id, translations)? {
+        bookforge_store::JobStatus::NeedsReview => store.mark_job_needs_review(job_id)?,
+        _ => store.mark_job_complete(job_id)?,
+    }
     Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?)
 }
 
@@ -809,6 +813,7 @@ pub(crate) fn job_was_stopped(store: &JobStore, job_id: &str) -> Result<bool> {
         .is_some_and(|job| job.status == "stopped"))
 }
 
+#[cfg(test)]
 fn job_is_paused(store: &JobStore, job_id: &str) -> Result<bool> {
     Ok(store
         .get_job(job_id)?

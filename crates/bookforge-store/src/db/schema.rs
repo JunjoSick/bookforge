@@ -256,6 +256,21 @@ impl JobStore {
               SELECT RAISE(ABORT, 'translation_attempts is append-only');
             END;
 
+            CREATE TABLE IF NOT EXISTS pending_publications (
+              job_id TEXT PRIMARY KEY,
+              publication_id TEXT NOT NULL,
+              kind TEXT NOT NULL CHECK(kind IN ('translate', 'resume', 'correct')),
+              stage_dir TEXT NOT NULL,
+              target_status TEXT NOT NULL,
+              output_path TEXT NOT NULL,
+              report_json_path TEXT,
+              report_markdown_path TEXT,
+              updated_config_json TEXT,
+              files_json TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS glossary_terms (
               id INTEGER PRIMARY KEY,
               scope_kind TEXT NOT NULL CHECK(scope_kind IN ('global', 'series', 'book')),
@@ -440,6 +455,13 @@ impl JobStore {
         // is gated so reopened stores never take a write lock to re-record it.
         if !migration_applied(&conn, 12)? {
             record_migration(&conn, 12, "v3_0_translation_attempts_cache_identity")?;
+        }
+
+        // Version 13 (interruption recovery) introduces `pending_publications`,
+        // a durable journal pairing staged multi-file publication artifacts
+        // with their target SQLite job state updates.
+        if !migration_applied(&conn, 13)? {
+            record_migration(&conn, 13, "v3_0_pending_publications")?;
         }
 
         Ok(())

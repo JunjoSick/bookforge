@@ -1,22 +1,25 @@
-use std::{
-    collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, fs, path::PathBuf};
 
 use anyhow::{Context, Result};
 use bookforge_core::segment::{BlockTranslation, Segment, build_segments};
 use bookforge_epub::{
     rebuild_epub_with_options, validate_block_translations, validate_translated_epub,
 };
-use bookforge_store::{JobStore, SaveManualCorrection};
+use bookforge_store::{
+    JobStatus, JobStore, SaveManualCorrection, SegmentStatus, StoredSegmentTranslation,
+};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
+use crate::{
+    performance::performance_summary_from_events,
+    report::{ReportInput, TranslationQaInput},
+};
+
 use super::{
+    output::{DurablePublishPlan, Publication, PublishPrepare},
     resolve_job_input,
-    translate::{rebuild_options_from_snapshot, regenerate_report_after_correction},
+    translate::rebuild_options_from_snapshot,
 };
 
 #[derive(Debug, Args)]
@@ -113,6 +116,13 @@ pub(crate) fn correct_job_segment(
     let book = bookforge_epub::read_epub(&input)?;
     let segments = build_segments(&book, &snapshot.settings.to_settings().segmentation)?;
     super::resume::check_loaded_plan(store, job_id, &snapshot, &segments)?;
+    // Finish or roll back any interrupted prior publication before reading
+    // the job status and translations so edits always layer onto a coherent
+    // disk + database state.
+    super::output::recover_pending_publication(store, job_id)?;
+    let job = store
+        .get_job(job_id)?
+        .ok_or_else(|| anyhow::anyhow!("job '{job_id}' was not found"))?;
     let segment = segments
         .iter()
         .find(|segment| segment.id.0 == segment_id)
@@ -169,6 +179,14 @@ pub(crate) fn correct_job_segment(
         .collect::<Vec<_>>()
         .join("\n\n");
 
+    if matches!(job.status.as_str(), "running" | "paused") {
+        return Err(bookforge_store::StoreError::InvalidCorrection(format!(
+            "job '{job_id}' is {}; stop it before applying a manual correction",
+            job.status
+        ))
+        .into());
+    }
+
     // A stopped or interrupted run can still contain untranslated chapters.
     // Keep an edit durable without publishing a partial book or changing
     // the user's decision to stop the worker.
@@ -204,27 +222,22 @@ pub(crate) fn correct_job_segment(
         &job.output_path,
         job.events_path.as_deref(),
     )?;
-    // Rebuild to a staged sibling of the final output *before* touching the
-    // database or the real output file. Only once the staged EPUB passes
-    // structural validation do we persist the correction and atomically swap
-    // the staged file into place, so a failed rebuild/validation can never
-    // leave the DB and the on-disk output disagreeing about a correction.
-    let staged_path = staged_output_path(&job.output_path);
+    // Stage the rebuilt EPUB and refreshed QA reports together *before*
+    // mutating SQLite or touching any live destination file. Phase 1 commits
+    // the manual correction and durable publication journal together (keeping
+    // `jobs.status = 'running'` so premature success is never exposed), Phase 2
+    // promotes every artifact idempotently, and Phase 3 atomically commits the
+    // final job status and report paths.
+    let publication = Publication::new(&job.output_path)?;
     let rebuild_options = rebuild_options_from_snapshot(&snapshot);
-    if let Err(error) =
-        rebuild_epub_with_options(&book, &all_blocks, &staged_path, &rebuild_options)
-    {
-        let _ = fs::remove_file(&staged_path);
-        return Err(error.into());
-    }
-    let validation = validate_translated_epub(&staged_path, &segments, &all_blocks);
+    rebuild_epub_with_options(&book, &all_blocks, &publication.staged, &rebuild_options)?;
+    let validation = validate_translated_epub(&publication.staged, &segments, &all_blocks);
     if !validation.xml_valid
         || validation
             .issues
             .iter()
             .any(|issue| issue.severity == bookforge_epub::ValidationSeverity::Error)
     {
-        let _ = fs::remove_file(&staged_path);
         anyhow::bail!(
             "corrected EPUB failed structural validation; the correction was not saved and the \
              existing output at {} is unchanged",
@@ -232,54 +245,135 @@ pub(crate) fn correct_job_segment(
         );
     }
 
-    if let Err(error) = store.save_manual_correction(SaveManualCorrection {
+    let mut segment_records = store.segment_records(job_id)?;
+    let mut previous_segment_status = None;
+    for record in &mut segment_records {
+        if record.id == segment_id {
+            previous_segment_status = Some(SegmentStatus::from_db_text(&record.status));
+            record.status = SegmentStatus::Succeeded.as_db_text().to_owned();
+            record.error = None;
+            break;
+        }
+    }
+    let unresolved = segment_records
+        .iter()
+        .filter(|record| !matches!(record.status.as_str(), "succeeded" | "skipped_cached"))
+        .count();
+    let target_status = if !segment_records.is_empty() && unresolved == 0 {
+        JobStatus::Succeeded
+    } else {
+        JobStatus::NeedsReview
+    };
+
+    let has_reports = job.report_json_path.is_some() || job.report_markdown_path.is_some();
+    if has_reports {
+        let mut summary = store
+            .summary(job_id)?
+            .ok_or_else(|| anyhow::anyhow!("job '{job_id}' was not found after correction"))?;
+        summary.status = target_status.as_db_text().to_owned();
+        if let Some(previous) = previous_segment_status {
+            match previous {
+                SegmentStatus::Succeeded => {
+                    summary.succeeded = summary.succeeded.saturating_sub(1);
+                }
+                SegmentStatus::Failed => {
+                    summary.failed = summary.failed.saturating_sub(1);
+                }
+                SegmentStatus::NeedsReview => {
+                    summary.needs_review = summary.needs_review.saturating_sub(1);
+                }
+                SegmentStatus::RetryPending => {
+                    summary.retry_pending = summary.retry_pending.saturating_sub(1);
+                }
+                SegmentStatus::SkippedCached => {
+                    summary.cached = summary.cached.saturating_sub(1);
+                }
+                SegmentStatus::Queued | SegmentStatus::Unknown(_) => {}
+            }
+            summary.succeeded += 1;
+        }
+        let mut stored_translations = store.load_terminal_segment_translations(job_id)?;
+        if let Some(existing) = stored_translations
+            .iter_mut()
+            .find(|item| item.segment_id == segment_id)
+        {
+            existing.status = SegmentStatus::Succeeded.as_db_text().to_owned();
+            existing.translated_text = translated_text.clone();
+            existing.human_corrected = true;
+        } else {
+            stored_translations.push(StoredSegmentTranslation {
+                segment_id: segment_id.to_owned(),
+                ordinal: segment.ordinal,
+                status: SegmentStatus::Succeeded.as_db_text().to_owned(),
+                error: None,
+                translated_text: translated_text.clone(),
+                blocks: corrected.clone(),
+                provider: "manual".to_owned(),
+                model: "manual".to_owned(),
+                human_corrected: true,
+                corrected_at: None,
+            });
+        }
+        let corrected_segments = stored_translations
+            .iter()
+            .filter(|translation| translation.human_corrected)
+            .count();
+        let qa_inputs = stored_translations
+            .iter()
+            .map(|translation| {
+                TranslationQaInput::new(
+                    translation.segment_id.clone(),
+                    matches!(translation.status.as_str(), "succeeded" | "skipped_cached"),
+                    translation.translated_text.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let qa_findings = store
+            .segment_qa_findings(job_id)?
+            .into_iter()
+            .filter(|finding| finding.segment_id != segment_id)
+            .collect::<Vec<_>>();
+        let performance = job
+            .events_path
+            .as_ref()
+            .and_then(|path| performance_summary_from_events(path).ok().flatten());
+        crate::report::write_report_at(
+            ReportInput {
+                job: &job,
+                summary: &summary,
+                segments: &segments,
+                segment_records: &segment_records,
+                translations: &qa_inputs,
+                qa_reviews: &[],
+                qa_findings,
+                performance,
+                output: &job.output_path,
+                corrected_segments,
+            },
+            &publication.staged,
+        )?;
+    }
+
+    publication.publish_durable(DurablePublishPlan {
+        store,
         job_id,
-        segment_id,
-        translated_text: &translated_text,
-        blocks: &corrected,
-    }) {
-        let _ = fs::remove_file(&staged_path);
-        return Err(error.into());
-    }
+        prepare: PublishPrepare::ManualCorrection(SaveManualCorrection {
+            job_id,
+            segment_id,
+            translated_text: &translated_text,
+            blocks: &corrected,
+        }),
+        target_status,
+        include_epub: true,
+        include_reports: has_reports,
+        preserve_existing_on_incomplete: false,
+        updated_config_json: None,
+    })?;
 
-    // The correction is durably persisted now. If the atomic swap below fails,
-    // we must NOT delete the staged file: it is the only place the corrected
-    // EPUB content exists on disk, and the DB already claims the correction is
-    // saved.
-    if let Err(error) = fs::rename(&staged_path, &job.output_path) {
-        anyhow::bail!(
-            "manual correction for segment '{segment_id}' in job '{job_id}' was saved to the \
-             database, but replacing the output EPUB failed: {error}. The rebuilt EPUB is staged \
-             at {} and the previous output at {} was left untouched. Retry `bookforge correct` \
-             for this segment (it will rebuild and swap again), run `bookforge resume {job_id}` \
-             to regenerate the output from the saved corrections, or manually move the staged \
-             file over the output to recover.",
-            staged_path.display(),
-            job.output_path.display()
-        );
-    }
-
-    let refreshed_job = store.get_job(job_id)?;
-    let status = refreshed_job
-        .as_ref()
-        .map(|job| job.status.clone())
+    let status = store
+        .get_job(job_id)?
+        .map(|job| job.status)
         .unwrap_or_else(|| "unknown".to_string());
-
-    // The correction (DB + swapped-in EPUB) is already durable at this point.
-    // Refreshing the QA report is a best-effort convenience — if it fails we
-    // log and move on rather than reporting the whole `correct` invocation as
-    // failed, since the actual correction succeeded. Only bother if the job
-    // has ever had a report written (auto-written at translate/resume
-    // finalization); jobs that predate that or never finalized have nothing
-    // to keep in sync.
-    if let Some(current_job) = refreshed_job.as_ref()
-        && (current_job.report_json_path.is_some() || current_job.report_markdown_path.is_some())
-        && let Err(error) = regenerate_report_after_correction(store, current_job, &segments)
-    {
-        tracing::warn!(
-            "failed to refresh QA report for job '{job_id}' after correction: {error:#}"
-        );
-    }
 
     Ok(CorrectionOutcome {
         job_id: job_id.to_string(),
@@ -289,31 +383,6 @@ pub(crate) fn correct_job_segment(
         job_status: status,
         published: true,
     })
-}
-
-/// Builds a same-directory sibling path for staging a rebuilt EPUB before it
-/// is atomically swapped into place over `output`. Living next to `output`
-/// keeps the eventual `fs::rename` on the same volume, which is required for
-/// the rename to be atomic (on Windows this maps to `MoveFileExW` with
-/// `MOVEFILE_REPLACE_EXISTING`).
-fn staged_output_path(output: &Path) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let stem = output
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("output");
-    let extension = output
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|ext| format!(".{ext}"))
-        .unwrap_or_default();
-    output.with_file_name(format!(
-        "{stem}.staged-{}-{nonce}{extension}",
-        std::process::id()
-    ))
 }
 
 fn normalize_payload(

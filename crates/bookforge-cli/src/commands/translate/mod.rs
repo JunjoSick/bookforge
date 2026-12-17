@@ -74,9 +74,11 @@ use checkpointing::finalize_writer;
 pub(crate) use engine::{CheckpointRunContext, run_checkpointed_translation};
 use engine::{record_glossary_telemetry, run_checkpointed_translation_instrumented};
 #[cfg(test)]
+pub(crate) use finalization::mark_job_finished;
+#[cfg(test)]
 use finalization::suspicious_qa_candidates;
 pub(crate) use finalization::{
-    apply_double_check_corrections, job_was_stopped, mark_job_finished,
+    apply_double_check_corrections, compute_finished_job_status, job_was_stopped,
     persist_corrected_translations, print_stopped_resume_hint,
     qa_reviews_for_mode_with_max_output_tokens,
 };
@@ -84,9 +86,7 @@ use finalization::{finish_translation_pipeline, mark_unfinished_segments_failed}
 use orchestration::human_stdout_enabled;
 pub use orchestration::run;
 use reporting::print_summary_rebuild_and_report;
-pub(crate) use reporting::{
-    print_run_summary, rebuild_options_from_snapshot, regenerate_report_after_correction,
-};
+pub(crate) use reporting::{print_run_summary, rebuild_options_from_snapshot};
 use settings::{
     apply_plan_recommendations, apply_provider_preset, resolve_settings,
     retry_amplification_warning,

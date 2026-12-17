@@ -181,6 +181,7 @@ impl CollapsedQaIssue {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn write_report(input: ReportInput<'_>) -> Result<ReportFiles> {
     let output = input.output;
     write_report_at(input, output)

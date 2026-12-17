@@ -26,9 +26,16 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
         anyhow::bail!("job '{}' summary unavailable", args.job_id);
     };
     let snapshot = store.load_job_config_snapshot(&args.job_id)?;
+    let pending_publication = store.get_pending_publication(&args.job_id)?;
 
     println!("Job: {}", summary.id);
     println!("Status: {}", summary.status);
+    if let Some(pending) = pending_publication.as_ref() {
+        println!(
+            "Pending publication: interrupted during {} publication ({})",
+            pending.kind, pending.publication_id
+        );
+    }
     println!();
     println!("Input: {}", job.input_path.display());
     println!("Output: {}", job.output_path.display());
@@ -94,14 +101,18 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
         None => println!("  unavailable: no event log found"),
     }
 
-    match guidance_for_summary(&summary) {
-        Some(StatusGuidance::Resume) => println!("Resume: bookforge resume {}", args.job_id),
-        Some(StatusGuidance::Review) => {
-            println!(
-                "Review: segments need manual review; default resume skips needs-review segments."
-            );
+    if pending_publication.is_some() {
+        println!("Resume: bookforge resume {}", args.job_id);
+    } else {
+        match guidance_for_summary(&summary) {
+            Some(StatusGuidance::Resume) => println!("Resume: bookforge resume {}", args.job_id),
+            Some(StatusGuidance::Review) => {
+                println!(
+                    "Review: segments need manual review; default resume skips needs-review segments."
+                );
+            }
+            None => {}
         }
-        None => {}
     }
 
     Ok(())

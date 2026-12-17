@@ -39,10 +39,12 @@ use crate::{
     report::{ReportInput, TranslationQaInput, persist_qa_reviews_best_effort},
 };
 
+#[cfg(test)]
+use super::translate::mark_job_finished;
 use super::translate::{
     CacheContext, CheckpointRunContext, FallbackPassConfig, ProgressRequestProvider,
-    apply_cached_translations, apply_double_check_corrections, job_was_stopped, mark_job_finished,
-    mock_mode, persist_corrected_translations, print_stopped_resume_hint,
+    apply_cached_translations, apply_double_check_corrections, compute_finished_job_status,
+    job_was_stopped, mock_mode, persist_corrected_translations, print_stopped_resume_hint,
     qa_reviews_for_mode_with_max_output_tokens, run_checkpointed_translation, run_fallback_pass,
 };
 
@@ -186,6 +188,12 @@ pub async fn run(
                 .unwrap_or("unknown (legacy job)")
         );
         println!("Current build: {}", super::translate::producer());
+        if let Some(pending) = store.get_pending_publication(&job.id)? {
+            println!(
+                "Pending publication: interrupted during {} publication ({}); run `bookforge resume {}` to recover.",
+                pending.kind, pending.publication_id, job.id
+            );
+        }
         return Ok(());
     }
     let store = JobStore::open_default()?;
@@ -211,7 +219,7 @@ pub async fn run(
     let job = store
         .get_job(&args.job_id)?
         .ok_or_else(|| anyhow::anyhow!("unknown job '{}'", args.job_id))?;
-    let mut snapshot = check_saved_plan(&store, &job)?;
+    let snapshot = check_saved_plan(&store, &job)?;
     let overrides = load_resume_overrides_for_status(&args.job_id, &job.status)?;
     let output = resume_output_path(&args, &snapshot)?;
     let progress_jsonl = args
@@ -242,6 +250,54 @@ pub async fn run(
     if !args.force {
         ensure_no_live_worker(&args.job_id)?;
     }
+    let recovered = super::output::recover_pending_publication(&store, &job.id)?;
+    if let super::output::PublicationRecovery::RolledForward {
+        target_status,
+        output_path,
+        report_markdown_path,
+        ..
+    } = recovered
+    {
+        let has_explicit_rerun_override = args.output.is_some()
+            || args.progress_jsonl.is_some()
+            || args.qa.is_some()
+            || args.double_check.is_some()
+            || args.fallback_provider.is_some()
+            || args.fallback_model.is_some()
+            || args.fallback_base_url.is_some()
+            || args.fallback_api_key_env.is_some()
+            || args.fallback_only.is_some()
+            || args.validate_output
+            || args.strict_epubcheck;
+        if !has_explicit_rerun_override
+            && target_status != "failed"
+            && store.resumable_segment_ids(&job.id)?.is_empty()
+        {
+            reconfigure::clear_overrides_for_job(&job.id)?;
+            if human_stdout_enabled(args.ui)
+                && let Some(summary) = store.summary(&job.id)?
+            {
+                let report_md = report_markdown_path
+                    .unwrap_or_else(|| crate::report::report_paths(&output_path).markdown);
+                crate::commands::translate::print_run_summary(
+                    &summary,
+                    &job.provider,
+                    &job.model,
+                    &output_path,
+                    &report_md,
+                    &job.id,
+                );
+            }
+            if target_status == "needs_review" {
+                crate::exit_code::request(crate::exit_code::COMPLETED_WITH_FAILURES);
+            }
+            return Ok(());
+        }
+    }
+    let job = store
+        .get_job(&args.job_id)?
+        .ok_or_else(|| anyhow::anyhow!("unknown job '{}'", args.job_id))?;
+    let mut snapshot = load_resume_snapshot(&store, &job.id)?;
     let mut launch_claim = acquire_or_adopt_launch_claim(&args.job_id)?;
     // Check the lease again now that the claim is held: a worker that started
     // between the first check and the claim must not be double-run.
@@ -1055,30 +1111,8 @@ async fn run_pipeline(
     progress.flush().await?;
     let block_translations = rebuild_block_translations(&segments, &stored_blocks, &translations);
     let rebuild_options = super::translate::rebuild_options_from_snapshot(snapshot);
-    let publication = super::output::Publication::new(&output)?;
-    rebuild_epub_with_options(
-        &book,
-        &block_translations,
-        &publication.staged,
-        &rebuild_options,
-    )?;
     let validation_runtime = job_runtime_settings.borrow().clone();
-    if validation_runtime.validate_output {
-        let validation_path = validate::default_report_path(&output);
-        let failed = publication.validate(strict_epubcheck)?;
-        if print_stdout {
-            println!("Validation report: {}", validation_path.display());
-        }
-        if failed {
-            store.mark_job_failed(&job.id)?;
-            let recovery = publication.keep_failed();
-            anyhow::bail!(
-                "rebuilt EPUB failed validation. Inspect the draft and report in {}",
-                recovery.display()
-            );
-        }
-    }
-    loop {
+    let (job, summary, artifact, report) = loop {
         if matches!(
             control_poller
                 .wait_until_running_or_stopped(&pause_signal)
@@ -1087,85 +1121,142 @@ async fn run_pipeline(
         ) {
             return Ok(());
         }
-        if mark_job_finished(store, &job.id, &translations)? {
-            break;
+        let publication = super::output::Publication::new(&output)?;
+        rebuild_epub_with_options(
+            &book,
+            &block_translations,
+            &publication.staged,
+            &rebuild_options,
+        )?;
+        if validation_runtime.validate_output {
+            let validation_path = validate::default_report_path(&output);
+            let failed = publication.validate(strict_epubcheck)?;
+            if print_stdout {
+                println!("Validation report: {}", validation_path.display());
+            }
+            if failed {
+                store.mark_job_failed(&job.id)?;
+                let recovery = publication.keep_failed();
+                anyhow::bail!(
+                    "rebuilt EPUB failed validation. Inspect the draft and report in {}",
+                    recovery.display()
+                );
+            }
+        }
+        let target_status = compute_finished_job_status(store, &job.id, &translations)?;
+        segment_records = store.segment_records(&job.id)?;
+        let current_job = store
+            .get_job(&job.id)?
+            .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after resume", job.id))?;
+        let mut summary = store
+            .summary(&job.id)?
+            .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after resume", job.id))?;
+        summary.status = target_status.as_db_text().to_owned();
+        let qa_inputs = translations
+            .iter()
+            .map(|translation| {
+                TranslationQaInput::new(
+                    translation.segment_id.0.clone(),
+                    matches!(
+                        translation.status,
+                        SegmentStatus::Succeeded | SegmentStatus::SkippedCached
+                    ),
+                    translation.joined_text(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let corrected_segments = store
+            .load_terminal_segment_translations(&job.id)?
+            .iter()
+            .filter(|translation| translation.human_corrected)
+            .count();
+        // A repeat resume may still have unresolved work. Keep the existing
+        // export intact and make the draft and its reports discoverable.
+        let draft = (summary.failed > 0 || summary.needs_review > 0) && output.try_exists()?;
+        let artifact = if draft {
+            publication.staged.clone()
+        } else {
+            output.clone()
+        };
+        let publish_result = (|| -> Result<Option<crate::report::ReportFiles>> {
+            crate::report::write_report_at(
+                ReportInput {
+                    job: &current_job,
+                    summary: &summary,
+                    segments: &segments,
+                    segment_records: &segment_records,
+                    translations: &qa_inputs,
+                    qa_reviews: &qa_reviews,
+                    qa_findings: store.segment_qa_findings(&job.id)?,
+                    performance: snapshot
+                        .events_path
+                        .as_ref()
+                        .and_then(|path| performance_summary_from_events(path).ok().flatten()),
+                    output: &artifact,
+                    corrected_segments,
+                },
+                &publication.staged,
+            )?;
+            if draft {
+                let folder = publication.keep_failed();
+                let report = crate::report::report_paths(&artifact);
+                let mut next_snapshot = snapshot.clone();
+                next_snapshot.report_json_path = Some(report.json.clone());
+                next_snapshot.report_markdown_path = Some(report.markdown.clone());
+                let config_json = serde_json::to_string(&next_snapshot)?;
+                if !store.finalize_draft_publication(
+                    &job.id,
+                    target_status,
+                    &report.json,
+                    &report.markdown,
+                    Some(&config_json),
+                )? {
+                    let _ = std::fs::remove_dir_all(&folder);
+                    return Ok(None);
+                }
+                *snapshot = next_snapshot;
+                eprintln!(
+                    "Previous export preserved. Draft and reports in {}",
+                    folder.display()
+                );
+                Ok(Some(report))
+            } else {
+                let target_reports = crate::report::report_paths(&output);
+                let mut next_snapshot = snapshot.clone();
+                next_snapshot.report_json_path = Some(target_reports.json);
+                next_snapshot.report_markdown_path = Some(target_reports.markdown);
+                let config_json = serde_json::to_string(&next_snapshot)?;
+                match publication.publish_durable(super::output::DurablePublishPlan {
+                    store,
+                    job_id: &job.id,
+                    prepare: super::output::PublishPrepare::TranslateOrResume {
+                        kind: "resume",
+                        reject_if_stopped_or_paused: true,
+                    },
+                    target_status,
+                    include_epub: true,
+                    include_reports: true,
+                    preserve_existing_on_incomplete: false,
+                    updated_config_json: Some(config_json),
+                })? {
+                    super::output::DurablePublishOutcome::Published(report) => {
+                        *snapshot = next_snapshot;
+                        Ok(Some(report))
+                    }
+                    super::output::DurablePublishOutcome::AbortedByControl => Ok(None),
+                }
+            }
+        })()
+        .inspect_err(|_| {
+            let _ = store.mark_job_failed(&job.id);
+        })?;
+        if let Some(report) = publish_result {
+            break (current_job, summary, artifact, report);
         }
         if job_was_stopped(store, &job.id)? {
             return Ok(());
         }
-    }
-    segment_records = store.segment_records(&job.id)?;
-
-    let job = store
-        .get_job(&job.id)?
-        .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after resume", job.id))?;
-    let summary = store
-        .summary(&job.id)?
-        .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after resume", job.id))?;
-    let qa_inputs = translations
-        .iter()
-        .map(|translation| {
-            TranslationQaInput::new(
-                translation.segment_id.0.clone(),
-                matches!(
-                    translation.status,
-                    SegmentStatus::Succeeded | SegmentStatus::SkippedCached
-                ),
-                translation.joined_text(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let corrected_segments = store
-        .load_terminal_segment_translations(&job.id)?
-        .iter()
-        .filter(|translation| translation.human_corrected)
-        .count();
-    // A repeat resume may still have unresolved work. Keep the existing
-    // export intact and make the draft and its reports discoverable.
-    let draft = (summary.failed > 0 || summary.needs_review > 0) && output.try_exists()?;
-    let artifact = if draft {
-        publication.staged.clone()
-    } else {
-        output.clone()
     };
-    let report = (|| -> Result<crate::report::ReportFiles> {
-        crate::report::write_report_at(
-            ReportInput {
-                job: &job,
-                summary: &summary,
-                segments: &segments,
-                segment_records: &segment_records,
-                translations: &qa_inputs,
-                qa_reviews: &qa_reviews,
-                qa_findings: store.segment_qa_findings(&job.id)?,
-                performance: snapshot
-                    .events_path
-                    .as_ref()
-                    .and_then(|path| performance_summary_from_events(path).ok().flatten()),
-                output: &artifact,
-                corrected_segments,
-            },
-            &publication.staged,
-        )?;
-        let report = if draft {
-            let folder = publication.keep_failed();
-            eprintln!(
-                "Previous export preserved. Draft and reports in {}",
-                folder.display()
-            );
-            crate::report::report_paths(&artifact)
-        } else {
-            publication.finish(false, false)?
-        };
-        store.update_job_report_paths(&job.id, &report.json, &report.markdown)?;
-        snapshot.report_json_path = Some(report.json.clone());
-        snapshot.report_markdown_path = Some(report.markdown.clone());
-        store.update_job_config_snapshot(&job.id, snapshot)?;
-        Ok(report)
-    })()
-    .inspect_err(|_| {
-        let _ = store.mark_job_failed(&job.id);
-    })?;
     reconfigure::clear_overrides_for_job(&job.id)?;
     progress.emit(ProgressEvent::ArtifactWritten {
         path: artifact.display().to_string(),

@@ -300,6 +300,7 @@ impl JobStore {
         let translation_attempts = delete_job_rows(&tx, "translation_attempts", job_id)?;
         let segments = delete_job_rows(&tx, "segments", job_id)?;
         let segment_flags = delete_job_rows(&tx, "segment_flags", job_id)?;
+        let _ = delete_job_rows(&tx, "pending_publications", job_id)?;
         // Read referenced artifacts while the job row still exists.
         let artifacts = artifact_paths(&tx, job_id)?;
         let removed_jobs = tx.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])?;

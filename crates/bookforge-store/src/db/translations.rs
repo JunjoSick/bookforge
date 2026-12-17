@@ -444,105 +444,11 @@ impl JobStore {
     }
 
     pub fn save_manual_correction(&self, request: SaveManualCorrection<'_>) -> Result<()> {
-        if request.translated_text.trim().is_empty() {
-            return Err(StoreError::InvalidCorrection(
-                "translation text cannot be empty".to_string(),
-            ));
-        }
-        if request.blocks.is_empty()
-            || request
-                .blocks
-                .iter()
-                .any(|block| block.text.trim().is_empty())
-        {
-            return Err(StoreError::InvalidCorrection(
-                "every corrected block must contain text".to_string(),
-            ));
-        }
-
-        let now = timestamp_string();
-        let translated_hash = stable_hash(request.translated_text);
         let mut conn = self.conn.borrow_mut();
         // IMMEDIATE so the policy checks below and the correction write are
         // atomic against other processes sharing the database file.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let job_status = tx
-            .query_row(
-                "SELECT status FROM jobs WHERE id = ?1",
-                params![request.job_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(job_status) = job_status else {
-            return Err(StoreError::NotFound(format!(
-                "job '{}' was not found",
-                request.job_id
-            )));
-        };
-        match JobStatus::from_db_text(&job_status) {
-            JobStatus::Running | JobStatus::Paused => {
-                return Err(StoreError::InvalidCorrection(format!(
-                    "job '{}' is {job_status}; stop it before applying a manual correction",
-                    request.job_id
-                )));
-            }
-            _ => {}
-        }
-
-        let prompt_version = tx
-            .query_row(
-                "SELECT prompt_version FROM segments WHERE job_id = ?1 AND id = ?2",
-                params![request.job_id, request.segment_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(prompt_version) = prompt_version else {
-            return Err(StoreError::NotFound(format!(
-                "segment '{}' was not found in job '{}'",
-                request.segment_id, request.job_id
-            )));
-        };
-
-        tx.execute(
-            "INSERT INTO translations
-             (segment_id, job_id, translated_text, provider, model, prompt_version, created_at,
-              origin, human_corrected, corrected_at)
-             VALUES (?1, ?2, ?3, 'manual', 'manual', ?4, ?5, 'manual', 1, ?5)
-             ON CONFLICT(job_id, segment_id) DO UPDATE SET
-               translated_text = excluded.translated_text,
-               provider = 'manual',
-               model = 'manual',
-               prompt_version = excluded.prompt_version,
-               created_at = excluded.created_at,
-               origin = 'manual',
-               human_corrected = 1,
-               corrected_at = excluded.corrected_at",
-            params![
-                request.segment_id,
-                request.job_id,
-                request.translated_text,
-                prompt_version,
-                now,
-            ],
-        )?;
-        replace_block_translations(&tx, request.job_id, request.segment_id, request.blocks)?;
-        tx.execute(
-            &format!(
-                "UPDATE segments
-                 SET status = '{}', translated_hash = ?1, error = NULL
-                 WHERE job_id = ?2 AND id = ?3",
-                SegmentStatus::Succeeded.as_db_text()
-            ),
-            params![translated_hash, request.job_id, request.segment_id],
-        )?;
-        tx.execute(
-            "DELETE FROM qa_findings WHERE job_id = ?1 AND segment_id = ?2",
-            params![request.job_id, request.segment_id],
-        )?;
-        tx.execute(
-            "UPDATE segment_flags SET consumed = 1 WHERE job_id = ?1 AND segment_id = ?2",
-            params![request.job_id, request.segment_id],
-        )?;
+        let job_status = save_manual_correction_on_tx(&tx, request)?;
         tx.commit()?;
         drop(conn);
 
@@ -1260,6 +1166,108 @@ pub(super) fn clear_segment_findings_on(
         params![job_id, segment_id],
     )?;
     Ok(())
+}
+
+pub(super) fn save_manual_correction_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    request: SaveManualCorrection<'_>,
+) -> Result<String> {
+    if request.translated_text.trim().is_empty() {
+        return Err(StoreError::InvalidCorrection(
+            "translation text cannot be empty".to_string(),
+        ));
+    }
+    if request.blocks.is_empty()
+        || request
+            .blocks
+            .iter()
+            .any(|block| block.text.trim().is_empty())
+    {
+        return Err(StoreError::InvalidCorrection(
+            "every corrected block must contain text".to_string(),
+        ));
+    }
+
+    let now = timestamp_string();
+    let translated_hash = stable_hash(request.translated_text);
+    let job_status = tx
+        .query_row(
+            "SELECT status FROM jobs WHERE id = ?1",
+            params![request.job_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(job_status) = job_status else {
+        return Err(StoreError::NotFound(format!(
+            "job '{}' was not found",
+            request.job_id
+        )));
+    };
+    match JobStatus::from_db_text(&job_status) {
+        JobStatus::Running | JobStatus::Paused => {
+            return Err(StoreError::InvalidCorrection(format!(
+                "job '{}' is {job_status}; stop it before applying a manual correction",
+                request.job_id
+            )));
+        }
+        _ => {}
+    }
+
+    let prompt_version = tx
+        .query_row(
+            "SELECT prompt_version FROM segments WHERE job_id = ?1 AND id = ?2",
+            params![request.job_id, request.segment_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(prompt_version) = prompt_version else {
+        return Err(StoreError::NotFound(format!(
+            "segment '{}' was not found in job '{}'",
+            request.segment_id, request.job_id
+        )));
+    };
+
+    tx.execute(
+        "INSERT INTO translations
+         (segment_id, job_id, translated_text, provider, model, prompt_version, created_at,
+          origin, human_corrected, corrected_at)
+         VALUES (?1, ?2, ?3, 'manual', 'manual', ?4, ?5, 'manual', 1, ?5)
+         ON CONFLICT(job_id, segment_id) DO UPDATE SET
+           translated_text = excluded.translated_text,
+           provider = 'manual',
+           model = 'manual',
+           prompt_version = excluded.prompt_version,
+           created_at = excluded.created_at,
+           origin = 'manual',
+           human_corrected = 1,
+           corrected_at = excluded.corrected_at",
+        params![
+            request.segment_id,
+            request.job_id,
+            request.translated_text,
+            prompt_version,
+            now,
+        ],
+    )?;
+    replace_block_translations(tx, request.job_id, request.segment_id, request.blocks)?;
+    tx.execute(
+        &format!(
+            "UPDATE segments
+             SET status = '{}', translated_hash = ?1, error = NULL
+             WHERE job_id = ?2 AND id = ?3",
+            SegmentStatus::Succeeded.as_db_text()
+        ),
+        params![translated_hash, request.job_id, request.segment_id],
+    )?;
+    tx.execute(
+        "DELETE FROM qa_findings WHERE job_id = ?1 AND segment_id = ?2",
+        params![request.job_id, request.segment_id],
+    )?;
+    tx.execute(
+        "UPDATE segment_flags SET consumed = 1 WHERE job_id = ?1 AND segment_id = ?2",
+        params![request.job_id, request.segment_id],
+    )?;
+    Ok(job_status)
 }
 
 fn replace_block_translations(

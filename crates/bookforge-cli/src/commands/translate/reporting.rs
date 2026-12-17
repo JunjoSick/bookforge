@@ -6,13 +6,14 @@ use bookforge_core::{
 };
 use bookforge_epub::{RebuildOptions, rebuild_epub_with_options};
 use bookforge_llm::{QaSegmentReview, SegmentTranslation};
-use bookforge_store::{JobRecord, JobStore};
+use bookforge_store::{JobRecord, JobStatus, JobStore};
 
 use crate::{
+    commands::output::{DurablePublishOutcome, DurablePublishPlan, Publication, PublishPrepare},
     commands::validate,
     cost::estimate_cost_usd_with_cached,
     performance::performance_summary_from_events,
-    report::{ReportFiles, ReportInput, TranslationQaInput, write_report},
+    report::{ReportInput, TranslationQaInput},
 };
 
 pub fn block_translations(translations: &[SegmentTranslation]) -> Vec<BlockTranslation> {
@@ -91,8 +92,8 @@ pub fn print_summary_rebuild_and_report(
     validate_output: bool,
     strict_epubcheck: bool,
     print_stdout: bool,
-) -> Result<()> {
-    let publication = crate::commands::output::Publication::new(&config.output)?;
+) -> Result<bool> {
+    let publication = Publication::new(&config.output)?;
     let block_translations = block_translations(translations);
     rebuild_epub_for_job(
         store,
@@ -110,14 +111,19 @@ pub fn print_summary_rebuild_and_report(
             println!("Validation report: {}", validation_path.display());
         }
         if failed {
-            store.mark_job_failed(&job.id)?;
             validation_failure = Some(validation_path);
         }
     }
 
-    let summary = store
+    let target_status = if validation_failure.is_some() {
+        JobStatus::Failed
+    } else {
+        super::compute_finished_job_status(store, &job.id, translations)?
+    };
+    let mut summary = store
         .summary(&job.id)?
         .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after translation", job.id))?;
+    summary.status = target_status.as_db_text().to_owned();
     let report_job = store
         .get_job(&job.id)?
         .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after translation", job.id))?;
@@ -159,11 +165,24 @@ pub fn print_summary_rebuild_and_report(
         },
         &publication.staged,
     )?;
-    let report = publication.finish(
-        validation_failure.is_some(),
-        summary.failed > 0 || summary.needs_review > 0,
-    )?;
-    store.update_job_report_paths(&job.id, &report.json, &report.markdown)?;
+    let report = match publication.publish_durable(DurablePublishPlan {
+        store,
+        job_id: &job.id,
+        prepare: PublishPrepare::TranslateOrResume {
+            kind: "translate",
+            reject_if_stopped_or_paused: true,
+        },
+        target_status,
+        include_epub: validation_failure.is_none(),
+        include_reports: true,
+        preserve_existing_on_incomplete: validation_failure.is_some()
+            || summary.failed > 0
+            || summary.needs_review > 0,
+        updated_config_json: None,
+    })? {
+        DurablePublishOutcome::Published(report) => report,
+        DurablePublishOutcome::AbortedByControl => return Ok(false),
+    };
 
     if let Some(validation_path) = validation_failure {
         anyhow::bail!(
@@ -183,68 +202,7 @@ pub fn print_summary_rebuild_and_report(
         );
     }
 
-    Ok(())
-}
-
-/// Refreshes the on-disk QA report (`{stem}.report.json` / `.report.md`) for
-/// a job entirely from store-backed data, without requiring the in-memory
-/// run results (`SegmentTranslation`, `QaSegmentReview`) that only exist
-/// during a live translate/resume run. Used after a manual correction, whose
-/// invocation is a separate process from the original run — the correction
-/// itself is already durably persisted by the time this runs, so this is a
-/// best-effort refresh of a secondary artifact, not part of the correction's
-/// atomicity contract.
-///
-/// QA-review-derived warnings (from an optional double-check pass) cannot be
-/// reconstructed here since they are never persisted to the store; the
-/// refreshed report simply omits them, which is correct because a segment
-/// that was just manually corrected has no meaningful stale AI QA verdict to
-/// preserve anyway.
-pub(crate) fn regenerate_report_after_correction(
-    store: &JobStore,
-    job: &JobRecord,
-    segments: &[Segment],
-) -> Result<ReportFiles> {
-    let summary = store
-        .summary(&job.id)?
-        .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after correction", job.id))?;
-    let report_job = store
-        .get_job(&job.id)?
-        .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after correction", job.id))?;
-    let segment_records = store.segment_records(&job.id)?;
-    let stored_translations = store.load_terminal_segment_translations(&job.id)?;
-    let corrected_segments = stored_translations
-        .iter()
-        .filter(|translation| translation.human_corrected)
-        .count();
-    let qa_inputs = stored_translations
-        .iter()
-        .map(|translation| {
-            TranslationQaInput::new(
-                translation.segment_id.clone(),
-                matches!(translation.status.as_str(), "succeeded" | "skipped_cached"),
-                translation.translated_text.clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let performance = report_job
-        .events_path
-        .as_ref()
-        .and_then(|path| performance_summary_from_events(path).ok().flatten());
-    let report = write_report(ReportInput {
-        job: &report_job,
-        summary: &summary,
-        segments,
-        segment_records: &segment_records,
-        translations: &qa_inputs,
-        qa_reviews: &[],
-        qa_findings: store.segment_qa_findings(&job.id)?,
-        performance,
-        output: &report_job.output_path,
-        corrected_segments,
-    })?;
-    store.update_job_report_paths(&job.id, &report.json, &report.markdown)?;
-    Ok(report)
+    Ok(true)
 }
 
 pub fn rebuild_options_from_snapshot(snapshot: &RunConfigSnapshot) -> RebuildOptions {

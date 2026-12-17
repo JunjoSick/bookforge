@@ -93,6 +93,7 @@ pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()>
         RetryPreflight::Blocked(reason) => anyhow::bail!("{reason}"),
         RetryPreflight::Ready(claim) => Some(claim),
     };
+    super::output::recover_pending_publication(&store, &args.job_id)?;
 
     let mut guided = 0usize;
     if job.target_lang.eq_ignore_ascii_case("Toki Pona")
