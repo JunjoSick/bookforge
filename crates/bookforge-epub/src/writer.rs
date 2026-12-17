@@ -27,8 +27,8 @@ use crate::{
     util::{
         MAX_MARKER_DEPTH, attr_value_unescaped, commit_staged_output, create_sibling_work_file,
         deterministic_zip_time, is_xhtml_resource_name, join_epub_path, local_name, marker_id,
-        never_translate_element, normalize_translation_entities, package_base_dir,
-        resolve_general_ref, validate_xml,
+        normalize_translation_entities, opaque_subtree, package_base_dir, resolve_general_ref,
+        validate_xml,
     },
     xml_text::read_text_chunk,
 };
@@ -1215,11 +1215,12 @@ fn patch_xhtml_with_specs(
                 if let Some(patch) = patch_map.get(path.as_slice()).copied() {
                     matched_paths.insert(patch.dom_path.0.as_slice());
                     let buffered = buffer_until_matching_end(&mut reader)?;
-                    // <hgroup> permits only heading children: a sibling
-                    // <p> after a heading inside the group would trip
-                    // EPUBCheck RSC-005, so those patches degrade to an
-                    // inline span appended to the heading itself.
-                    let inside_hgroup = stack.iter().any(|frame| frame.name == b"hgroup");
+                    // Headings in hgroup and navigation labels cannot be
+                    // followed by arbitrary siblings. Keep their translation
+                    // inside the existing heading or link.
+                    let inline_only = stack
+                        .iter()
+                        .any(|frame| matches!(frame.name.as_slice(), b"hgroup" | b"nav"));
                     match options.mode {
                         BilingualMode::Replace => {
                             write_replace_block(
@@ -1240,7 +1241,7 @@ fn patch_xhtml_with_specs(
                                 options,
                                 &path,
                                 &mut skipped_blocks,
-                                inside_hgroup,
+                                inline_only,
                             )?;
                         }
                     }
@@ -1299,6 +1300,18 @@ fn patch_xhtml_with_specs(
                             BilingualMode::Replace => {
                                 write_plain_text(&mut writer, leading)?;
                                 writer.write_event(translation_text_event(trimmed.translation))?;
+                                write_plain_text(&mut writer, trailing)?;
+                            }
+                            BilingualMode::AppendBlock
+                                if stack.iter().any(|frame| {
+                                    matches!(
+                                        frame.name.as_slice(),
+                                        b"nav" | b"a" | b"span" | b"hgroup"
+                                    )
+                                }) =>
+                            {
+                                write_events(&mut writer, &chunk.events)?;
+                                write_inline_translation_span(&mut writer, trimmed, &[], options)?;
                                 write_plain_text(&mut writer, trailing)?;
                             }
                             BilingualMode::AppendText => {
@@ -1472,7 +1485,7 @@ fn write_append_block(
     options: &RebuildOptions,
     path: &[usize],
     skipped_blocks: &mut usize,
-    inside_hgroup: bool,
+    inline_only: bool,
 ) -> Result<()> {
     if !source_has_visible_text(&buffered.events) || patch.translation.trim().is_empty() {
         write_events(writer, &buffered.events)?;
@@ -1481,7 +1494,13 @@ fn write_append_block(
     }
 
     let mut action = append_action(&original_start, patch, options.mode);
-    if inside_hgroup && matches!(action, AppendAction::SiblingParagraph { .. }) {
+    if inline_only
+        && (matches!(action, AppendAction::SiblingParagraph { .. })
+            || matches!(
+                local_name(original_start.name().as_ref().as_bytes()),
+                b"a" | b"span"
+            ))
+    {
         action = AppendAction::InlineAtEnd;
     }
     match action {
@@ -1726,7 +1745,25 @@ fn render_translation_for_append(
 ) -> Result<Vec<Event<'static>>> {
     if let Some(_block) = patch.block {
         let rendered = marked_translation_rendered(patch.translation, original_events)?;
-        return Ok(flatten_block_level_events(rendered));
+        let mut events = flatten_block_level_events(rendered);
+        // Keep the original fragment targets and their backlinks unique.
+        // Cloned links still point at the original targets, even across files.
+        for event in &mut events {
+            if let Event::Start(element) | Event::Empty(element) = event {
+                let mut copy = element.clone();
+                copy.clear_attributes();
+                let anchor = local_name(element.name().as_ref().as_bytes()) == b"a";
+                for attr in element.attributes() {
+                    let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+                    let key = attr.key.as_ref().as_bytes();
+                    if !matches!(key, b"id" | b"xml:id") && !(anchor && key == b"name") {
+                        copy.push_attribute(attr);
+                    }
+                }
+                *element = copy;
+            }
+        }
+        return Ok(events);
     }
     Ok(vec![translation_text_event(patch.translation)])
 }
@@ -2078,7 +2115,7 @@ fn scan_block_events(events: &[Event<'static>]) -> Result<BlockScan> {
                 let name = local_name(element.name().as_ref().as_bytes()).to_vec();
                 // Opaque subtrees are atomic reference markers (`rN`), like
                 // empty elements; ordinary children are paired (`mN`).
-                let opaque = never_translate_element(&name);
+                let opaque = opaque_subtree(element, true)?;
                 let id = marker_id(if opaque { "r" } else { "m" }, marker_ordinal);
                 marker_ordinal += 1;
                 insert_pending_boundary(
@@ -3685,6 +3722,65 @@ mod tests {
         );
         assert!(!patched.contains("<dc:language>en</dc:language>"));
         validate_xml(&patched).expect("patched OPF should remain XML");
+    }
+
+    #[test]
+    fn bilingual_navigation_keeps_one_heading_and_translates_the_label_in_its_link() {
+        let heading = plain_block("h", DomPath(vec![0, 0]), BlockKind::Heading(2), "Contents");
+        let label = plain_block(
+            "a",
+            DomPath(vec![0, 1, 0, 0]),
+            BlockKind::Paragraph,
+            "Entry",
+        );
+        for mode in [BilingualMode::AppendBlock, BilingualMode::AppendText] {
+            let result = patch_xhtml_blocks_with_options(
+                r##"<nav><h2>Contents</h2><ol><li><a href="#target">Entry</a></li></ol></nav>"##,
+                &[
+                    BlockPatch {
+                        block: &heading,
+                        translation: "Indice",
+                    },
+                    BlockPatch {
+                        block: &label,
+                        translation: "Voce",
+                    },
+                ],
+                &append_options(mode),
+            )
+            .unwrap();
+            assert!(result.xhtml.contains("Indice</span></h2><ol>"));
+            assert!(result.xhtml.contains("Voce</span></a></li>"));
+            assert_eq!(result.xhtml.matches("href=").count(), 1);
+            assert!(!result.xhtml.contains("<p"));
+        }
+    }
+
+    #[test]
+    fn appended_copy_leaves_note_targets_on_the_original_and_flattens_footers() {
+        let block = plain_block("b", DomPath(vec![0, 0]), BlockKind::ListItem, "Source");
+        for mode in [BilingualMode::AppendBlock, BilingualMode::AppendText] {
+            let result = patch_xhtml_blocks_with_options(
+                r##"<ol><li><footer><a id="ref" xml:id="ref" href="#note">Back</a><br id="break"/></footer></li></ol>"##,
+                &[BlockPatch { block: &block, translation: "<m1><m2>Indietro</m2><r3/></m1>" }], &append_options(mode)).unwrap();
+            assert_eq!(result.xhtml.matches("id=\"ref\"").count(), 2);
+            assert_eq!(result.xhtml.matches("id=\"break\"").count(), 1);
+            assert_eq!(result.xhtml.matches("href=\"#note\"").count(), 2);
+            assert_eq!(result.xhtml.matches("<footer>").count(), 1);
+            assert!(result.xhtml.contains("Indietro"));
+        }
+    }
+
+    #[test]
+    fn replace_preserves_nested_protected_markup_and_code() {
+        let block = plain_block("b", DomPath(vec![0]), BlockKind::Paragraph, "Before");
+        let result = patch_xhtml_blocks(
+            r#"<p>Before <code>x + y</code> <span translate="no"><em>Exact</em> text</span> <i>tail</i></p>"#,
+            &[BlockPatch { block: &block, translation: "Prima <r1/> <r2/> <m3>dopo</m3>" }]).unwrap();
+        assert_eq!(
+            result.xhtml,
+            r#"<p>Prima <code>x + y</code> <span translate="no"><em>Exact</em> text</span> <i>dopo</i></p>"#
+        );
     }
 
     #[test]
