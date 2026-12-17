@@ -32,7 +32,7 @@ required_checks=(
   "test (windows-msvc)"
   "clippy (macos)"
   "msrv (1.89.0)"
-  "corpus (small)"
+  "corpus (EPUB)"
   "RustSec advisory audit"
   "CodeQL (Rust)"
 )

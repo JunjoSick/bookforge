@@ -146,9 +146,11 @@ jobs:
       # transitive MSRV climbed. See docs/msrv-audit.md before raising the floor.
       - run: cargo check --workspace --all-targets --locked
 
-  corpus-small:
-    name: corpus (small)
-    if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+  # Keep a single required check on the commit across push and nightly runs.
+  corpus:
+    name: corpus (EPUB)
+    env:
+      CORPUS_SIZE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'large' || 'small' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -178,38 +180,5 @@ jobs:
           echo "6c07e68584b2e2ce2f89fe06e1246dfead3eb36b46b340e7d93524f29dcff6c5  .tools/epubcheck.zip" | sha256sum --check --strict -
           unzip -q .tools/epubcheck.zip -d .tools
           echo "BOOKFORGE_EPUBCHECK=$GITHUB_WORKSPACE/.tools/epubcheck-5.3.0/epubcheck.jar" >> "$GITHUB_ENV"
-      - run: bash scripts/corpus-fetch.sh small
-      - run: bash scripts/corpus-smoke.sh small
-
-  corpus-large:
-    name: corpus (full)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        with:
-          distribution: temurin
-          java-version: "17"
-          verify-signature: true
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - name: Install EPUBCheck 5.3.0
-        run: |
-          mkdir -p .tools
-          curl --fail --location --retry 3 \
-            --output .tools/epubcheck.zip \
-            https://github.com/w3c/epubcheck/releases/download/v5.3.0/epubcheck-5.3.0.zip
-          # Pinned release; sha256 verified (computed from the official w3c/epubcheck v5.3.0 asset).
-          echo "6c07e68584b2e2ce2f89fe06e1246dfead3eb36b46b340e7d93524f29dcff6c5  .tools/epubcheck.zip" | sha256sum --check --strict -
-          unzip -q .tools/epubcheck.zip -d .tools
-          echo "BOOKFORGE_EPUBCHECK=$GITHUB_WORKSPACE/.tools/epubcheck-5.3.0/epubcheck.jar" >> "$GITHUB_ENV"
-      - run: bash scripts/corpus-fetch.sh large
-      - run: bash scripts/corpus-smoke.sh large
+      - run: bash scripts/corpus-fetch.sh "$CORPUS_SIZE"
+      - run: bash scripts/corpus-smoke.sh "$CORPUS_SIZE"

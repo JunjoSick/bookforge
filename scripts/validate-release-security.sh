@@ -72,7 +72,7 @@ for check_name in \
   'test (windows-msvc)' \
   'clippy (macos)' \
   'msrv (1.89.0)' \
-  'corpus (small)' \
+  'corpus (EPUB)' \
   'RustSec advisory audit' \
   'CodeQL (Rust)'; do
   grep -F -q "$check_name" "$GATES" \
