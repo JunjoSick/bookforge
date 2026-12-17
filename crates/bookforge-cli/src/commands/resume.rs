@@ -927,12 +927,17 @@ async fn run_pipeline(
     });
     emit_restored_progress(store, &job.id, &pending_segments, progress.as_ref())?;
     store.mark_job_running(&job.id)?;
+    let ledger =
+        crate::accounting::JobLedgerHandle::new(store.path().to_path_buf(), job.id.clone());
 
     if !pending_segments.is_empty() {
         match job.provider.as_str() {
             "mock" => {
                 let provider =
-                    MockProvider::new(mock_mode(&snapshot.model), &snapshot.target_language);
+                    MockProvider::new(mock_mode(&snapshot.model), &snapshot.target_language)
+                        .with_attempt_observer(
+                            ledger.observer(bookforge_llm::AttemptPhase::Primary),
+                        );
                 run_checkpointed_translation(
                     provider,
                     &pending_segments,
@@ -955,7 +960,8 @@ async fn run_pipeline(
                 let provider = OpenAiCompatibleProvider::new_with_cancel(
                     provider_config,
                     stop_cancel_token.clone(),
-                )?;
+                )?
+                .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Primary));
                 run_checkpointed_translation(
                     provider,
                     &pending_segments,
@@ -1011,6 +1017,7 @@ async fn run_pipeline(
         args.qa_max_output_tokens,
         progress.clone(),
         stop_cancel_token.clone(),
+        &ledger,
     )
     .await?;
     if matches!(
@@ -1037,6 +1044,7 @@ async fn run_pipeline(
         &run_config,
         Some(&mut control_poller),
         progress.clone(),
+        Some(&ledger),
         print_stdout,
     )
     .await?;
@@ -1079,6 +1087,7 @@ async fn run_pipeline(
             &double_check_runtime.settings,
             progress.clone(),
             stop_cancel_token.clone(),
+            &ledger,
         )
         .await
         {
@@ -1192,6 +1201,7 @@ async fn run_pipeline(
                         .events_path
                         .as_ref()
                         .and_then(|path| performance_summary_from_events(path).ok().flatten()),
+                    attempt_ledger: Some(store.job_attempt_ledger_summary(&job.id)?),
                     output: &artifact,
                     corrected_segments,
                 },
@@ -1550,6 +1560,7 @@ async fn qa_after_resume(
     qa_max_output_tokens: Option<u32>,
     progress: Arc<dyn ProgressSink>,
     stop_cancel_token: tokio_util::sync::CancellationToken,
+    ledger: &crate::accounting::JobLedgerHandle,
 ) -> Result<Vec<QaSegmentReview>> {
     let qa_config = &settings.qa;
     let provider_name = qa_config.provider.as_deref().unwrap_or(&snapshot.provider);
@@ -1568,7 +1579,8 @@ async fn qa_after_resume(
 
     match provider_name {
         "mock" => {
-            let provider = MockProvider::new(mock_mode(model), &job.target_lang);
+            let provider = MockProvider::new(mock_mode(model), &job.target_lang)
+                .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Qa));
             Ok(qa_reviews_for_mode_with_max_output_tokens(
                 ProgressRequestProvider::new(provider, progress),
                 segments,
@@ -1590,7 +1602,8 @@ async fn qa_after_resume(
                 settings,
             )?;
             let provider =
-                OpenAiCompatibleProvider::new_with_cancel(provider_config, stop_cancel_token)?;
+                OpenAiCompatibleProvider::new_with_cancel(provider_config, stop_cancel_token)?
+                    .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Qa));
             Ok(qa_reviews_for_mode_with_max_output_tokens(
                 ProgressRequestProvider::new(provider, progress),
                 segments,
@@ -1616,6 +1629,7 @@ async fn double_check_after_resume(
     settings: &ResolvedRunSettings,
     progress: Arc<dyn ProgressSink>,
     stop_cancel_token: tokio_util::sync::CancellationToken,
+    ledger: &crate::accounting::JobLedgerHandle,
 ) -> Result<Vec<String>> {
     // Nothing reviewable (e.g. every segment is human-accepted): construct no
     // provider and spend nothing.
@@ -1643,7 +1657,8 @@ async fn double_check_after_resume(
 
     let corrections = match provider_name {
         "mock" => {
-            let provider = MockProvider::new(mock_mode(model), &job.target_lang);
+            let provider = MockProvider::new(mock_mode(model), &job.target_lang)
+                .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck));
             run_double_check(
                 ProgressRequestProvider::new(provider, progress),
                 segments,
@@ -1663,7 +1678,10 @@ async fn double_check_after_resume(
                 settings,
             )?;
             let provider =
-                OpenAiCompatibleProvider::new_with_cancel(provider_config, stop_cancel_token)?;
+                OpenAiCompatibleProvider::new_with_cancel(provider_config, stop_cancel_token)?
+                    .with_attempt_observer(
+                        ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck),
+                    );
             run_double_check(
                 ProgressRequestProvider::new(provider, progress),
                 segments,

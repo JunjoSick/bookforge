@@ -936,6 +936,140 @@ impl JobStore {
         Ok(ordinal)
     }
 
+    /// Record the start of one actual wire send before bytes leave the socket.
+    /// Multi-segment batch/review sends store `segment_id = NULL` on the single
+    /// ledger row and link every covered segment via `translation_attempt_segments`
+    /// so tokens and send counts are never double-counted across a batch.
+    pub fn begin_wire_attempt(&self, request: BeginWireAttempt<'_>) -> Result<i64> {
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_job_exists(&tx, request.job_id)?;
+        let phase = match request.phase {
+            Some(phase) => phase,
+            None => infer_attempt_phase_on(&tx, request.job_id, request.provider, request.model)?,
+        };
+        let mut unique_segments = Vec::new();
+        for seg_id in request.segment_ids {
+            if !unique_segments.iter().any(|existing| existing == seg_id)
+                && segment_exists_on(&tx, request.job_id, seg_id)?
+            {
+                unique_segments.push(seg_id.clone());
+            }
+        }
+        let single_segment = if unique_segments.len() == 1 {
+            Some(unique_segments[0].as_str())
+        } else {
+            None
+        };
+        let now = timestamp_string();
+        let next_ordinal: i64 = match single_segment {
+            Some(seg_id) => tx.query_row(
+                "SELECT COALESCE(MAX(attempt_ordinal), 0) + 1
+                 FROM translation_attempts
+                 WHERE job_id = ?1 AND segment_id = ?2",
+                params![request.job_id, seg_id],
+                |row| row.get(0),
+            )?,
+            None => tx.query_row(
+                "SELECT COALESCE(MAX(attempt_ordinal), 0) + 1
+                 FROM translation_attempts
+                 WHERE job_id = ?1 AND segment_id IS NULL",
+                params![request.job_id],
+                |row| row.get(0),
+            )?,
+        };
+        tx.execute(
+            "INSERT INTO translation_attempts
+             (attempt_uid, job_id, invocation_id, segment_id, batch_id, phase, attempt_ordinal,
+              provider, model, outcome, retry_reason, billing_unknown, started_at_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'in_flight', ?10, 1, ?11, ?12)",
+            params![
+                request.attempt_uid,
+                request.job_id,
+                request.invocation_id,
+                single_segment,
+                request.batch_id,
+                phase.as_db_text(),
+                next_ordinal,
+                request.provider,
+                request.model,
+                request.retry_reason,
+                request.started_at_ms as i64,
+                now,
+            ],
+        )?;
+        let attempt_id = tx.last_insert_rowid();
+        for seg_id in &unique_segments {
+            tx.execute(
+                "INSERT OR IGNORE INTO translation_attempt_segments (attempt_id, job_id, segment_id)
+                 VALUES (?1, ?2, ?3)",
+                params![attempt_id, request.job_id, seg_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(attempt_id)
+    }
+
+    /// Transition an `'in_flight'` wire attempt to its terminal outcome once.
+    /// After this commit the SQLite update trigger permanently freezes the row.
+    pub fn finish_wire_attempt(&self, update: FinishWireAttempt<'_>) -> Result<()> {
+        if update.outcome == TranslationAttemptOutcome::InFlight {
+            return Err(StoreError::Serialization(
+                "finish_wire_attempt requires a terminal outcome".to_string(),
+            ));
+        }
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE translation_attempts
+             SET outcome = ?1,
+                 http_status = ?2,
+                 finish_reason = ?3,
+                 retry_reason = COALESCE(?4, retry_reason),
+                 latency_ms = ?5,
+                 billing_unknown = ?6,
+                 error = ?7,
+                 input_tokens = ?8,
+                 input_cached_tokens = ?9,
+                 output_tokens = ?10,
+                 cost_estimate = ?11,
+                 finished_at_ms = ?12
+             WHERE attempt_uid = ?13 AND outcome = 'in_flight'",
+            params![
+                update.outcome.as_db_text(),
+                update.http_status.map(i64::from),
+                update.finish_reason,
+                update.retry_reason,
+                update.latency_ms as i64,
+                i64::from(update.billing_unknown),
+                update.error,
+                update.input_tokens.map(|v| v as i64),
+                update.input_cached_tokens.map(|v| v as i64),
+                update.output_tokens.map(|v| v as i64),
+                update.cost_estimate,
+                update.finished_at_ms as i64,
+                update.attempt_uid,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return the segment IDs associated with one attempt row (via either the
+    /// join table or the single-segment column).
+    pub fn attempt_segment_ids(&self, attempt_id: i64) -> Result<Vec<String>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT segment_id FROM translation_attempt_segments
+             WHERE attempt_id = ?1
+             ORDER BY segment_id",
+        )?;
+        let rows = stmt
+            .query_map(params![attempt_id], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Read back attempt rows, optionally filtered by segment and/or phase.
     /// Unknown jobs return an empty vec (matching the other read APIs).
     pub fn translation_attempts(
@@ -946,22 +1080,28 @@ impl JobStore {
     ) -> Result<Vec<TranslationAttemptRecord>> {
         let conn = self.conn.borrow();
         let mut sql = String::from(
-            "SELECT id, job_id, segment_id, batch_id, phase, attempt_ordinal,
-                    provider, model, outcome, error,
+            "SELECT id, attempt_uid, job_id, invocation_id, segment_id, batch_id, phase,
+                    attempt_ordinal, provider, model, outcome, http_status, finish_reason,
+                    retry_reason, latency_ms, billing_unknown, error,
                     input_tokens, input_cached_tokens, output_tokens,
-                    cost_estimate, created_at
-             FROM translation_attempts
-             WHERE job_id = ?1",
+                    cost_estimate, started_at_ms, finished_at_ms, created_at
+             FROM translation_attempts a
+             WHERE a.job_id = ?1",
         );
         if segment_id.is_some() {
-            sql.push_str(" AND segment_id = ?2");
+            sql.push_str(
+                " AND (a.segment_id = ?2 OR EXISTS (
+                    SELECT 1 FROM translation_attempt_segments tas
+                    WHERE tas.attempt_id = a.id AND tas.segment_id = ?2
+                  ))",
+            );
         }
         // `phase` comes from the fixed enum vocabulary (never user input), so
         // embedding its literal mirrors the established status.sql_set pattern.
         if let Some(phase) = phase {
-            sql.push_str(&format!(" AND phase = '{}'", phase.as_db_text()));
+            sql.push_str(&format!(" AND a.phase = '{}'", phase.as_db_text()));
         }
-        sql.push_str(" ORDER BY attempt_ordinal, id");
+        sql.push_str(" ORDER BY a.id");
         let mut stmt = conn.prepare(&sql)?;
         // Bind only the parameters the built SQL actually declares: `?2` is
         // present only when a segment filter was requested.
@@ -974,20 +1114,29 @@ impl JobStore {
         let rows = stmt.query_map(param_refs.as_slice(), |row| {
             Ok(TranslationAttemptRecord {
                 id: row.get(0)?,
-                job_id: row.get(1)?,
-                segment_id: row.get(2)?,
-                batch_id: row.get(3)?,
-                phase: row.get(4)?,
-                attempt_ordinal: row.get::<_, i64>(5)? as usize,
-                provider: row.get(6)?,
-                model: row.get(7)?,
-                outcome: row.get(8)?,
-                error: row.get(9)?,
-                input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
-                input_cached_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
-                output_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
-                cost_estimate: row.get(13)?,
-                created_at: row.get(14)?,
+                attempt_uid: row.get(1)?,
+                job_id: row.get(2)?,
+                invocation_id: row.get(3)?,
+                segment_id: row.get(4)?,
+                batch_id: row.get(5)?,
+                phase: row.get(6)?,
+                attempt_ordinal: row.get::<_, i64>(7)? as usize,
+                provider: row.get(8)?,
+                model: row.get(9)?,
+                outcome: row.get(10)?,
+                http_status: row.get::<_, Option<i64>>(11)?.map(|v| v as u16),
+                finish_reason: row.get(12)?,
+                retry_reason: row.get(13)?,
+                latency_ms: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+                billing_unknown: row.get::<_, i64>(15)? != 0,
+                error: row.get(16)?,
+                input_tokens: row.get::<_, Option<i64>>(17)?.map(|v| v as u64),
+                input_cached_tokens: row.get::<_, Option<i64>>(18)?.map(|v| v as u64),
+                output_tokens: row.get::<_, Option<i64>>(19)?.map(|v| v as u64),
+                cost_estimate: row.get(20)?,
+                started_at_ms: row.get::<_, Option<i64>>(21)?.map(|v| v as u64),
+                finished_at_ms: row.get::<_, Option<i64>>(22)?.map(|v| v as u64),
+                created_at: row.get(23)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1012,6 +1161,80 @@ impl JobStore {
                     input_cached_tokens: row.get::<_, i64>(2)? as u64,
                     output_tokens: row.get::<_, i64>(3)? as u64,
                     cost_estimate: row.get(4)?,
+                })
+            },
+        )
+        .map_err(StoreError::from)
+    }
+
+    /// Lifetime wire-send breakdown for one job, separating actual sends,
+    /// completed calls, failures, cancellations, and unknown billing.
+    /// Tolerates read-only legacy databases predating migration 14.
+    pub fn job_attempt_ledger_summary(&self, job_id: &str) -> Result<JobAttemptLedgerSummary> {
+        let conn = self.conn.borrow();
+        let has_v14 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('translation_attempts') WHERE name = 'billing_unknown')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_v14 {
+            let legacy = self.translation_attempt_summary(job_id)?;
+            return Ok(JobAttemptLedgerSummary {
+                actual_sends: legacy.attempts,
+                completed_calls: legacy.attempts,
+                input_tokens: legacy.input_tokens,
+                input_cached_tokens: legacy.input_cached_tokens,
+                output_tokens: legacy.output_tokens,
+                known_cost_usd: (legacy.attempts > 0 && legacy.cost_estimate > 0.0)
+                    .then_some(legacy.cost_estimate),
+                known_cost_micros: (legacy.cost_estimate.max(0.0) * 1_000_000.0).round() as u64,
+                ..JobAttemptLedgerSummary::default()
+            });
+        }
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN outcome != 'skipped' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN outcome = 'partial' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN outcome = 'cancelled' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN outcome IN ('in_flight', 'unknown') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN http_status = 429 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN outcome IN ('success', 'partial', 'in_flight', 'unknown', 'cancelled')
+                    AND (input_tokens IS NULL OR output_tokens IS NULL) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN billing_unknown != 0
+                    OR (outcome IN ('success', 'partial', 'in_flight', 'unknown', 'cancelled')
+                        AND cost_estimate IS NULL) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(input_cached_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COUNT(cost_estimate),
+                COALESCE(SUM(cost_estimate), 0.0),
+                COALESCE(SUM(CASE WHEN cost_estimate IS NOT NULL
+                    THEN CAST(ROUND(cost_estimate * 1000000.0) AS INTEGER) ELSE 0 END), 0)
+             FROM translation_attempts
+             WHERE job_id = ?1",
+            params![job_id],
+            |row| {
+                let priced_count = row.get::<_, i64>(12)? as usize;
+                let cost_sum = row.get::<_, f64>(13)?;
+                let unknown_billing_calls = row.get::<_, i64>(8)? as usize;
+                Ok(JobAttemptLedgerSummary {
+                    actual_sends: row.get::<_, i64>(0)? as usize,
+                    completed_calls: row.get::<_, i64>(1)? as usize,
+                    failed_calls: row.get::<_, i64>(2)? as usize,
+                    partial_calls: row.get::<_, i64>(3)? as usize,
+                    cancelled_calls: row.get::<_, i64>(4)? as usize,
+                    in_flight_or_unknown_calls: row.get::<_, i64>(5)? as usize,
+                    rate_limited_calls: row.get::<_, i64>(6)? as usize,
+                    unknown_usage_calls: row.get::<_, i64>(7)? as usize,
+                    unknown_billing_calls,
+                    input_tokens: row.get::<_, i64>(9)? as u64,
+                    input_cached_tokens: row.get::<_, i64>(10)? as u64,
+                    output_tokens: row.get::<_, i64>(11)? as u64,
+                    known_cost_usd: (priced_count > 0).then_some(cost_sum),
+                    known_cost_micros: row.get::<_, i64>(14)?.max(0) as u64,
+                    has_unknown_billing: unknown_billing_calls > 0,
                 })
             },
         )

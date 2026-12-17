@@ -297,6 +297,7 @@ impl JobStore {
         let qa_findings = delete_job_rows(&tx, "qa_findings", job_id)?;
         let translation_blocks = delete_job_rows(&tx, "translation_blocks", job_id)?;
         let translations = delete_job_rows(&tx, "translations", job_id)?;
+        let _ = delete_job_rows(&tx, "translation_attempt_segments", job_id)?;
         let translation_attempts = delete_job_rows(&tx, "translation_attempts", job_id)?;
         let segments = delete_job_rows(&tx, "segments", job_id)?;
         let segment_flags = delete_job_rows(&tx, "segment_flags", job_id)?;

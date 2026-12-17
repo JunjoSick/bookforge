@@ -296,7 +296,9 @@ fn provider_error_kind(error: &LlmError) -> bookforge_core::config::ProviderErro
         LlmError::Http(e) if e.is_timeout() => ProviderErrorKind::Timeout,
         LlmError::Http(_) => ProviderErrorKind::Client,
         LlmError::InvalidResponse(_) | LlmError::Json(_) => ProviderErrorKind::InvalidResponse,
-        LlmError::Provider(_) | LlmError::RequestTooLarge(_) => ProviderErrorKind::Client,
+        LlmError::Provider(_) | LlmError::RequestTooLarge(_) | LlmError::BudgetExceeded(_) => {
+            ProviderErrorKind::Client
+        }
     }
 }
 
@@ -1077,6 +1079,15 @@ where
             drop(request_permit);
 
             let result = match result {
+                BatchWorkerResult::Provider(Err(LlmError::BudgetExceeded(_))) => {
+                    stop_dispatch = true;
+                    unblock_fence_for_batch_failure(
+                        config.context_registry.as_deref(),
+                        &segments_by_id,
+                        &batch.items,
+                    );
+                    continue;
+                }
                 BatchWorkerResult::Provider(result) => result,
                 BatchWorkerResult::StoppedUnfinished => {
                     stop_dispatch = true;
@@ -2249,6 +2260,13 @@ where
                                         source_checksum: None,
                                         runtime_config_revision,
                                         provider_max_attempts,
+                                        batch_id: Some(repair_batch.id.clone()),
+                                        segment_ids: repair_batch
+                                            .items
+                                            .iter()
+                                            .map(|item| item.segment_id.0.clone())
+                                            .collect(),
+                                        phase: Some(crate::AttemptPhase::Repair),
                                     },
                                 })
                                 .await
@@ -2364,6 +2382,10 @@ where
                     ),
                     timestamp_ms: bookforge_core::progress::now_ms(),
                 });
+                continue;
+            }
+            if matches!(result, Err(LlmError::BudgetExceeded(_))) {
+                repair_stopped = true;
                 continue;
             }
 
@@ -2756,6 +2778,9 @@ async fn translate_one_batch_with_evidence(
                 source_checksum: None,
                 runtime_config_revision,
                 provider_max_attempts,
+                batch_id: Some(batch.id.clone()),
+                segment_ids: batch.items.iter().map(|i| i.segment_id.0.clone()).collect(),
+                phase: None,
             },
         })
         .await;

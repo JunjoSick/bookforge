@@ -5,6 +5,7 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_translation_pipeline<P>(
     provider: &P,
+    ledger: &crate::accounting::JobLedgerHandle,
     cancel_token: &tokio_util::sync::CancellationToken,
     cli_args: &TranslateArgs,
     segments: &[Segment],
@@ -61,6 +62,7 @@ where
             &qa_run_config,
             qa_endpoint,
             cancel_token.clone(),
+            ledger.observer(bookforge_llm::AttemptPhase::Qa),
         )?;
         qa_reviews_for_mode_with_max_output_tokens(
             ProgressRequestProvider::new(qa_provider, progress.clone()),
@@ -107,6 +109,7 @@ where
         progress.clone(),
         telemetry,
         glossary_rules,
+        Some(ledger),
         human_stdout_enabled(cli_args.ui),
     )
     .await?;
@@ -126,6 +129,7 @@ where
     if !snapshot.finalize.double_check_complete
         && run_double_check_pass(DoubleCheckPass {
             provider,
+            ledger,
             cancel_token,
             cli_args,
             segments,
@@ -232,6 +236,7 @@ pub(super) async fn wait_for_finalize_stage_control(
 
 struct DoubleCheckPass<'a, P> {
     provider: &'a P,
+    ledger: &'a crate::accounting::JobLedgerHandle,
     cancel_token: &'a tokio_util::sync::CancellationToken,
     cli_args: &'a TranslateArgs,
     segments: &'a [Segment],
@@ -290,6 +295,7 @@ where
 {
     let DoubleCheckPass {
         provider,
+        ledger,
         cancel_token,
         cli_args,
         segments,
@@ -311,7 +317,14 @@ where
 
     let endpoint = ReviewEndpoint::double_check(&settings.double_check);
     let (dc_provider, double_check_config) = if endpoint.is_overridden() {
-        configured_review_provider(snapshot, settings, config, endpoint, cancel_token.clone())?
+        configured_review_provider(
+            snapshot,
+            settings,
+            config,
+            endpoint,
+            cancel_token.clone(),
+            ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck),
+        )?
     } else {
         (ReviewProvider::Primary(provider.clone()), config.clone())
     };
@@ -442,14 +455,15 @@ fn configured_review_provider<P: LlmProvider>(
     primary: &TranslationRunConfig,
     endpoint: ReviewEndpoint<'_>,
     cancel_token: tokio_util::sync::CancellationToken,
+    attempt_observer: Arc<dyn bookforge_llm::WireAttemptObserver>,
 ) -> Result<(ReviewProvider<P>, TranslationRunConfig)> {
     let provider_name = endpoint.provider.unwrap_or(&snapshot.provider);
     let model = endpoint.model.unwrap_or(&snapshot.model);
     let provider = if provider_name == "mock" {
-        ReviewProvider::Mock(MockProvider::new(
-            mock_mode(model),
-            &primary.target_language,
-        ))
+        ReviewProvider::Mock(
+            MockProvider::new(mock_mode(model), &primary.target_language)
+                .with_attempt_observer(attempt_observer),
+        )
     } else {
         let config = provider_config(
             provider_name,
@@ -466,7 +480,8 @@ fn configured_review_provider<P: LlmProvider>(
         )?;
         ReviewProvider::OpenAi(
             OpenAiCompatibleProvider::new_with_cancel(config, cancel_token)
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .with_attempt_observer(attempt_observer),
         )
     };
     let config = review_run_config(

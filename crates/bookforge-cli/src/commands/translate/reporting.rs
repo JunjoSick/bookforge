@@ -160,6 +160,7 @@ pub fn print_summary_rebuild_and_report(
             qa_reviews,
             qa_findings: store.segment_qa_findings(&job.id)?,
             performance,
+            attempt_ledger: Some(store.job_attempt_ledger_summary(&job.id)?),
             output: &config.output,
             corrected_segments,
         },

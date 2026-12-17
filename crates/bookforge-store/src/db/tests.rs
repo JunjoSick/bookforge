@@ -7103,3 +7103,204 @@ fn revalidation_preserves_checkpoint_rows_and_does_not_override_newer_or_manual_
     );
     let _ = fs::remove_file(db_path);
 }
+
+#[test]
+fn migration_fourteen_wire_attempt_lifecycle_and_batch_deduplication() {
+    let db_path = temp_path("migration_14_ledger.sqlite");
+    let store = JobStore::open(&db_path).unwrap();
+    let job = prune_fixture_job(&store, "ledger_v14");
+    let seg_a = segment("seg_a", 0);
+    let seg_b = segment("seg_b", 1);
+    store
+        .insert_segments(
+            &job.id,
+            &[seg_a.clone(), seg_b.clone()],
+            "batch_v4",
+            "openai-compatible",
+            "test-model",
+            "ledger_ns",
+        )
+        .unwrap();
+
+    // Save checkpoints with apportioned tokens on both segments (100 total input, 40 total output).
+    for (seg, in_tok, out_tok) in [(&seg_a, 60_u64, 24_u64), (&seg_b, 40_u64, 16_u64)] {
+        store
+            .save_translation(SaveTranslation {
+                job_id: &job.id,
+                segment_id: &seg.id.0,
+                translated_text: "Tradotto",
+                blocks: &[BlockTranslation {
+                    block_id: seg.block_ids[0].clone(),
+                    text: "Tradotto".to_string(),
+                }],
+                provider: "openai-compatible",
+                model: "test-model",
+                prompt_version: "batch_v4",
+                input_tokens: Some(in_tok),
+                input_cached_tokens: Some(0),
+                output_tokens: Some(out_tok),
+                tokens_estimated: true,
+            })
+            .unwrap();
+    }
+
+    // Attempt 1: 429 rate-limited batch send covering both segments.
+    let seg_ids = vec!["seg_a".to_string(), "seg_b".to_string()];
+    let rate_limit_id = store
+        .begin_wire_attempt(BeginWireAttempt {
+            attempt_uid: "inv_1_1",
+            job_id: &job.id,
+            invocation_id: "inv_1",
+            batch_id: Some("b_0"),
+            phase: Some(TranslationAttemptPhase::Primary),
+            provider: "openai-compatible",
+            model: "test-model",
+            segment_ids: &seg_ids,
+            retry_reason: None,
+            started_at_ms: 1_000,
+        })
+        .unwrap();
+    // While in-flight, billing is unknown and it counts as an active wire send.
+    let mid = store.job_attempt_ledger_summary(&job.id).unwrap();
+    assert_eq!(mid.actual_sends, 1);
+    assert_eq!(mid.in_flight_or_unknown_calls, 1);
+    assert!(mid.has_unknown_billing);
+
+    store
+        .finish_wire_attempt(FinishWireAttempt {
+            attempt_uid: "inv_1_1",
+            outcome: TranslationAttemptOutcome::Failure,
+            http_status: Some(429),
+            finish_reason: None,
+            retry_reason: None,
+            latency_ms: 15,
+            billing_unknown: false,
+            error: Some("http 429 rate_limited"),
+            input_tokens: None,
+            input_cached_tokens: None,
+            output_tokens: None,
+            cost_estimate: None,
+            finished_at_ms: 1_015,
+        })
+        .unwrap();
+
+    // Terminal row is permanently frozen against subsequent UPDATEs.
+    let frozen_update = store.conn.borrow().execute(
+        "UPDATE translation_attempts SET outcome = 'success' WHERE id = ?1",
+        params![rate_limit_id],
+    );
+    assert!(
+        frozen_update.is_err(),
+        "completed wire-attempt rows must remain immutable"
+    );
+
+    // Attempt 2: successful batch retry covering both segments (100 in / 40 out).
+    let ok_id = store
+        .begin_wire_attempt(BeginWireAttempt {
+            attempt_uid: "inv_1_2",
+            job_id: &job.id,
+            invocation_id: "inv_1",
+            batch_id: Some("b_0"),
+            phase: Some(TranslationAttemptPhase::Primary),
+            provider: "openai-compatible",
+            model: "test-model",
+            segment_ids: &seg_ids,
+            retry_reason: Some("rate_limit_429"),
+            started_at_ms: 1_020,
+        })
+        .unwrap();
+    store
+        .finish_wire_attempt(FinishWireAttempt {
+            attempt_uid: "inv_1_2",
+            outcome: TranslationAttemptOutcome::Success,
+            http_status: Some(200),
+            finish_reason: Some("stop"),
+            retry_reason: Some("rate_limit_429"),
+            latency_ms: 85,
+            billing_unknown: false,
+            error: None,
+            input_tokens: Some(100),
+            input_cached_tokens: Some(10),
+            output_tokens: Some(40),
+            cost_estimate: Some(0.0012),
+            finished_at_ms: 1_105,
+        })
+        .unwrap();
+
+    // Attempt 3: cancelled QA call with unknown billing.
+    store
+        .begin_wire_attempt(BeginWireAttempt {
+            attempt_uid: "inv_1_3",
+            job_id: &job.id,
+            invocation_id: "inv_1",
+            batch_id: None,
+            phase: Some(TranslationAttemptPhase::Qa),
+            provider: "openai-compatible",
+            model: "test-model",
+            segment_ids: &seg_ids,
+            retry_reason: None,
+            started_at_ms: 1_110,
+        })
+        .unwrap();
+    store
+        .finish_wire_attempt(FinishWireAttempt {
+            attempt_uid: "inv_1_3",
+            outcome: TranslationAttemptOutcome::Cancelled,
+            http_status: None,
+            finish_reason: None,
+            retry_reason: Some("cancelled"),
+            latency_ms: 20,
+            billing_unknown: true,
+            error: Some("cancelled while request in flight"),
+            input_tokens: None,
+            input_cached_tokens: None,
+            output_tokens: None,
+            cost_estimate: None,
+            finished_at_ms: 1_130,
+        })
+        .unwrap();
+
+    assert_eq!(
+        store.attempt_segment_ids(ok_id).unwrap(),
+        vec!["seg_a".to_string(), "seg_b".to_string()]
+    );
+    let seg_a_attempts = store
+        .translation_attempts(&job.id, Some("seg_a"), None)
+        .unwrap();
+    assert_eq!(seg_a_attempts.len(), 3);
+    assert!(seg_a_attempts.iter().all(|row| row.segment_id.is_none()));
+
+    // JobSummary must NOT double-count segment checkpoint tokens alongside batch ledger rows.
+    let summary = store.summary(&job.id).unwrap().unwrap();
+    assert_eq!(summary.input_tokens, 100);
+    assert_eq!(summary.input_cached_tokens, 10);
+    assert_eq!(summary.output_tokens, 40);
+    let listed = store.list_job_summaries().unwrap();
+    assert_eq!(listed[0].1.input_tokens, 100);
+    assert_eq!(listed[0].1.output_tokens, 40);
+
+    let ledger = store.job_attempt_ledger_summary(&job.id).unwrap();
+    assert_eq!(ledger.actual_sends, 3);
+    assert_eq!(ledger.completed_calls, 1);
+    assert_eq!(ledger.failed_calls, 1);
+    assert_eq!(ledger.cancelled_calls, 1);
+    assert_eq!(ledger.rate_limited_calls, 1);
+    assert_eq!(ledger.input_tokens, 100);
+    assert_eq!(ledger.output_tokens, 40);
+    assert_eq!(ledger.unknown_billing_calls, 1);
+    assert!(ledger.has_unknown_billing);
+    assert!((ledger.known_cost_usd.unwrap() - 0.0012).abs() < 1e-9);
+
+    // Pruning the job must clean up join rows and attempt rows atomically.
+    store.mark_job_succeeded(&job.id).unwrap();
+    let pruned = store
+        .prune_jobs(PruneJobsOptions {
+            older_than: None,
+            keep_last_n: Some(0),
+            dry_run: false,
+        })
+        .unwrap();
+    assert_eq!(pruned.deletions.len(), 1);
+    assert_eq!(pruned.deletions[0].translation_attempts, 3);
+    let _ = fs::remove_file(db_path);
+}

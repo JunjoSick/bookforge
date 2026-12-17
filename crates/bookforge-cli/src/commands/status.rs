@@ -27,6 +27,7 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
     };
     let snapshot = store.load_job_config_snapshot(&args.job_id)?;
     let pending_publication = store.get_pending_publication(&args.job_id)?;
+    let ledger = store.job_attempt_ledger_summary(&args.job_id)?;
 
     println!("Job: {}", summary.id);
     println!("Status: {}", summary.status);
@@ -84,6 +85,35 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
     println!("  output: {}", summary.output_tokens);
     println!();
     println!("Retried segments: {}", summary.retried);
+    if ledger.actual_sends > 0 {
+        println!();
+        println!("Attempt ledger (lifetime wire sends):");
+        println!(
+            "  sends: {} (completed: {}, failed: {}, cancelled: {}, in-flight/unknown: {}, 429: {})",
+            ledger.actual_sends,
+            ledger.completed_calls,
+            ledger.failed_calls,
+            ledger.cancelled_calls,
+            ledger.in_flight_or_unknown_calls,
+            ledger.rate_limited_calls
+        );
+        println!(
+            "  tokens: {} input ({} cached), {} output",
+            ledger.input_tokens, ledger.input_cached_tokens, ledger.output_tokens
+        );
+        match (ledger.known_cost_usd, ledger.has_unknown_billing) {
+            (Some(cost), false) => println!("  known cost: ${cost:.6}"),
+            (Some(cost), true) => println!(
+                "  known cost: ${cost:.6} (incomplete: {} call(s) with unknown billing)",
+                ledger.unknown_billing_calls
+            ),
+            (None, true) => println!(
+                "  known cost: unknown ({} call(s) with unknown billing)",
+                ledger.unknown_billing_calls
+            ),
+            (None, false) => println!("  known cost: n/a"),
+        }
+    }
 
     let event_log_path = event_log_path_for_status(&job, snapshot.as_ref(), &args.job_id);
     if event_log_path.exists() {

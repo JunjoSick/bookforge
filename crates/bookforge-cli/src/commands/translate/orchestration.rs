@@ -351,7 +351,7 @@ async fn run_translation_with_store<P>(
     store: Option<JobStore>,
 ) -> Result<()>
 where
-    P: LlmProvider + Clone,
+    P: LlmProvider + Clone + crate::accounting::AttachAttemptObserver,
 {
     let started = std::time::Instant::now();
     progress.emit(bookforge_core::ProgressEvent::StageStarted {
@@ -495,6 +495,11 @@ where
         &provider_run.model,
         &cache_namespace,
     )?;
+    let ledger =
+        crate::accounting::JobLedgerHandle::new(store.path().to_path_buf(), job.id.clone());
+    let provider = provider_run
+        .provider
+        .attach_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Primary));
     let pause_signal = bookforge_llm::PauseSignal::new();
     let control_watcher = crate::control::ControlFileWatcher::spawn_with_stop_cancel(
         store.path().to_path_buf(),
@@ -553,7 +558,7 @@ where
     prepopulate_context_registry(context_registry.as_ref(), &segments, &translations);
     let telemetry = Arc::new(TelemetryLog::new());
     let fresh_translations = run_checkpointed_translation_instrumented(
-        provider_run.provider.clone(),
+        provider.clone(),
         &pending_segments,
         &run_config,
         settings,
@@ -578,7 +583,8 @@ where
     translations.extend(fresh_translations);
 
     finish_translation_pipeline(
-        &provider_run.provider,
+        &provider,
+        &ledger,
         &provider_run.cancel_token,
         cli_args,
         &segments,

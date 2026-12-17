@@ -510,24 +510,37 @@ impl JobStore {
         summary.output_tokens = ledger.output_tokens;
 
         let conn = self.conn.borrow();
-        let mut stmt = conn.prepare(
+        let has_attempt_segments = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'translation_attempt_segments')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let uncovered_clause = if has_attempt_segments {
+            "NOT EXISTS (
+                SELECT 1 FROM translation_attempts a
+                WHERE a.job_id = s.job_id AND a.segment_id = s.id
+             ) AND NOT EXISTS (
+                SELECT 1 FROM translation_attempt_segments tas
+                WHERE tas.job_id = s.job_id AND tas.segment_id = s.id
+             )"
+        } else {
+            "NOT EXISTS (
+                SELECT 1 FROM translation_attempts a
+                WHERE a.job_id = s.job_id AND a.segment_id = s.id
+             )"
+        };
+        let mut stmt = conn.prepare(&format!(
             "SELECT status,
                     COUNT(*),
-                    COALESCE(SUM(CASE WHEN NOT EXISTS (
-                        SELECT 1 FROM translation_attempts a
-                        WHERE a.job_id = s.job_id AND a.segment_id = s.id
-                    ) THEN COALESCE(s.tokens_input, s.input_tokens) ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN NOT EXISTS (
-                        SELECT 1 FROM translation_attempts a
-                        WHERE a.job_id = s.job_id AND a.segment_id = s.id
-                    ) THEN s.tokens_input_cached ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN NOT EXISTS (
-                        SELECT 1 FROM translation_attempts a
-                        WHERE a.job_id = s.job_id AND a.segment_id = s.id
-                    ) THEN COALESCE(s.tokens_output, s.output_tokens) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                        THEN COALESCE(s.tokens_input, s.input_tokens) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                        THEN s.tokens_input_cached ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                        THEN COALESCE(s.tokens_output, s.output_tokens) ELSE 0 END), 0),
                     SUM(CASE WHEN s.attempts > 1 THEN 1 ELSE 0 END)
-             FROM segments s WHERE s.job_id = ?1 GROUP BY status",
-        )?;
+             FROM segments s WHERE s.job_id = ?1 GROUP BY status"
+        ))?;
         let rows = stmt.query_map(params![job_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -599,24 +612,37 @@ impl JobStore {
         // (pre-ledger completion, cache hit) keeps its legacy columns. This
         // keeps mixed legacy/new jobs accurate without double counting.
         let mut aggregates: HashMap<String, JobSummary> = HashMap::new();
-        let mut seg_stmt = conn.prepare(
+        let has_attempt_segments = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'translation_attempt_segments')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let uncovered_clause = if has_attempt_segments {
+            "NOT EXISTS (
+                SELECT 1 FROM translation_attempts a
+                WHERE a.job_id = s.job_id AND a.segment_id = s.id
+             ) AND NOT EXISTS (
+                SELECT 1 FROM translation_attempt_segments tas
+                WHERE tas.job_id = s.job_id AND tas.segment_id = s.id
+             )"
+        } else {
+            "NOT EXISTS (
+                SELECT 1 FROM translation_attempts a
+                WHERE a.job_id = s.job_id AND a.segment_id = s.id
+             )"
+        };
+        let mut seg_stmt = conn.prepare(&format!(
             "SELECT job_id, status,
                     COUNT(*),
-                    COALESCE(SUM(CASE WHEN NOT EXISTS (
-                        SELECT 1 FROM translation_attempts a
-                        WHERE a.job_id = s.job_id AND a.segment_id = s.id
-                    ) THEN COALESCE(s.tokens_input, s.input_tokens) ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN NOT EXISTS (
-                        SELECT 1 FROM translation_attempts a
-                        WHERE a.job_id = s.job_id AND a.segment_id = s.id
-                    ) THEN s.tokens_input_cached ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN NOT EXISTS (
-                        SELECT 1 FROM translation_attempts a
-                        WHERE a.job_id = s.job_id AND a.segment_id = s.id
-                    ) THEN COALESCE(s.tokens_output, s.output_tokens) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                        THEN COALESCE(s.tokens_input, s.input_tokens) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                        THEN s.tokens_input_cached ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                        THEN COALESCE(s.tokens_output, s.output_tokens) ELSE 0 END), 0),
                     SUM(CASE WHEN s.attempts > 1 THEN 1 ELSE 0 END)
-             FROM segments s GROUP BY job_id, status",
-        )?;
+             FROM segments s GROUP BY job_id, status"
+        ))?;
         let seg_rows = seg_stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,

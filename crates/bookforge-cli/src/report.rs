@@ -13,8 +13,8 @@ use bookforge_core::finding::findings_from_legacy_error_text;
 use bookforge_core::segment::{SEGMENT_UNIT_NAME, Segment};
 use bookforge_llm::{QaIssue, QaSegmentReview};
 use bookforge_store::{
-    JobRecord, JobStore, JobSummary, QaFinding, QaFindingCount, QaFindingSeverity, SegmentRecord,
-    StoredQaFinding, aggregate_findings,
+    JobAttemptLedgerSummary, JobRecord, JobStore, JobSummary, QaFinding, QaFindingCount,
+    QaFindingSeverity, SegmentRecord, StoredQaFinding, aggregate_findings,
 };
 use serde::Serialize;
 
@@ -77,6 +77,7 @@ pub(crate) struct ReportInput<'a> {
     /// recorded at checkpoint time.
     pub qa_findings: Vec<StoredQaFinding>,
     pub performance: Option<RunPerformanceSummary>,
+    pub attempt_ledger: Option<JobAttemptLedgerSummary>,
     pub output: &'a Path,
     /// Count of segments whose stored translation carries a human
     /// (manual-correction) origin. Additive counterpart to the other
@@ -113,6 +114,47 @@ struct QaReport {
     qa_warnings: Vec<QaWarning>,
     finding_breakdown: Vec<QaFindingBreakdownEntry>,
     performance: Option<RunPerformanceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_ledger: Option<AttemptLedgerReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AttemptLedgerReport {
+    actual_sends: usize,
+    completed_calls: usize,
+    failed_calls: usize,
+    partial_calls: usize,
+    cancelled_calls: usize,
+    in_flight_or_unknown_calls: usize,
+    rate_limited_calls: usize,
+    unknown_usage_calls: usize,
+    unknown_billing_calls: usize,
+    input_tokens: u64,
+    input_cached_tokens: u64,
+    output_tokens: u64,
+    known_cost_usd: Option<f64>,
+    has_unknown_billing: bool,
+}
+
+impl From<JobAttemptLedgerSummary> for AttemptLedgerReport {
+    fn from(summary: JobAttemptLedgerSummary) -> Self {
+        Self {
+            actual_sends: summary.actual_sends,
+            completed_calls: summary.completed_calls,
+            failed_calls: summary.failed_calls,
+            partial_calls: summary.partial_calls,
+            cancelled_calls: summary.cancelled_calls,
+            in_flight_or_unknown_calls: summary.in_flight_or_unknown_calls,
+            rate_limited_calls: summary.rate_limited_calls,
+            unknown_usage_calls: summary.unknown_usage_calls,
+            unknown_billing_calls: summary.unknown_billing_calls,
+            input_tokens: summary.input_tokens,
+            input_cached_tokens: summary.input_cached_tokens,
+            output_tokens: summary.output_tokens,
+            known_cost_usd: summary.known_cost_usd,
+            has_unknown_billing: summary.has_unknown_billing,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -225,6 +267,7 @@ pub(crate) fn write_report_at(input: ReportInput<'_>, destination: &Path) -> Res
         qa_warnings: qa_warnings(&input),
         finding_breakdown: finding_breakdown(input.segment_records, &input.qa_findings),
         performance: input.performance.clone(),
+        attempt_ledger: input.attempt_ledger.map(AttemptLedgerReport::from),
     };
 
     if let Some(parent) = files.json.parent() {
@@ -894,6 +937,53 @@ fn render_markdown(report: &QaReport) -> String {
         output.push_str("Performance data unavailable: no event log was available.\n");
     }
 
+    if let Some(ledger) = &report.attempt_ledger {
+        output.push_str("\n## Attempt Ledger (lifetime wire sends)\n\n");
+        output.push_str(&format!("- Actual wire sends: {}\n", ledger.actual_sends));
+        output.push_str(&format!(
+            "- Completed/failed/partial/cancelled/in-flight-or-unknown calls: {}/{}/{}/{}/{}\n",
+            ledger.completed_calls,
+            ledger.failed_calls,
+            ledger.partial_calls,
+            ledger.cancelled_calls,
+            ledger.in_flight_or_unknown_calls
+        ));
+        output.push_str(&format!(
+            "- Rate-limited (429) sends: {}\n",
+            ledger.rate_limited_calls
+        ));
+        output.push_str(&format!(
+            "- Ledger input/cached/output tokens: {}/{}/{}\n",
+            ledger.input_tokens, ledger.input_cached_tokens, ledger.output_tokens
+        ));
+        match (ledger.known_cost_usd, ledger.has_unknown_billing) {
+            (Some(cost), false) => {
+                output.push_str(&format!("- Ledger known cost: ${cost:.6}\n"));
+            }
+            (Some(cost), true) => {
+                output.push_str(&format!(
+                    "- Ledger known cost: ${cost:.6} (incomplete: {} call(s) with unknown billing)\n",
+                    ledger.unknown_billing_calls
+                ));
+            }
+            (None, true) => {
+                output.push_str(&format!(
+                    "- Ledger known cost: unknown ({} call(s) with unknown billing)\n",
+                    ledger.unknown_billing_calls
+                ));
+            }
+            (None, false) => {
+                output.push_str("- Ledger known cost: not applicable (0 billed sends)\n");
+            }
+        }
+        if ledger.unknown_usage_calls > 0 {
+            output.push_str(&format!(
+                "- Calls with unknown token usage: {}\n",
+                ledger.unknown_usage_calls
+            ));
+        }
+    }
+
     output
 }
 
@@ -1217,6 +1307,7 @@ mod tests {
             qa_reviews: &reviews,
             qa_findings: Vec::new(),
             performance: None,
+            attempt_ledger: None,
             output: &output,
             corrected_segments: 0,
         })

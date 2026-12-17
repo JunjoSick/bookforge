@@ -340,32 +340,43 @@ impl TranslationAttemptPhase {
     }
 }
 
-/// Outcome of a translation attempt. `Skipped` covers cache hits: the segment
-/// was fulfilled without a fresh provider call.
+/// Outcome of a translation attempt. `InFlight` marks a wire send recorded
+/// before bytes leave the socket and transitions at most once to a terminal
+/// outcome; `Skipped` covers non-send rows; `Cancelled` and `Unknown` record
+/// interrupted or unresolved wire sends with unknown provider billing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranslationAttemptOutcome {
+    InFlight,
     Success,
     Failure,
     Partial,
     Skipped,
+    Cancelled,
+    Unknown,
 }
 
 impl TranslationAttemptOutcome {
     pub fn as_db_text(self) -> &'static str {
         match self {
+            Self::InFlight => "in_flight",
             Self::Success => "success",
             Self::Failure => "failure",
             Self::Partial => "partial",
             Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
         }
     }
 
     pub fn from_db_text(text: &str) -> Option<Self> {
         match text {
+            "in_flight" => Some(Self::InFlight),
             "success" => Some(Self::Success),
             "failure" => Some(Self::Failure),
             "partial" => Some(Self::Partial),
             "skipped" => Some(Self::Skipped),
+            "cancelled" => Some(Self::Cancelled),
+            "unknown" => Some(Self::Unknown),
             _ => None,
         }
     }
@@ -392,24 +403,91 @@ pub struct RecordTranslationAttempt<'a> {
     pub cost_estimate: Option<f64>,
 }
 
+/// Start record for one actual wire send (single segment or multi-segment
+/// batch/review). Inserted with `outcome = 'in_flight'` and `billing_unknown = 1`
+/// before bytes leave the socket so even an abrupt kill leaves durable proof
+/// of the send.
+#[derive(Debug, Clone, Copy)]
+pub struct BeginWireAttempt<'a> {
+    pub attempt_uid: &'a str,
+    pub job_id: &'a str,
+    pub invocation_id: &'a str,
+    pub segment_ids: &'a [String],
+    pub batch_id: Option<&'a str>,
+    pub phase: Option<TranslationAttemptPhase>,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub retry_reason: Option<&'a str>,
+    pub started_at_ms: u64,
+}
+
+/// Terminal completion update for an `'in_flight'` wire send. Applied once;
+/// after this commit the update trigger permanently locks the row immutable.
+#[derive(Debug, Clone, Copy)]
+pub struct FinishWireAttempt<'a> {
+    pub attempt_uid: &'a str,
+    pub outcome: TranslationAttemptOutcome,
+    pub http_status: Option<u16>,
+    pub finish_reason: Option<&'a str>,
+    pub retry_reason: Option<&'a str>,
+    pub latency_ms: u64,
+    pub billing_unknown: bool,
+    pub error: Option<&'a str>,
+    pub input_tokens: Option<u64>,
+    pub input_cached_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_estimate: Option<f64>,
+    pub finished_at_ms: u64,
+}
+
 /// One persisted `translation_attempts` row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranslationAttemptRecord {
     pub id: i64,
+    pub attempt_uid: Option<String>,
     pub job_id: String,
-    pub segment_id: String,
+    pub invocation_id: Option<String>,
+    pub segment_id: Option<String>,
     pub batch_id: Option<String>,
     pub phase: String,
     pub attempt_ordinal: usize,
     pub provider: String,
     pub model: String,
     pub outcome: String,
+    pub http_status: Option<u16>,
+    pub finish_reason: Option<String>,
+    pub retry_reason: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub billing_unknown: bool,
     pub error: Option<String>,
     pub input_tokens: Option<u64>,
     pub input_cached_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cost_estimate: Option<f64>,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
     pub created_at: String,
+}
+
+/// Detailed lifetime accounting across all wire sends for one job, separating
+/// actual sends, completed calls, failures/cancellations, and unknown billing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct JobAttemptLedgerSummary {
+    pub actual_sends: usize,
+    pub completed_calls: usize,
+    pub failed_calls: usize,
+    pub partial_calls: usize,
+    pub cancelled_calls: usize,
+    pub in_flight_or_unknown_calls: usize,
+    pub rate_limited_calls: usize,
+    pub unknown_usage_calls: usize,
+    pub unknown_billing_calls: usize,
+    pub input_tokens: u64,
+    pub input_cached_tokens: u64,
+    pub output_tokens: u64,
+    pub known_cost_usd: Option<f64>,
+    pub known_cost_micros: u64,
+    pub has_unknown_billing: bool,
 }
 
 /// Aggregated token/cost totals for one job, derived from the append-only

@@ -680,7 +680,11 @@ where
                 let translation =
                     translate_one(provider, library, segment.clone(), &config, context_pairs).await;
                 if let Some(registry) = config.context_registry.as_deref() {
-                    registry.pre_populate(&segment, &translation);
+                    if let Some(ref translated) = translation {
+                        registry.pre_populate(&segment, translated);
+                    } else {
+                        registry.pre_populate_text(&segment, String::new(), SegmentStatus::Failed);
+                    }
                 }
                 translation
             });
@@ -696,7 +700,10 @@ where
         let Some(result) = tasks.join_next().await else {
             continue;
         };
-        let translation = result.map_err(|err| LlmError::Provider(err.to_string()))?;
+        let Some(translation) = result.map_err(|err| LlmError::Provider(err.to_string()))? else {
+            stop_dispatch = true;
+            continue;
+        };
         if let Some(ref tx) = finalized_tx {
             tx.send(translation.clone())
                 .await
@@ -752,6 +759,20 @@ where
         };
         match request_qa(&provider, library, segment, translation, config).await {
             Ok(review) => reviews.push(review),
+            Err(LlmError::BudgetExceeded(reason)) => {
+                reviews.push(QaSegmentReview {
+                    segment_id: translation.segment_id.clone(),
+                    verdict: "warn".to_string(),
+                    issues: vec![QaIssue {
+                        severity: "medium".to_string(),
+                        kind: "qa_budget_exceeded".to_string(),
+                        message: format!("QA pass stopped: {reason}"),
+                        source_excerpt: None,
+                        translation_excerpt: None,
+                    }],
+                });
+                break;
+            }
             Err(error) => reviews.push(QaSegmentReview {
                 segment_id: translation.segment_id.clone(),
                 verdict: "warn".to_string(),
@@ -805,6 +826,9 @@ where
                 source_checksum: Some(segment.checksum.clone()),
                 runtime_config_revision,
                 provider_max_attempts,
+                batch_id: None,
+                segment_ids: vec![segment.id.0.clone()],
+                phase: Some(crate::AttemptPhase::Qa),
             },
         })
         .await?;
@@ -905,7 +929,7 @@ async fn translate_one<P>(
     segment: Segment,
     config: &TranslationRunConfig,
     context_pairs: Vec<CompletedContext>,
-) -> SegmentTranslation
+) -> Option<SegmentTranslation>
 where
     P: LlmProvider,
 {
@@ -928,28 +952,31 @@ where
         )
         .await
         {
-            Ok(translation) => return translation,
+            Ok(translation) => return Some(translation),
+            // Whole-job budget reached before sending: leave segment untouched
+            // so it stays queued/retry_pending for clean resume.
+            Err(LlmError::BudgetExceeded(_)) => return None,
             // Nothing was sent and no retry can fit: review, don't fail.
             Err(error @ LlmError::RequestTooLarge(_)) => {
-                return needs_review_translation_with_tokens(
+                return Some(needs_review_translation_with_tokens(
                     &segment,
                     attempt_mode,
                     error.to_string(),
                     state.usage.input,
                     state.usage.cached_input,
                     state.usage.output,
-                );
+                ));
             }
             Err(error) if is_validator_error(&error) => state.last_error = Some(error),
             Err(error) => {
-                return failed_translation_with_tokens(
+                return Some(failed_translation_with_tokens(
                     &segment,
                     attempt_mode,
                     error.to_string(),
                     state.usage.input,
                     state.usage.cached_input,
                     state.usage.output,
-                );
+                ));
             }
         }
     }
@@ -958,14 +985,14 @@ where
         .last_error
         .map(|err| err.to_string())
         .unwrap_or_else(|| "exhausted validation retries".to_string());
-    needs_review_translation_with_tokens(
+    Some(needs_review_translation_with_tokens(
         &segment,
         final_mode,
         error_message,
         state.usage.input,
         state.usage.cached_input,
         state.usage.output,
-    )
+    ))
 }
 
 async fn context_pairs_for_segment(
@@ -1080,6 +1107,9 @@ where
             source_checksum: Some(segment.checksum.clone()),
             runtime_config_revision,
             provider_max_attempts,
+            batch_id: None,
+            segment_ids: vec![segment.id.0.clone()],
+            phase: None,
         },
     };
     let response = provider.complete(request).await?;
@@ -2839,7 +2869,8 @@ mod tests {
             &cfg,
             Vec::new(),
         )
-        .await;
+        .await
+        .expect("segment translation");
         assert_eq!(translated.status, SegmentStatus::Succeeded);
         assert_eq!(translated.input_tokens, Some(30));
         assert_eq!(translated.input_cached_tokens, Some(0));
@@ -2866,7 +2897,8 @@ mod tests {
             &cfg,
             Vec::new(),
         )
-        .await;
+        .await
+        .expect("segment translation");
         assert_eq!(translated.status, SegmentStatus::NeedsReview);
         assert_eq!(translated.input_tokens, Some(20));
         assert_eq!(translated.output_tokens, Some(40));

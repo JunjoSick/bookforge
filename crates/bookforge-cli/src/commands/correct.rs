@@ -347,6 +347,7 @@ pub(crate) fn correct_job_segment(
                 qa_reviews: &[],
                 qa_findings,
                 performance,
+                attempt_ledger: Some(store.job_attempt_ledger_summary(job_id)?),
                 output: &job.output_path,
                 corrected_segments,
             },

@@ -220,18 +220,17 @@ impl JobStore {
               FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
             );
 
-            -- Append-only translation provenance ledger (migration 12). Rows
-            -- are inserted once per attempt and never updated or deleted, so
-            -- earlier attempts are preserved verbatim and cost/usage can be
-            -- aggregated per job/segment/phase. Referential integrity is
-            -- pinned to the segment row that owns each attempt (composite
-            -- FK); the unique (job, segment, attempt_ordinal) makes the
-            -- ordinal sequence immutable and monotonic; triggers forbid
-            -- in-place edits (deletion is reserved for job retention/prune).
+            -- Append-only translation provenance ledger (migrations 12 & 14).
+            -- One row per actual wire send (single segment or multi-segment
+            -- batch/review). An in-flight row is written before bytes hit the
+            -- wire and transitions at most once to a terminal outcome; all
+            -- terminal rows are permanently immutable via the update trigger.
             CREATE TABLE IF NOT EXISTS translation_attempts (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
+              attempt_uid TEXT,
               job_id TEXT NOT NULL,
-              segment_id TEXT NOT NULL,
+              invocation_id TEXT,
+              segment_id TEXT,
               batch_id TEXT,
               phase TEXT NOT NULL CHECK(phase IN
                 ('primary', 'fallback', 'repair', 'qa', 'double_check')),
@@ -239,22 +238,40 @@ impl JobStore {
               provider TEXT NOT NULL,
               model TEXT NOT NULL,
               outcome TEXT NOT NULL CHECK(outcome IN
-                ('success', 'failure', 'partial', 'skipped')),
+                ('in_flight', 'success', 'failure', 'partial', 'skipped', 'cancelled', 'unknown')),
+              http_status INTEGER,
+              finish_reason TEXT,
+              retry_reason TEXT,
+              latency_ms INTEGER,
+              billing_unknown INTEGER NOT NULL DEFAULT 0,
               error TEXT,
               input_tokens INTEGER,
               input_cached_tokens INTEGER,
               output_tokens INTEGER,
               cost_estimate REAL,
+              started_at_ms INTEGER,
+              finished_at_ms INTEGER,
               created_at TEXT NOT NULL,
               UNIQUE(job_id, segment_id, attempt_ordinal),
+              FOREIGN KEY(job_id) REFERENCES jobs(id),
               FOREIGN KEY(job_id, segment_id) REFERENCES segments(job_id, id)
             );
 
             CREATE TRIGGER IF NOT EXISTS translation_attempts_immutable_update
             BEFORE UPDATE ON translation_attempts
+            WHEN OLD.outcome != 'in_flight' OR NEW.outcome = 'in_flight'
             BEGIN
               SELECT RAISE(ABORT, 'translation_attempts is append-only');
             END;
+
+            CREATE TABLE IF NOT EXISTS translation_attempt_segments (
+              attempt_id INTEGER NOT NULL,
+              job_id TEXT NOT NULL,
+              segment_id TEXT NOT NULL,
+              PRIMARY KEY (attempt_id, segment_id),
+              FOREIGN KEY(attempt_id) REFERENCES translation_attempts(id) ON DELETE CASCADE,
+              FOREIGN KEY(job_id, segment_id) REFERENCES segments(job_id, id)
+            );
 
             CREATE TABLE IF NOT EXISTS pending_publications (
               job_id TEXT PRIMARY KEY,
@@ -400,6 +417,8 @@ impl JobStore {
              ON translation_attempts(job_id, segment_id);
              CREATE INDEX IF NOT EXISTS idx_translation_attempts_job
              ON translation_attempts(job_id);
+             CREATE INDEX IF NOT EXISTS idx_translation_attempt_segments_job_segment
+             ON translation_attempt_segments(job_id, segment_id);
              CREATE INDEX IF NOT EXISTS idx_jobs_created_at
              ON jobs(created_at);",
         )?;
@@ -462,6 +481,25 @@ impl JobStore {
         // with their target SQLite job state updates.
         if !migration_applied(&conn, 13)? {
             record_migration(&conn, 13, "v3_0_pending_publications")?;
+        }
+
+        // Version 14 (provider request accounting) expands
+        // `translation_attempts` for per-wire-send tracking (nullable
+        // `segment_id`, durable `attempt_uid`, timing, status, retry reason,
+        // unknown billing) and joins multi-segment requests via
+        // `translation_attempt_segments`.
+        if !migration_applied(&conn, 14)? {
+            if !table_has_column(&conn, "translation_attempts", "attempt_uid")? {
+                upgrade_translation_attempts_to_v14(&mut conn)?;
+            }
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_translation_attempts_uid
+                 ON translation_attempts(attempt_uid)
+                 WHERE attempt_uid IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_translation_attempt_segments_job_segment
+                 ON translation_attempt_segments(job_id, segment_id);",
+            )?;
+            record_migration(&conn, 14, "v3_0_attempt_ledger_details")?;
         }
 
         Ok(())
@@ -1009,6 +1047,96 @@ fn deduplicate_global_scope_rows(conn: &Connection) -> Result<()> {
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn upgrade_translation_attempts_to_v14(conn: &mut Connection) -> Result<()> {
+    let temp_table = format!("translation_attempts_v14_{}", unix_timestamp_nanos());
+    restore_safe_status_harden(conn, |conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS translation_attempts_immutable_update;
+             DROP INDEX IF EXISTS idx_translation_attempts_segment;
+             DROP INDEX IF EXISTS idx_translation_attempts_job;
+             DROP INDEX IF EXISTS ux_translation_attempts_uid;
+
+             CREATE TABLE {temp_table} (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               attempt_uid TEXT,
+               job_id TEXT NOT NULL,
+               invocation_id TEXT,
+               segment_id TEXT,
+               batch_id TEXT,
+               phase TEXT NOT NULL CHECK(phase IN
+                 ('primary', 'fallback', 'repair', 'qa', 'double_check')),
+               attempt_ordinal INTEGER NOT NULL,
+               provider TEXT NOT NULL,
+               model TEXT NOT NULL,
+               outcome TEXT NOT NULL CHECK(outcome IN
+                 ('in_flight', 'success', 'failure', 'partial', 'skipped', 'cancelled', 'unknown')),
+               http_status INTEGER,
+               finish_reason TEXT,
+               retry_reason TEXT,
+               latency_ms INTEGER,
+               billing_unknown INTEGER NOT NULL DEFAULT 0,
+               error TEXT,
+               input_tokens INTEGER,
+               input_cached_tokens INTEGER,
+               output_tokens INTEGER,
+               cost_estimate REAL,
+               started_at_ms INTEGER,
+               finished_at_ms INTEGER,
+               created_at TEXT NOT NULL,
+               UNIQUE(job_id, segment_id, attempt_ordinal),
+               FOREIGN KEY(job_id) REFERENCES jobs(id),
+               FOREIGN KEY(job_id, segment_id) REFERENCES segments(job_id, id)
+             );
+
+             INSERT INTO {temp_table}
+               (id, job_id, segment_id, batch_id, phase, attempt_ordinal,
+                provider, model, outcome, error, input_tokens,
+                input_cached_tokens, output_tokens, cost_estimate, created_at)
+             SELECT id, job_id, segment_id, batch_id, phase, attempt_ordinal,
+                    provider, model, outcome, error, input_tokens,
+                    input_cached_tokens, output_tokens, cost_estimate, created_at
+             FROM translation_attempts;
+
+             DROP TABLE translation_attempts;
+             ALTER TABLE {temp_table} RENAME TO translation_attempts;
+
+             CREATE TRIGGER translation_attempts_immutable_update
+             BEFORE UPDATE ON translation_attempts
+             WHEN OLD.outcome != 'in_flight' OR NEW.outcome = 'in_flight'
+             BEGIN
+               SELECT RAISE(ABORT, 'translation_attempts is append-only');
+             END;
+
+             CREATE INDEX idx_translation_attempts_segment
+               ON translation_attempts(job_id, segment_id);
+             CREATE INDEX idx_translation_attempts_job
+               ON translation_attempts(job_id);
+             CREATE UNIQUE INDEX ux_translation_attempts_uid
+               ON translation_attempts(attempt_uid)
+               WHERE attempt_uid IS NOT NULL;
+
+             CREATE TABLE IF NOT EXISTS translation_attempt_segments (
+               attempt_id INTEGER NOT NULL,
+               job_id TEXT NOT NULL,
+               segment_id TEXT NOT NULL,
+               PRIMARY KEY (attempt_id, segment_id),
+               FOREIGN KEY(attempt_id) REFERENCES translation_attempts(id) ON DELETE CASCADE,
+               FOREIGN KEY(job_id, segment_id) REFERENCES segments(job_id, id)
+             );
+
+             INSERT OR IGNORE INTO translation_attempt_segments (attempt_id, job_id, segment_id)
+             SELECT id, job_id, segment_id
+             FROM translation_attempts
+             WHERE segment_id IS NOT NULL;
+
+             CREATE INDEX IF NOT EXISTS idx_translation_attempt_segments_job_segment
+               ON translation_attempt_segments(job_id, segment_id);"
+        ))?;
+        tx.commit()
+    })
 }
 
 fn backfill_qa_findings(conn: &Connection) -> Result<usize> {

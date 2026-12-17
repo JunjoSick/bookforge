@@ -30,9 +30,10 @@ pub use glossary_proposal::{
 };
 pub use prompt::{PromptLibrary, PromptTemplate, Rendered, Substitutions};
 pub use provider::{
-    CompletionRequest, CompletionResponse, FinishReason, LlmError, LlmProvider, MockMode,
-    MockProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderCapabilities,
-    RequestMetadata, ResponseFormat,
+    AttemptPhase, CompletionRequest, CompletionResponse, FinishReason, LlmError, LlmProvider,
+    MockMode, MockProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderCapabilities,
+    RequestMetadata, ResponseFormat, WireAttemptFinish, WireAttemptObserver, WireAttemptOutcome,
+    WireAttemptStart,
 };
 pub use qa_batch::{qa_segments_parallel, qa_segments_parallel_with_max_output_tokens};
 pub use rate_controller::{

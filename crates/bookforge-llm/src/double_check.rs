@@ -632,12 +632,15 @@ where
             temperature: 0.0,
             max_output_tokens: None,
             metadata: RequestMetadata {
+                block_ids: items.iter().map(|item| item.block_id.clone()).collect(),
                 prompt_template: Some(library.double_check_batch.name.clone()),
                 prompt_version: Some(library.double_check_batch.version.clone()),
                 provider: Some(config.provider.clone()),
                 model: Some(config.model.clone()),
                 runtime_config_revision,
                 provider_max_attempts,
+                segment_ids: items.iter().map(|item| item.segment_id.clone()).collect(),
+                phase: Some(crate::AttemptPhase::DoubleCheck),
                 ..RequestMetadata::default()
             },
         })
@@ -784,12 +787,15 @@ where
             temperature: 0.1,
             max_output_tokens: None,
             metadata: RequestMetadata {
+                block_ids: items.iter().map(|item| item.block_id.0.clone()).collect(),
                 prompt_template: Some(library.correct_batch.name.clone()),
                 prompt_version: Some(library.correct_batch.version.clone()),
                 provider: Some(config.provider.clone()),
                 model: Some(config.model.clone()),
                 runtime_config_revision,
                 provider_max_attempts,
+                segment_ids: items.iter().map(|item| item.segment_id.0.clone()).collect(),
+                phase: Some(crate::AttemptPhase::DoubleCheck),
                 ..RequestMetadata::default()
             },
         })
