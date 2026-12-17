@@ -1051,6 +1051,8 @@ async fn run_pipeline(
             return Ok(());
         }
     }
+    // The performance report reads the JSONL log while the reporter is still running.
+    progress.flush().await?;
     let block_translations = rebuild_block_translations(&segments, &stored_blocks, &translations);
     let rebuild_options = super::translate::rebuild_options_from_snapshot(snapshot);
     let publication = super::output::Publication::new(&output)?;

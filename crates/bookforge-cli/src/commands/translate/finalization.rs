@@ -147,6 +147,8 @@ where
         return Ok(());
     }
 
+    // The performance report reads the JSONL log while the reporter is still running.
+    progress.flush().await?;
     let _publication = crate::commands::output::lock_job(store, &job.id)?;
     loop {
         if !wait_for_finalize_stage_control(&mut control_poller, &pause_signal).await? {
