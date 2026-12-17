@@ -18,6 +18,21 @@ use std::{
 /// turn path comparison into unbounded work.
 const MAX_SYMLINK_HOPS: usize = 40;
 
+/// Keys to reserve together before writing. A name must stay reserved even
+/// when publication replaces its inode. Existing hardlinks also share a key.
+/// The caller hashes these keys before using them as lock file names.
+pub fn path_lock_keys(path: &Path) -> io::Result<Vec<String>> {
+    let compared = comparison_path(path)?;
+    let mut keys = vec![format!(
+        "destination:{}",
+        compared.canonical.to_string_lossy().to_lowercase()
+    )];
+    if let Some(id) = compared.identity {
+        keys.push(format!("file-id:{}:{}", id.volume, id.index));
+    }
+    Ok(keys)
+}
+
 /// Returns `true` when `left` and `right` name the same filesystem
 /// destination, so callers can reject destructive alias writes up front.
 pub fn paths_are_aliases(left: &Path, right: &Path) -> io::Result<bool> {

@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use bookforge_core::path::paths_are_aliases;
+use bookforge_core::path::{path_lock_keys, paths_are_aliases};
 
 /// Compare filesystem aliases, including a not-yet-created destination whose
 /// parent is a symlink. This prevents commands from destroying their source
@@ -31,15 +31,23 @@ pub(crate) fn lock_job(
     store: &bookforge_store::JobStore,
     job_id: &str,
 ) -> Result<crate::control::ProcessFileLock> {
+    lock_key(store, job_id, std::time::Duration::from_secs(10))
+        .context("waiting to publish changes for this job")
+}
+
+fn lock_key(
+    store: &bookforge_store::JobStore,
+    key: &str,
+    wait: std::time::Duration,
+) -> Result<crate::control::ProcessFileLock> {
     use sha2::{Digest, Sha256};
-    let digest: String = Sha256::digest(job_id.as_bytes())
+    let digest: String = Sha256::digest(key.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     let name = format!("publish-{digest}.lock");
     let path = store.path().with_file_name("locks").join(name);
-    crate::control::ProcessFileLock::acquire(&path, std::time::Duration::from_secs(10))
-        .context("waiting to publish changes for this job")
+    crate::control::ProcessFileLock::acquire(&path, wait)
 }
 
 /// Serialize claims on the same book and its derived reports. Two different
@@ -50,25 +58,47 @@ pub(crate) fn reserve_export(
     owner: Option<&bookforge_store::JobRecord>,
     output: &Path,
     log: Option<&Path>,
-) -> Result<crate::control::ProcessFileLock> {
+) -> Result<Vec<crate::control::ProcessFileLock>> {
     let reports = crate::report::report_paths(output);
     let validation = super::validate::default_report_path(output);
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let key = parent
-        .canonicalize()?
-        .join(reports.json.file_name().unwrap());
-    let guard = lock_job(
-        store,
-        &format!("destination:{}", key.to_string_lossy().to_lowercase()),
-    )?;
+    let destinations = [output, &reports.json, &reports.markdown, &validation];
+
+    // Two new jobs can race before either exists in SQLite, even when only
+    // their logs overlap. Lock every artifact before checking ownership.
+    // Fail immediately on contention: a running worker can itself need the
+    // job lock held by a concurrent resume or correction.
+    let mut keys = std::collections::BTreeSet::new();
+    for path in destinations.into_iter().chain(log) {
+        keys.extend(path_lock_keys(path)?);
+    }
+    let guards = keys
+        .into_iter()
+        .map(|key| lock_key(store, &key, std::time::Duration::ZERO))
+        .collect::<Result<Vec<_>>>()
+        .context("another operation may be using the output, reports or progress log")?;
+
+    if let (Some(job), Some(log)) = (owner, log) {
+        // With both --out and --progress-jsonl overridden, the prior export
+        // is absent from the new write set. Never append events to it.
+        let prior = crate::report::report_paths(&job.output_path);
+        let prior_validation = super::validate::default_report_path(&job.output_path);
+        for path in [
+            &job.output_path,
+            &prior.json,
+            &prior.markdown,
+            &prior_validation,
+        ]
+        .into_iter()
+        .chain(job.report_json_path.iter())
+        .chain(job.report_markdown_path.iter())
+        {
+            ensure_distinct_paths("previous export/progress log", path, log)?;
+        }
+    }
     let same_output = owner
         .map(|job| paths_are_aliases(output, &job.output_path))
         .transpose()?
         .unwrap_or(false);
-    let destinations = [output, &reports.json, &reports.markdown, &validation];
     if !same_output {
         for path in destinations {
             if path.try_exists()? {
@@ -99,6 +129,8 @@ pub(crate) fn reserve_export(
             .into_iter()
             .chain(other.input_snapshot_path.iter())
             .chain(other.events_path.iter())
+            .chain(other.report_json_path.iter())
+            .chain(other.report_markdown_path.iter())
         {
             for new in destinations.into_iter().chain(log) {
                 if paths_are_aliases(path, new)? {
@@ -110,7 +142,7 @@ pub(crate) fn reserve_export(
             }
         }
     }
-    Ok(guard)
+    Ok(guards)
 }
 
 /// Stage related files on the destination filesystem. Publish the book
@@ -423,6 +455,53 @@ fn publish(staged: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserve_all_artifacts_before_a_job_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jobs.sqlite");
+        let first = bookforge_store::JobStore::open(&db).unwrap();
+        let second = bookforge_store::JobStore::open(&db).unwrap();
+        let one = dir.path().join("one.epub");
+        let two = dir.path().join("two.epub");
+        let log = dir.path().join("shared.jsonl");
+        let reports = crate::report::report_paths(&one);
+        let lease = reserve_export(&first, None, &one, Some(&log)).unwrap();
+        for path in [
+            &log,
+            &one,
+            &reports.json,
+            &reports.markdown,
+            &super::super::validate::default_report_path(&one),
+        ] {
+            assert!(
+                reserve_export(&second, None, &two, Some(path)).is_err(),
+                "{}",
+                path.display()
+            );
+        }
+        // Unrelated destinations are independent. Partial failures must
+        // release their locks, and creating the log cannot change its key.
+        fs::write(&log, "first").unwrap();
+        assert!(reserve_export(&second, None, &two, Some(&log)).is_err());
+        assert!(reserve_export(&second, None, &two, None).is_ok());
+        drop(lease);
+        assert!(reserve_export(&second, None, &two, Some(&log)).is_ok());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "first");
+    }
+
+    #[test]
+    fn aliased_existing_logs_share_a_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = bookforge_store::JobStore::open(dir.path().join("jobs.sqlite")).unwrap();
+        let log = dir.path().join("log");
+        let alias = dir.path().join("link");
+        fs::write(&log, "original").unwrap();
+        fs::hard_link(&log, &alias).unwrap();
+        let _lease = reserve_export(&store, None, &dir.path().join("a.epub"), Some(&log)).unwrap();
+        assert!(reserve_export(&store, None, &dir.path().join("b.epub"), Some(&alias)).is_err());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "original");
+    }
 
     #[test]
     fn report_write_publishes_complete_bytes() {
