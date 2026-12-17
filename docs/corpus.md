@@ -46,6 +46,12 @@ For each selected book the harness:
 5. compares XHTML spine, section, block, segment, archive-file, and image
    counts between source and output.
 
+The mock also validates both bilingual modes. Their extra translated blocks
+change the counts, so the exact count checks apply to replace mode only.
+Each invocation saves separate evidence in
+`tests/corpus/standard-ebooks/output/<tier>/<run-id>/`. Real-provider runs
+use replace mode only.
+
 The small tier runs on every pull request. The full tier runs nightly and on
 manual CI dispatch. A real-provider pre-release run can be enabled with
 `BOOKFORGE_CORPUS_REAL_PROVIDER` and `BOOKFORGE_CORPUS_REAL_MODEL`; API keys

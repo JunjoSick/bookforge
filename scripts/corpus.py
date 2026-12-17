@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+import uuid
 import zipfile
 
 try:
@@ -149,17 +150,17 @@ def assert_epubcheck(report: dict, book_id: str) -> None:
 def smoke(tier: str) -> None:
     fetch(tier)
     binary = command_path()
-    output_root = OUTPUT_DIR / tier
-    output_root.mkdir(parents=True, exist_ok=True)
+    # Every invocation owns fresh output paths and a private job database.
+    output_root = OUTPUT_DIR / tier / uuid.uuid4().hex
+    output_root.mkdir(parents=True)
+    print(f"Corpus evidence: {output_root}", flush=True)
     real_provider = os.environ.get("BOOKFORGE_CORPUS_REAL_PROVIDER")
     real_model = os.environ.get("BOOKFORGE_CORPUS_REAL_MODEL")
 
     for book in load_books(tier):
         book_id = book["id"]
         input_path = CACHE_DIR / f"{book_id}.epub"
-        output_path = output_root / f"{book_id}.translated.epub"
         input_report_path = output_root / f"{book_id}.input.validation.json"
-        output_report_path = output_root / f"{book_id}.translated.validation.json"
 
         run(
             [
@@ -181,40 +182,28 @@ def smoke(tier: str) -> None:
                 )
             provider_args = ["--provider", real_provider, "--model", real_model]
 
-        run(
-            [
-                str(binary),
-                "translate",
-                str(input_path),
-                "--source",
-                "English",
-                "--target",
-                "Italian",
-                *provider_args,
-                "--profile",
-                "v1-fast",
-                "--context-window",
-                "0",
-                "--ui",
-                "quiet",
-                "--validate-output",
-                "--out",
-                str(output_path),
-            ],
-            cwd=output_root,
-        )
-
-        generated_report = output_path.with_name(
-            f"{output_path.stem}.validation.json"
-        )
-        if generated_report != output_report_path:
-            shutil.copyfile(generated_report, output_report_path)
-
         input_report = load_report(input_report_path)
-        output_report = load_report(output_report_path)
         assert_epubcheck(input_report, book_id)
-        assert_epubcheck(output_report, book_id)
 
+        def rebuild(mode: str) -> tuple[Path, dict]:
+            label = "translated" if mode == "replace" else mode
+            destination = output_root / f"{book_id}.{label}.epub"
+            run(
+                [
+                    str(binary), "translate", str(input_path),
+                    "--source", "English", "--target", "Italian",
+                    *provider_args,
+                    "--profile", "v1-fast", "--context-window", "0",
+                    "--ui", "quiet", "--validate-output", "--mode", mode,
+                    "--out", str(destination),
+                ],
+                cwd=output_root,
+            )
+            report = load_report(destination.with_suffix(".validation.json"))
+            assert_epubcheck(report, f"{book_id} ({mode})")
+            return destination, report
+
+        output_path, output_report = rebuild("replace")
         input_internal = input_report["bookforge_validators"]
         output_internal = output_report["bookforge_validators"]
         for metric in ("xhtml_spine_count", "section_count", "block_count"):
@@ -244,6 +233,11 @@ def smoke(tier: str) -> None:
             raise SystemExit(
                 f"{book_id}: ZIP structural metrics changed {input_zip} -> {output_zip}"
             )
+        # Bilingual editions add blocks by design. Require validation but
+        # reserve exact block counts for replace mode. Never multiply paid calls.
+        if not real_provider:
+            for mode in ("append-block", "append-text"):
+                rebuild(mode)
         print(f"PASS {book_id}: {output_segments} default-segmentation segments")
 
 
