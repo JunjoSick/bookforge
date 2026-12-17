@@ -241,6 +241,20 @@ pub struct TranslateArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub batch_max_output_tokens: Option<u32>,
 
+    /// Whole-job ceiling on actual provider wire sends (retries, splits,
+    /// repairs, fallback, QA, double-check, and resumes combined).
+    #[arg(long, value_parser = crate::accounting::positive_u64_budget)]
+    pub max_job_requests: Option<u64>,
+
+    /// Whole-job ceiling on total input + output tokens across wire sends.
+    #[arg(long, value_parser = crate::accounting::positive_u64_budget)]
+    pub max_job_tokens: Option<u64>,
+
+    /// Whole-job USD spend ceiling (fails closed if model pricing or prior
+    /// attempt billing is unknown).
+    #[arg(long, value_parser = crate::accounting::positive_usd_budget)]
+    pub max_job_cost_usd: Option<f64>,
+
     #[arg(long, value_enum, default_value_t = JsonMode::Auto)]
     pub json_mode: JsonMode,
 

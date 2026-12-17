@@ -160,6 +160,18 @@ pub struct ResumeArgs {
     #[arg(long, value_enum)]
     pub fallback_only: Option<FallbackScope>,
 
+    /// Override whole-job request budget ceiling (cumulative across resumes).
+    #[arg(long, value_parser = crate::accounting::positive_u64_budget)]
+    pub max_job_requests: Option<u64>,
+
+    /// Override whole-job combined input + output token budget ceiling.
+    #[arg(long, value_parser = crate::accounting::positive_u64_budget)]
+    pub max_job_tokens: Option<u64>,
+
+    /// Override whole-job USD spend ceiling (fails closed on unknown pricing/billing).
+    #[arg(long, value_parser = crate::accounting::positive_usd_budget)]
+    pub max_job_cost_usd: Option<f64>,
+
     #[arg(
         long,
         default_value_t = false,
@@ -826,6 +838,23 @@ async fn run_pipeline(
         store.update_job_event_path(&job.id, &path)?;
         snapshot.events_path = Some(path);
     }
+    let mut budget_updated = false;
+    if let Some(max_requests) = args.max_job_requests {
+        snapshot.budget.max_requests = Some(max_requests);
+        budget_updated = true;
+    }
+    if let Some(max_tokens) = args.max_job_tokens {
+        snapshot.budget.max_tokens = Some(max_tokens);
+        budget_updated = true;
+    }
+    if let Some(max_cost_usd) = args.max_job_cost_usd {
+        snapshot.budget.max_cost_micros =
+            bookforge_core::JobBudgetSnapshot::usd_to_micros(max_cost_usd);
+        budget_updated = true;
+    }
+    if budget_updated {
+        store.update_job_config_snapshot(&job.id, snapshot)?;
+    }
     // Recheck accepted provider output only after the saved input and prompt
     // contract passed preflight, and before it can seed translation context.
     let revalidated = super::translate::revalidate_stored_translations(
@@ -927,8 +956,15 @@ async fn run_pipeline(
     });
     emit_restored_progress(store, &job.id, &pending_segments, progress.as_ref())?;
     store.mark_job_running(&job.id)?;
-    let ledger =
-        crate::accounting::JobLedgerHandle::new(store.path().to_path_buf(), job.id.clone());
+    let prior_ledger = store.job_attempt_ledger_summary(&job.id)?;
+    let ledger = crate::accounting::JobLedgerHandle::new_with_budget(
+        store.path().to_path_buf(),
+        job.id.clone(),
+        snapshot.budget.clone(),
+        &prior_ledger,
+        Some(pause_signal.clone()),
+        progress.clone(),
+    );
 
     if !pending_segments.is_empty() {
         match job.provider.as_str() {
@@ -982,6 +1018,10 @@ async fn run_pipeline(
             provider => anyhow::bail!("cannot resume unsupported provider '{provider}'"),
         }?;
     }
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(store, &job.id, &reason, print_stdout)?;
+        return Ok(());
+    }
     if job_was_stopped(store, &job.id)? {
         return Ok(());
     }
@@ -1020,6 +1060,10 @@ async fn run_pipeline(
         &ledger,
     )
     .await?;
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(store, &job.id, &reason, print_stdout)?;
+        return Ok(());
+    }
     if matches!(
         control_poller
             .wait_until_running_or_stopped(&pause_signal)
@@ -1049,6 +1093,10 @@ async fn run_pipeline(
     )
     .await?;
     translations = fallback_translations;
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(store, &job.id, &reason, print_stdout)?;
+        return Ok(());
+    }
     if matches!(
         control_poller
             .wait_until_running_or_stopped(&pause_signal)
@@ -1092,11 +1140,31 @@ async fn run_pipeline(
         .await
         {
             Ok(changed_segment_ids) => changed_segment_ids,
+            Err(_) if ledger.budget_exceeded_reason().is_some() => {
+                if let Some(reason) = ledger.budget_exceeded_reason() {
+                    crate::accounting::finalize_budget_exceeded_stop(
+                        store,
+                        &job.id,
+                        &reason,
+                        print_stdout,
+                    )?;
+                }
+                return Ok(());
+            }
             Err(_) if pause_signal.is_stopped() => {
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
+        if let Some(reason) = ledger.budget_exceeded_reason() {
+            crate::accounting::finalize_budget_exceeded_stop(
+                store,
+                &job.id,
+                &reason,
+                print_stdout,
+            )?;
+            return Ok(());
+        }
         persist_corrected_translations(
             store,
             &job.id,
@@ -3493,6 +3561,7 @@ mod tests {
             bilingual_css: None,
             fallback: None,
             finalize: bookforge_core::run_snapshot::FinalizeCheckpointSnapshot::default(),
+            budget: bookforge_core::JobBudgetSnapshot::default(),
             qa_mode: "off".to_string(),
             validate_output: false,
             settings: bookforge_core::ResolvedRunSettingsSnapshot::from_settings(&settings),
@@ -3588,6 +3657,9 @@ mod tests {
             fallback_base_url: None,
             fallback_api_key_env: None,
             fallback_only: None,
+            max_job_requests: None,
+            max_job_tokens: None,
+            max_job_cost_usd: None,
             force: false,
         }
     }

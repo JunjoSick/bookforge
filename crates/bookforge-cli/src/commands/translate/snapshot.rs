@@ -95,6 +95,13 @@ pub(crate) fn persist_snapshot(
             applied_plan: applied_plan.cloned(),
             ..FinalizeCheckpointSnapshot::default()
         },
+        budget: bookforge_core::JobBudgetSnapshot {
+            max_requests: cli_args.max_job_requests,
+            max_tokens: cli_args.max_job_tokens,
+            max_cost_micros: cli_args
+                .max_job_cost_usd
+                .and_then(bookforge_core::JobBudgetSnapshot::usd_to_micros),
+        },
         qa_mode: cli_args.qa.as_str().to_string(),
         validate_output: cli_args.validate_output,
         settings: ResolvedRunSettingsSnapshot::from_settings(settings),

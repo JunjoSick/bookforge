@@ -100,6 +100,8 @@ pub struct RunConfigSnapshot {
     pub fallback: Option<FallbackRunConfigSnapshot>,
     #[serde(default)]
     pub finalize: FinalizeCheckpointSnapshot,
+    #[serde(default, skip_serializing_if = "JobBudgetSnapshot::is_empty")]
+    pub budget: JobBudgetSnapshot,
     /// CLI QA scope captured outside `ResolvedRunSettings` (off, suspicious,
     /// or all). Kept as a string so the core snapshot does not depend on the
     /// CLI's clap enum.
@@ -257,6 +259,43 @@ pub struct FallbackRunConfigSnapshot {
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
     pub scope: crate::FallbackScope,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct JobBudgetSnapshot {
+    /// Whole-job ceiling on actual wire sends (retries, splits, repairs, QA,
+    /// fallback, double-check, and resumes combined).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u64>,
+    /// Whole-job ceiling on combined input + output tokens across wire sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// Whole-job USD spend ceiling stored in exact integer micro-dollars
+    /// (`$1.00 = 1_000_000`) so snapshots stay deterministic and `Eq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_micros: Option<u64>,
+}
+
+impl JobBudgetSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.max_requests.is_none() && self.max_tokens.is_none() && self.max_cost_micros.is_none()
+    }
+
+    pub fn max_cost_usd(&self) -> Option<f64> {
+        self.max_cost_micros
+            .map(|micros| micros as f64 / 1_000_000.0)
+    }
+
+    pub fn usd_to_micros(usd: f64) -> Option<u64> {
+        if !usd.is_finite() || usd <= 0.0 {
+            return None;
+        }
+        let scaled = (usd * 1_000_000.0).round();
+        if !scaled.is_finite() || scaled > u64::MAX as f64 {
+            return None;
+        }
+        Some((scaled as u64).max(1))
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -551,6 +590,7 @@ mod tests {
             bilingual_css: None,
             fallback: None,
             finalize: FinalizeCheckpointSnapshot::default(),
+            budget: JobBudgetSnapshot::default(),
             qa_mode: "off".to_string(),
             validate_output: false,
             settings: ResolvedRunSettingsSnapshot {
@@ -713,6 +753,7 @@ mod tests {
             bilingual_css: None,
             fallback: None,
             finalize: FinalizeCheckpointSnapshot::default(),
+            budget: JobBudgetSnapshot::default(),
             qa_mode: "off".to_string(),
             validate_output: false,
             settings: snapshot_fixture_settings(),

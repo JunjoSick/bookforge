@@ -495,12 +495,19 @@ where
         &provider_run.model,
         &cache_namespace,
     )?;
-    let ledger =
-        crate::accounting::JobLedgerHandle::new(store.path().to_path_buf(), job.id.clone());
+    let pause_signal = bookforge_llm::PauseSignal::new();
+    let prior_ledger = store.job_attempt_ledger_summary(&job.id)?;
+    let ledger = crate::accounting::JobLedgerHandle::new_with_budget(
+        store.path().to_path_buf(),
+        job.id.clone(),
+        snapshot.budget.clone(),
+        &prior_ledger,
+        Some(pause_signal.clone()),
+        progress.clone(),
+    );
     let provider = provider_run
         .provider
         .attach_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Primary));
-    let pause_signal = bookforge_llm::PauseSignal::new();
     let control_watcher = crate::control::ControlFileWatcher::spawn_with_stop_cancel(
         store.path().to_path_buf(),
         job.id.clone(),
@@ -576,6 +583,15 @@ where
         human_stdout_enabled(cli_args.ui),
     )
     .await?;
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(
+            &store,
+            &job.id,
+            &reason,
+            human_stdout_enabled(cli_args.ui),
+        )?;
+        return Ok(());
+    }
     if job_was_stopped(&store, &job.id)? {
         print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));
         return Ok(());

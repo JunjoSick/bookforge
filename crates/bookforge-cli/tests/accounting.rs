@@ -633,3 +633,464 @@ fn ledger_records_fallback_double_check_and_resume_invocations() {
         "every wire attempt must record its invocation_id"
     );
 }
+
+#[test]
+fn max_job_requests_caps_malformed_json_fanout_and_persists_across_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.epub");
+    build_multi_segment_epub(&input);
+    let output = dir.path().join("out.epub");
+    let events = dir.path().join("events.jsonl");
+
+    // Without a whole-job request cap, mock-malformed-json fans out across
+    // batch splits, retries, and repair passes into 20+ calls.
+    command(dir.path())
+        .args([
+            "translate",
+            input.to_str().unwrap(),
+            "--provider",
+            "mock",
+            "--model",
+            "mock-malformed-json",
+            "--target",
+            "Italian",
+            "--profile",
+            "balanced",
+            "--context-window",
+            "0",
+            "--concurrency",
+            "2",
+            "--adaptive-concurrency=false",
+            "--qa",
+            "off",
+            "--max-job-requests",
+            "3",
+            "--ui",
+            "quiet",
+            "--out",
+            output.to_str().unwrap(),
+            "--progress-jsonl",
+            events.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1);
+
+    let job_id = job_id_from_events(&events);
+    let store = JobStore::open(dir.path().join(".bookforge/jobs.sqlite")).unwrap();
+    let job = store.get_job(&job_id).unwrap().unwrap();
+    assert_eq!(job.status, "stopped");
+    assert!(
+        !output.exists(),
+        "budget-stopped run must not publish an incomplete EPUB"
+    );
+    assert_eq!(
+        store
+            .translation_attempts(&job_id, None, None)
+            .unwrap()
+            .len(),
+        3,
+        "must stop at exact whole-job request ceiling"
+    );
+    let event_text = fs::read_to_string(&events).unwrap();
+    assert!(
+        event_text.contains("job_budget_exceeded"),
+        "events log must record job_budget_exceeded warning"
+    );
+
+    // Resuming without raising the cap must send 0 additional requests.
+    command(dir.path())
+        .args(["resume", &job_id, "--ui", "quiet"])
+        .assert()
+        .code(1);
+    assert_eq!(
+        store
+            .translation_attempts(&job_id, None, None)
+            .unwrap()
+            .len(),
+        3,
+        "resuming at the same cap must send zero additional requests"
+    );
+    assert_eq!(store.get_job(&job_id).unwrap().unwrap().status, "stopped");
+
+    // Raising the cap on resume allows at most the incremental headroom (5 total).
+    command(dir.path())
+        .args([
+            "resume",
+            &job_id,
+            "--max-job-requests",
+            "5",
+            "--ui",
+            "quiet",
+        ])
+        .assert()
+        .code(1);
+    assert_eq!(
+        store
+            .translation_attempts(&job_id, None, None)
+            .unwrap()
+            .len(),
+        5,
+        "cumulative request cap across translate + resume must stop at 5"
+    );
+    assert_eq!(store.get_job(&job_id).unwrap().unwrap().status, "stopped");
+}
+
+#[test]
+fn max_job_requests_stops_under_concurrency_and_completes_when_raised_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.epub");
+    build_multi_segment_epub(&input);
+    let server = LoopbackServer::start(false, 100, 50);
+    let output = dir.path().join("book.epub");
+    let events = dir.path().join("events.jsonl");
+
+    command(dir.path())
+        .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+        .args([
+            "translate",
+            input.to_str().unwrap(),
+            "--source",
+            "en",
+            "--target",
+            "it",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            &server.base_url(),
+            "--model",
+            "test-model",
+            "--api-key-env",
+            "BOOKFORGE_TEST_API_KEY",
+            "--profile",
+            "balanced",
+            "--compact-prompts=true",
+            "--context-window",
+            "0",
+            "--batch-max-items",
+            "1",
+            "--concurrency",
+            "2",
+            "--adaptive-concurrency=false",
+            "--qa",
+            "off",
+            "--max-job-requests",
+            "1",
+            "--ui",
+            "quiet",
+            "--out",
+            output.to_str().unwrap(),
+            "--progress-jsonl",
+            events.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1);
+
+    assert_eq!(
+        server.calls().len(),
+        1,
+        "concurrent workers must not exceed --max-job-requests 1"
+    );
+    let job_id = job_id_from_events(&events);
+    let store = JobStore::open(dir.path().join(".bookforge/jobs.sqlite")).unwrap();
+    assert_eq!(store.get_job(&job_id).unwrap().unwrap().status, "stopped");
+    assert!(!output.exists());
+
+    // Resume without raising cap sends 0 requests.
+    command(dir.path())
+        .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+        .args(["resume", &job_id, "--ui", "quiet"])
+        .assert()
+        .code(1);
+    assert_eq!(server.calls().len(), 1);
+
+    // Resume with raised cap finishes the remaining segments and publishes the EPUB.
+    command(dir.path())
+        .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+        .args([
+            "resume",
+            &job_id,
+            "--max-job-requests",
+            "10",
+            "--ui",
+            "quiet",
+        ])
+        .assert()
+        .success();
+
+    assert!(output.exists(), "resumed job must publish output EPUB");
+    assert_eq!(store.get_job(&job_id).unwrap().unwrap().status, "succeeded");
+    let total_calls = server.calls().len();
+    assert!((3..=10).contains(&total_calls));
+    assert_eq!(
+        store
+            .translation_attempts(&job_id, None, None)
+            .unwrap()
+            .len(),
+        total_calls
+    );
+    // Distinct invocation IDs recorded across initial translate and resume.
+    let invocations: std::collections::BTreeSet<_> = store
+        .translation_attempts(&job_id, None, None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| row.invocation_id)
+        .collect();
+    assert!(
+        invocations.len() >= 2,
+        "expected separate invocation_id per CLI run, got {invocations:?}"
+    );
+}
+
+#[test]
+fn max_job_tokens_and_cost_usd_enforce_caps_and_fail_closed_on_unpriced() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.epub");
+    build_multi_segment_epub(&input);
+
+    let pricing_path = dir.path().join("pricing.json");
+    fs::write(
+        &pricing_path,
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "updated_at": "2026-12-17",
+            "providers": {
+                "openai-compatible": {
+                    "models": {
+                        "priced-model": {
+                            "input_per_million_usd": 1.0,
+                            "output_per_million_usd": 2.0
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Invalid CLI values are rejected upfront by clap (exit code 2).
+    for bad_args in [
+        vec!["--max-job-requests", "0"],
+        vec!["--max-job-tokens", "0"],
+        vec!["--max-job-cost-usd", "0"],
+        vec!["--max-job-cost-usd", "-1.5"],
+    ] {
+        command(dir.path())
+            .args(["translate", input.to_str().unwrap(), "--target", "it"])
+            .args(&bad_args)
+            .assert()
+            .code(2);
+    }
+
+    // 2. --max-job-cost-usd fails closed on an unpriced model with ZERO wire sends.
+    let unpriced_server = LoopbackServer::start(false, 100, 50);
+    let unpriced_out = dir.path().join("unpriced.epub");
+    let unpriced_events = dir.path().join("unpriced.jsonl");
+    command(dir.path())
+        .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+        .env("BOOKFORGE_PRICING_PATH", &pricing_path)
+        .args([
+            "translate",
+            input.to_str().unwrap(),
+            "--source",
+            "en",
+            "--target",
+            "it",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            &unpriced_server.base_url(),
+            "--model",
+            "unpriced-custom-model",
+            "--api-key-env",
+            "BOOKFORGE_TEST_API_KEY",
+            "--profile",
+            "balanced",
+            "--context-window",
+            "0",
+            "--qa",
+            "off",
+            "--max-job-cost-usd",
+            "1.00",
+            "--ui",
+            "quiet",
+            "--out",
+            unpriced_out.to_str().unwrap(),
+            "--progress-jsonl",
+            unpriced_events.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1);
+
+    assert_eq!(
+        unpriced_server.calls().len(),
+        0,
+        "--max-job-cost-usd on unpriced model must fail closed before sending"
+    );
+    let unpriced_job_id = job_id_from_events(&unpriced_events);
+    let store = JobStore::open(dir.path().join(".bookforge/jobs.sqlite")).unwrap();
+    assert_eq!(
+        store.get_job(&unpriced_job_id).unwrap().unwrap().status,
+        "stopped"
+    );
+    assert!(
+        fs::read_to_string(&unpriced_events)
+            .unwrap()
+            .contains("unpriced model")
+    );
+
+    // 3. --max-job-cost-usd on a priced model stops after 1 call ($0.0008 <= $0.0009),
+    // then finishes cleanly when raised on resume.
+    let priced_server = LoopbackServer::start(false, 400, 200);
+    let priced_out = dir.path().join("priced.epub");
+    let priced_events = dir.path().join("priced.jsonl");
+    command(dir.path())
+        .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+        .env("BOOKFORGE_PRICING_PATH", &pricing_path)
+        .args([
+            "translate",
+            input.to_str().unwrap(),
+            "--source",
+            "en",
+            "--target",
+            "it",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            &priced_server.base_url(),
+            "--model",
+            "priced-model",
+            "--api-key-env",
+            "BOOKFORGE_TEST_API_KEY",
+            "--profile",
+            "balanced",
+            "--compact-prompts=true",
+            "--context-window",
+            "0",
+            "--batch-max-items",
+            "1",
+            "--concurrency",
+            "2",
+            "--adaptive-concurrency=false",
+            "--qa",
+            "off",
+            "--max-job-cost-usd",
+            "0.0009",
+            "--ui",
+            "quiet",
+            "--out",
+            priced_out.to_str().unwrap(),
+            "--progress-jsonl",
+            priced_events.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1);
+
+    let priced_job_id = job_id_from_events(&priced_events);
+    assert_eq!(
+        priced_server.calls().len(),
+        1,
+        "priced spend cap $0.0009 with $0.0008/call must stop after 1 call even under concurrency=2"
+    );
+    assert_eq!(
+        store.get_job(&priced_job_id).unwrap().unwrap().status,
+        "stopped"
+    );
+    assert!(!priced_out.exists());
+
+    // Raise spend cap on resume -> completes cleanly.
+    command(dir.path())
+        .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+        .env("BOOKFORGE_PRICING_PATH", &pricing_path)
+        .args([
+            "resume",
+            &priced_job_id,
+            "--max-job-cost-usd",
+            "0.05",
+            "--ui",
+            "quiet",
+        ])
+        .assert()
+        .success();
+    assert!(priced_out.exists());
+    assert_eq!(
+        store.get_job(&priced_job_id).unwrap().unwrap().status,
+        "succeeded"
+    );
+
+    // 4. --max-job-tokens stops before finishing all batches under concurrency=2,
+    // then finishes cleanly when raised on resume.
+    let token_server = LoopbackServer::start(false, 350, 150);
+    let token_out = dir.path().join("tokens.epub");
+    let token_events = dir.path().join("tokens.jsonl");
+    command(dir.path())
+        .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+        .args([
+            "translate",
+            input.to_str().unwrap(),
+            "--source",
+            "en",
+            "--target",
+            "it",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            &token_server.base_url(),
+            "--model",
+            "token-model",
+            "--api-key-env",
+            "BOOKFORGE_TEST_API_KEY",
+            "--profile",
+            "balanced",
+            "--compact-prompts=true",
+            "--context-window",
+            "0",
+            "--batch-max-items",
+            "1",
+            "--concurrency",
+            "2",
+            "--adaptive-concurrency=false",
+            "--qa",
+            "off",
+            "--max-job-tokens",
+            "650",
+            "--ui",
+            "quiet",
+            "--out",
+            token_out.to_str().unwrap(),
+            "--progress-jsonl",
+            token_events.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1);
+
+    let token_job_id = job_id_from_events(&token_events);
+    let first_calls = token_server.calls().len();
+    assert_eq!(
+        first_calls, 1,
+        "token cap 650 (500 tokens/call) must stop after 1 call under concurrency=2, got {first_calls} calls"
+    );
+    assert_eq!(
+        store.get_job(&token_job_id).unwrap().unwrap().status,
+        "stopped"
+    );
+    assert!(!token_out.exists());
+
+    command(dir.path())
+        .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+        .args([
+            "resume",
+            &token_job_id,
+            "--max-job-tokens",
+            "5000",
+            "--ui",
+            "quiet",
+        ])
+        .assert()
+        .success();
+    assert!(token_out.exists());
+    assert_eq!(
+        store.get_job(&token_job_id).unwrap().unwrap().status,
+        "succeeded"
+    );
+}

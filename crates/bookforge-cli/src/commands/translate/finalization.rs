@@ -87,6 +87,15 @@ where
         .await
     };
 
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(
+            store,
+            &job.id,
+            &reason,
+            human_stdout_enabled(cli_args.ui),
+        )?;
+        return Ok(());
+    }
     if !wait_for_finalize_stage_control(&mut control_poller, &pause_signal).await? {
         print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));
         return Ok(());
@@ -114,6 +123,15 @@ where
     )
     .await?;
     *translations = fallback_translations;
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(
+            store,
+            &job.id,
+            &reason,
+            human_stdout_enabled(cli_args.ui),
+        )?;
+        return Ok(());
+    }
     if job_was_stopped(store, &job.id)? {
         print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));
         return Ok(());
@@ -145,6 +163,15 @@ where
     {
         snapshot.finalize.double_check_complete = true;
         store.update_job_config_snapshot(&job.id, snapshot)?;
+    }
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(
+            store,
+            &job.id,
+            &reason,
+            human_stdout_enabled(cli_args.ui),
+        )?;
+        return Ok(());
     }
     if job_was_stopped(store, &job.id)? {
         print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));

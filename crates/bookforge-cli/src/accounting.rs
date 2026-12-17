@@ -4,23 +4,46 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
     thread,
 };
 
-use bookforge_core::{progress::now_ms, providers::estimate_cost_usd_with_pricing};
+use bookforge_core::{
+    JobBudgetSnapshot, ProgressEvent, ProgressSink,
+    progress::now_ms,
+    providers::{PricingCatalog, estimate_cost_usd_with_pricing},
+};
 use bookforge_llm::{
-    AttemptPhase, FinishReason, LlmError, MockProvider, OpenAiCompatibleProvider,
+    AttemptPhase, FinishReason, LlmError, MockProvider, OpenAiCompatibleProvider, PauseSignal,
     WireAttemptFinish, WireAttemptObserver, WireAttemptOutcome, WireAttemptStart,
 };
 use bookforge_store::{
-    BeginWireAttempt, FinishWireAttempt, JobStore, TranslationAttemptOutcome,
-    TranslationAttemptPhase,
+    BeginWireAttempt, FinishWireAttempt, JobAttemptLedgerSummary, JobStore,
+    TranslationAttemptOutcome, TranslationAttemptPhase,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
+
+/// Parse a strictly positive whole-job request or token limit.
+pub(crate) fn positive_u64_budget(value: &str) -> std::result::Result<u64, String> {
+    value
+        .parse::<std::num::NonZeroU64>()
+        .map(std::num::NonZeroU64::get)
+        .map_err(|_| "expected a positive integer".to_string())
+}
+
+/// Parse a strictly positive finite USD spend ceiling.
+pub(crate) fn positive_usd_budget(value: &str) -> std::result::Result<f64, String> {
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| "expected a positive USD amount (e.g. 2.50)".to_string())?;
+    if JobBudgetSnapshot::usd_to_micros(parsed).is_none() {
+        return Err("expected a finite positive USD amount (e.g. 2.50)".to_string());
+    }
+    Ok(parsed)
+}
 
 /// Trait for attaching a [`WireAttemptObserver`] to concrete CLI providers
 /// once a job ID exists in SQLite.
@@ -37,6 +60,319 @@ impl AttachAttemptObserver for MockProvider {
 impl AttachAttemptObserver for OpenAiCompatibleProvider {
     fn attach_attempt_observer(self, observer: Arc<dyn WireAttemptObserver>) -> Self {
         self.with_attempt_observer(observer)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct BudgetReservation {
+    requests: u64,
+    tokens: u64,
+    cost_micros: u64,
+}
+
+struct BudgetState {
+    spent_requests: u64,
+    spent_tokens: u64,
+    spent_cost_micros: u64,
+    has_unknown_billing: bool,
+    in_flight: HashMap<String, BudgetReservation>,
+    reserved_requests: u64,
+    reserved_tokens: u64,
+    reserved_cost_micros: u64,
+    tripped_reason: Option<String>,
+}
+
+/// Concurrency-safe whole-job request, token, and USD spend budget guard.
+/// Initialized from the job's durable lifetime ledger so limits persist across
+/// resumes and cover primary, split, repair, fallback, QA, and double-check sends.
+pub(crate) struct JobBudgetGuard {
+    limits: JobBudgetSnapshot,
+    pricing: Option<PricingCatalog>,
+    pause_signal: Option<PauseSignal>,
+    progress: Arc<dyn ProgressSink>,
+    state: Mutex<BudgetState>,
+    notify: Notify,
+}
+
+impl JobBudgetGuard {
+    fn new(
+        limits: JobBudgetSnapshot,
+        prior_ledger: &JobAttemptLedgerSummary,
+        pricing: Option<PricingCatalog>,
+        pause_signal: Option<PauseSignal>,
+        progress: Arc<dyn ProgressSink>,
+    ) -> Self {
+        Self {
+            limits,
+            pricing,
+            pause_signal,
+            progress,
+            state: Mutex::new(BudgetState {
+                spent_requests: prior_ledger.actual_sends as u64,
+                spent_tokens: prior_ledger
+                    .input_tokens
+                    .saturating_add(prior_ledger.output_tokens),
+                spent_cost_micros: prior_ledger.known_cost_micros,
+                has_unknown_billing: prior_ledger.has_unknown_billing,
+                in_flight: HashMap::new(),
+                reserved_requests: 0,
+                reserved_tokens: 0,
+                reserved_cost_micros: 0,
+                tripped_reason: None,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    fn tripped_reason(&self) -> Option<String> {
+        self.state.lock().unwrap().tripped_reason.clone()
+    }
+
+    fn trip_locked(&self, state: &mut BudgetState, reason: String) -> String {
+        if let Some(existing) = state.tripped_reason.clone() {
+            return existing;
+        }
+        state.tripped_reason = Some(reason.clone());
+        if let Some(signal) = self.pause_signal.as_ref() {
+            signal.stop();
+        }
+        self.progress.emit(ProgressEvent::Warning {
+            kind: "job_budget_exceeded".to_string(),
+            message: reason.clone(),
+            timestamp_ms: now_ms(),
+        });
+        self.notify.notify_waiters();
+        reason
+    }
+
+    async fn reserve(&self, attempt_uid: &str, start: &WireAttemptStart) -> Result<(), LlmError> {
+        if self.limits.is_empty() {
+            return Ok(());
+        }
+        let in_est = start.estimated_input_tokens;
+        let out_est = start
+            .max_output_tokens
+            .map(|cap| u64::from(cap).min(in_est.max(64)))
+            .unwrap_or(in_est);
+        let reserve_tokens = in_est.saturating_add(out_est);
+
+        let (min_cost_micros, est_cost_micros) = if self.limits.max_cost_micros.is_some() {
+            let min_usd = self.pricing.as_ref().and_then(|pricing| {
+                estimate_cost_usd_with_pricing(pricing, &start.provider, &start.model, in_est, 0, 0)
+            });
+            let est_usd = self.pricing.as_ref().and_then(|pricing| {
+                estimate_cost_usd_with_pricing(
+                    pricing,
+                    &start.provider,
+                    &start.model,
+                    in_est,
+                    0,
+                    out_est,
+                )
+            });
+            match (min_usd, est_usd) {
+                (Some(min_usd), Some(est_usd)) => {
+                    (usd_to_micros_floor(min_usd), usd_to_micros_ceil(est_usd))
+                }
+                _ => {
+                    let mut state = self.state.lock().unwrap();
+                    let reason = self.trip_locked(
+                        &mut state,
+                        format!(
+                            "cannot enforce --max-job-cost-usd for unpriced model {}/{}",
+                            start.provider, start.model
+                        ),
+                    );
+                    return Err(LlmError::BudgetExceeded(reason));
+                }
+            }
+        } else {
+            (0, 0)
+        };
+
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let must_wait = {
+                let mut state = self.state.lock().unwrap();
+                if let Some(reason) = state.tripped_reason.clone() {
+                    return Err(LlmError::BudgetExceeded(reason));
+                }
+
+                // 1. Whole-job request ceiling: every in-flight send consumes
+                // one request permanently, so exceeding max_requests trips immediately.
+                if let Some(max_requests) = self.limits.max_requests {
+                    let committed_plus_active =
+                        state.spent_requests.saturating_add(state.reserved_requests);
+                    if committed_plus_active.saturating_add(1) > max_requests {
+                        let reason = self.trip_locked(
+                            &mut state,
+                            format!(
+                                "whole-job request budget reached ({committed_plus_active}/{max_requests} requests)"
+                            ),
+                        );
+                        return Err(LlmError::BudgetExceeded(reason));
+                    }
+                }
+
+                // 2. Whole-job token ceiling: fail immediately once committed
+                // spend or the next request's prompt alone exceeds max_tokens;
+                // otherwise wait for concurrent in-flight calls to settle.
+                let mut wait_for_inflight = false;
+                if let Some(max_tokens) = self.limits.max_tokens {
+                    let spent_tokens = state.spent_tokens;
+                    if spent_tokens >= max_tokens {
+                        let reason = self.trip_locked(
+                            &mut state,
+                            format!(
+                                "whole-job token budget reached ({spent_tokens}/{max_tokens} tokens)"
+                            ),
+                        );
+                        return Err(LlmError::BudgetExceeded(reason));
+                    }
+                    if spent_tokens.saturating_add(in_est) > max_tokens {
+                        let reason = self.trip_locked(
+                            &mut state,
+                            format!(
+                                "next request (~{in_est} input tokens) would exceed whole-job token budget ({spent_tokens}/{max_tokens} tokens)"
+                            ),
+                        );
+                        return Err(LlmError::BudgetExceeded(reason));
+                    }
+                    if !state.in_flight.is_empty()
+                        && state
+                            .spent_tokens
+                            .saturating_add(state.reserved_tokens)
+                            .saturating_add(reserve_tokens)
+                            > max_tokens
+                    {
+                        wait_for_inflight = true;
+                    }
+                }
+
+                // 3. Whole-job USD spend ceiling: fail closed on unknown billing,
+                // committed spend >= ceiling, or input floor > remaining headroom;
+                // otherwise wait for concurrent in-flight calls to settle.
+                if let Some(max_cost_micros) = self.limits.max_cost_micros {
+                    let max_usd = max_cost_micros as f64 / 1_000_000.0;
+                    if state.has_unknown_billing {
+                        let reason = self.trip_locked(
+                            &mut state,
+                            format!(
+                                "cannot verify --max-job-cost-usd (${max_usd:.6}) because prior wire attempt(s) have unknown billing"
+                            ),
+                        );
+                        return Err(LlmError::BudgetExceeded(reason));
+                    }
+                    if state.spent_cost_micros >= max_cost_micros {
+                        let spent_usd = state.spent_cost_micros as f64 / 1_000_000.0;
+                        let reason = self.trip_locked(
+                            &mut state,
+                            format!(
+                                "whole-job spend budget reached (${spent_usd:.6}/${max_usd:.6})"
+                            ),
+                        );
+                        return Err(LlmError::BudgetExceeded(reason));
+                    }
+                    if state.spent_cost_micros.saturating_add(min_cost_micros) > max_cost_micros {
+                        let spent_usd = state.spent_cost_micros as f64 / 1_000_000.0;
+                        let reason = self.trip_locked(
+                            &mut state,
+                            format!(
+                                "next request would exceed whole-job spend budget (${spent_usd:.6}/${max_usd:.6})"
+                            ),
+                        );
+                        return Err(LlmError::BudgetExceeded(reason));
+                    }
+                    if !state.in_flight.is_empty()
+                        && state
+                            .spent_cost_micros
+                            .saturating_add(state.reserved_cost_micros)
+                            .saturating_add(est_cost_micros)
+                            > max_cost_micros
+                    {
+                        wait_for_inflight = true;
+                    }
+                }
+
+                if wait_for_inflight {
+                    true
+                } else {
+                    let reservation = BudgetReservation {
+                        requests: 1,
+                        tokens: reserve_tokens,
+                        cost_micros: est_cost_micros,
+                    };
+                    state.reserved_requests = state.reserved_requests.saturating_add(1);
+                    state.reserved_tokens =
+                        state.reserved_tokens.saturating_add(reservation.tokens);
+                    state.reserved_cost_micros = state
+                        .reserved_cost_micros
+                        .saturating_add(reservation.cost_micros);
+                    state.in_flight.insert(attempt_uid.to_string(), reservation);
+                    return Ok(());
+                }
+            };
+            if must_wait {
+                notified.await;
+            }
+        }
+    }
+
+    fn settle(
+        &self,
+        attempt_uid: &str,
+        actual_tokens: u64,
+        cost_estimate: Option<f64>,
+        billing_unknown: bool,
+    ) {
+        if self.limits.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(res) = state.in_flight.remove(attempt_uid) {
+                state.reserved_requests = state.reserved_requests.saturating_sub(res.requests);
+                state.reserved_tokens = state.reserved_tokens.saturating_sub(res.tokens);
+                state.reserved_cost_micros =
+                    state.reserved_cost_micros.saturating_sub(res.cost_micros);
+            }
+            state.spent_requests = state.spent_requests.saturating_add(1);
+            state.spent_tokens = state.spent_tokens.saturating_add(actual_tokens);
+            if let Some(cost) = cost_estimate {
+                state.spent_cost_micros = state
+                    .spent_cost_micros
+                    .saturating_add(usd_to_micros_round(cost));
+            }
+            if billing_unknown {
+                state.has_unknown_billing = true;
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+fn usd_to_micros_floor(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        0
+    } else {
+        (usd * 1_000_000.0).floor().min(u64::MAX as f64) as u64
+    }
+}
+
+fn usd_to_micros_ceil(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        0
+    } else {
+        (usd * 1_000_000.0).ceil().min(u64::MAX as f64) as u64
+    }
+}
+
+fn usd_to_micros_round(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        0
+    } else {
+        (usd * 1_000_000.0).round().min(u64::MAX as f64) as u64
     }
 }
 
@@ -62,29 +398,49 @@ enum LedgerCommand {
     },
 }
 
-/// Shared handle to one durable SQLite wire-attempt ledger writer for a single
-/// CLI invocation of a job (`translate` or `resume`). Every provider created
-/// during the run (primary, repair, fallback, QA, double-check) receives an
-/// observer backed by this handle so every actual wire send is recorded before
-/// bytes leave the socket and finalized synchronously on completion or drop.
+/// Shared handle to one durable SQLite wire-attempt ledger writer (and optional
+/// whole-job budget guard) for a single CLI invocation of a job (`translate` or
+/// `resume`). Every provider created during the run (primary, repair, fallback,
+/// QA, double-check) receives an observer backed by this handle so every actual
+/// wire send is checked against budgets and recorded before bytes leave the
+/// socket, then finalized synchronously on completion or drop.
 #[derive(Clone)]
 pub(crate) struct JobLedgerHandle {
     tx: mpsc::Sender<LedgerCommand>,
     job_id: String,
     invocation_id: String,
     next_seq: Arc<AtomicU64>,
+    budget: Option<Arc<JobBudgetGuard>>,
 }
 
 impl JobLedgerHandle {
-    pub(crate) fn new(db_path: PathBuf, job_id: impl Into<String>) -> Self {
+    pub(crate) fn new_with_budget(
+        db_path: PathBuf,
+        job_id: impl Into<String>,
+        limits: JobBudgetSnapshot,
+        prior_ledger: &JobAttemptLedgerSummary,
+        pause_signal: Option<PauseSignal>,
+        progress: Arc<dyn ProgressSink>,
+    ) -> Self {
         let job_id = job_id.into();
         let invocation_id = format!("inv_{}_{}", std::process::id(), now_ms());
         let (tx, rx) = mpsc::channel::<LedgerCommand>();
         let thread_job_id = job_id.clone();
+        let pricing = crate::cost::load_pricing(None).ok();
+        let budget = (!limits.is_empty()).then(|| {
+            Arc::new(JobBudgetGuard::new(
+                limits,
+                prior_ledger,
+                pricing.clone(),
+                pause_signal,
+                progress,
+            ))
+        });
+        let actor_budget = budget.clone();
 
         thread::Builder::new()
             .name("bookforge-attempt-ledger".to_string())
-            .spawn(move || run_ledger_actor(db_path, thread_job_id, rx))
+            .spawn(move || run_ledger_actor(db_path, thread_job_id, pricing, actor_budget, rx))
             .expect("attempt ledger thread should spawn");
 
         Self {
@@ -92,6 +448,7 @@ impl JobLedgerHandle {
             job_id,
             invocation_id,
             next_seq: Arc::new(AtomicU64::new(1)),
+            budget,
         }
     }
 
@@ -101,6 +458,35 @@ impl JobLedgerHandle {
             default_phase,
         })
     }
+
+    pub(crate) fn budget_exceeded_reason(&self) -> Option<String> {
+        self.budget
+            .as_ref()
+            .and_then(|guard| guard.tripped_reason())
+    }
+}
+
+/// Mark a job stopped cleanly after a whole-job budget ceiling is reached,
+/// print an actionable resume hint, and request a non-zero exit code without
+/// publishing an incomplete EPUB.
+pub(crate) fn finalize_budget_exceeded_stop(
+    store: &JobStore,
+    job_id: &str,
+    reason: &str,
+    print_human: bool,
+) -> anyhow::Result<()> {
+    store.mark_job_stopped(job_id)?;
+    if print_human {
+        eprintln!();
+        eprintln!("Job budget exceeded: {reason}");
+        eprintln!("Progress has been saved to job: {job_id}");
+        eprintln!("Resume with a higher budget limit:");
+        eprintln!(
+            "  bookforge resume {job_id} --max-job-requests <N> --max-job-tokens <N> --max-job-cost-usd <USD>"
+        );
+    }
+    crate::exit_code::request(crate::exit_code::FAILURE);
+    Ok(())
 }
 
 struct JobLedgerObserver {
@@ -116,6 +502,9 @@ impl WireAttemptObserver for JobLedgerObserver {
         Box::pin(async move {
             let seq = self.handle.next_seq.fetch_add(1, Ordering::Relaxed);
             let attempt_uid = format!("{}_{}", self.handle.invocation_id, seq);
+            if let Some(budget) = self.handle.budget.as_ref() {
+                budget.reserve(&attempt_uid, &start).await?;
+            }
             let phase = map_phase(start.phase.unwrap_or(self.default_phase));
             let (reply_tx, reply_rx) = oneshot::channel();
             let command = LedgerCommand::Begin {
@@ -152,7 +541,13 @@ impl WireAttemptObserver for JobLedgerObserver {
     }
 }
 
-fn run_ledger_actor(db_path: PathBuf, job_id: String, rx: mpsc::Receiver<LedgerCommand>) {
+fn run_ledger_actor(
+    db_path: PathBuf,
+    job_id: String,
+    pricing: Option<PricingCatalog>,
+    budget: Option<Arc<JobBudgetGuard>>,
+    rx: mpsc::Receiver<LedgerCommand>,
+) {
     let store = match JobStore::open(&db_path) {
         Ok(store) => {
             for diagnostic in store.take_diagnostics() {
@@ -169,7 +564,6 @@ fn run_ledger_actor(db_path: PathBuf, job_id: String, rx: mpsc::Receiver<LedgerC
             None
         }
     };
-    let pricing = crate::cost::load_pricing(None).ok();
     let mut in_flight: HashMap<String, (String, String)> = HashMap::new();
 
     while let Ok(command) = rx.recv() {
@@ -257,6 +651,13 @@ fn run_ledger_actor(db_path: PathBuf, job_id: String, rx: mpsc::Receiver<LedgerC
                         "attempt ledger failed to persist wire-attempt finish"
                     );
                 }
+                if let Some(budget) = budget.as_ref() {
+                    let actual_tokens = finish
+                        .input_tokens
+                        .unwrap_or(0)
+                        .saturating_add(finish.output_tokens.unwrap_or(0));
+                    budget.settle(&attempt_uid, actual_tokens, cost_estimate, billing_unknown);
+                }
                 let _ = reply.send(());
             }
         }
@@ -265,7 +666,7 @@ fn run_ledger_actor(db_path: PathBuf, job_id: String, rx: mpsc::Receiver<LedgerC
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_billing(
-    pricing: Option<&bookforge_core::providers::PricingCatalog>,
+    pricing: Option<&PricingCatalog>,
     provider: &str,
     model: &str,
     outcome: WireAttemptOutcome,

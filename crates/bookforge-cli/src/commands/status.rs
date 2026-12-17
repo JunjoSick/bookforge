@@ -114,6 +114,23 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
             (None, false) => println!("  known cost: n/a"),
         }
     }
+    if let Some(budget) = snapshot
+        .as_ref()
+        .map(|s| &s.budget)
+        .filter(|b| !b.is_empty())
+    {
+        println!();
+        println!("Job budgets:");
+        if let Some(max_requests) = budget.max_requests {
+            println!("  max requests: {max_requests}");
+        }
+        if let Some(max_tokens) = budget.max_tokens {
+            println!("  max tokens:   {max_tokens}");
+        }
+        if let Some(max_cost_usd) = budget.max_cost_usd() {
+            println!("  max cost USD: ${max_cost_usd:.6}");
+        }
+    }
 
     let event_log_path = event_log_path_for_status(&job, snapshot.as_ref(), &args.job_id);
     if event_log_path.exists() {
@@ -314,6 +331,7 @@ mod tests {
             bilingual_css: None,
             fallback: None,
             finalize: bookforge_core::FinalizeCheckpointSnapshot::default(),
+            budget: bookforge_core::JobBudgetSnapshot::default(),
             qa_mode: "off".to_string(),
             validate_output: false,
             settings: bookforge_core::ResolvedRunSettingsSnapshot::from_settings(&settings),
