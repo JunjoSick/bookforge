@@ -1287,7 +1287,7 @@ pub(super) fn render_batch_prompt_extra(
     blocks.join("\n\n")
 }
 
-pub(super) fn render_batch_prompt(
+pub(crate) fn render_batch_prompt(
     batch: &TranslationBatch,
     config: &TranslationRunConfig,
     library: &PromptLibrary,

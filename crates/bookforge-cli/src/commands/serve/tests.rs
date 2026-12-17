@@ -3443,9 +3443,22 @@ async fn estimate_endpoint_parses_upload_from_a_private_temp_dir_end_to_end() {
     // only ever lived inside the per-request private temp directory.
     assert_eq!(payload["segments"], json!(3), "payload: {payload}");
     assert_eq!(payload["model"], json!("mock-prefix-target"));
-    // 36 under the canonical chars/4-style estimator (was 33 under the
-    // retired 4.5-chars/token dominant-class formula).
-    assert_eq!(payload["input_tokens"], json!(36));
+    // Raw source tokens stay 36 under the canonical estimator, while rendered
+    // input_tokens includes system + user prompt template and batch JSON overhead.
+    assert_eq!(payload["source_tokens"], json!(36));
+    assert!(
+        payload["input_tokens"].as_u64().unwrap() > 36,
+        "rendered input_tokens must exceed source-only 36: {payload}"
+    );
+    assert_eq!(
+        payload["prompt_overhead_tokens"].as_u64().unwrap(),
+        payload["input_tokens"].as_u64().unwrap() - 36
+    );
+    assert!(
+        payload["pricing_updated_at"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
     // Pass-cost planning surcharges: one entry per pass plus a REAL total
     // (primary + surcharges). The mock provider prices everything at $0, so
     // both are exact zeros — but they must be present and coherent.
@@ -3458,6 +3471,153 @@ async fn estimate_endpoint_parses_upload_from_a_private_temp_dir_end_to_end() {
     );
     assert!(passes.values().all(|value| value.as_f64() == Some(0.0)));
     assert_eq!(payload["est_cost_usd_total"], json!(0.0));
+}
+
+#[tokio::test]
+async fn estimate_endpoint_honors_profile_qa_context_and_preserves_unknown_cost() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let upload_dir = tempfile::tempdir().expect("temp dir should be created");
+    let epub = tempfile::tempdir().expect("fixture dir should be created");
+    let epub_path = epub.path().join("long.epub");
+    // Build an EPUB large enough that `balanced` (max_segment_tokens=2500) and
+    // `v1-fast` (max_segment_tokens=12000) produce different segment counts.
+    {
+        use std::io::Write;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+        let mut zip = ZipWriter::new(std::fs::File::create(&epub_path).unwrap());
+        let long_para =
+            "The silver sailboat crossed the quiet harbor beneath evening clouds. ".repeat(260);
+        let chapter = format!(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Long</title></head><body><p>{long_para}</p><p>{long_para}</p></body></html>"#
+        );
+        let entries = [
+            ("mimetype", "application/epub+zip".to_string()),
+            (
+                "META-INF/container.xml",
+                r#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_string(),
+            ),
+            (
+                "content.opf",
+                r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">profile-est</dc:identifier><dc:title>Long Fixture</dc:title><dc:language>en</dc:language></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#.to_string(),
+            ),
+            ("c.xhtml", chapter),
+        ];
+        for (name, contents) in entries {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let bytes = std::fs::read(&epub_path).unwrap();
+
+    let send_estimate = |fields: &[(&str, &str)]| {
+        let bytes = bytes.clone();
+        let fields: Vec<(String, String)> = fields
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let router = dashboard_router(test_state_with_upload_dir(
+            "token-123",
+            upload_dir.path().to_path_buf(),
+        ));
+        async move {
+            let boundary = "B";
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"long.epub\"\r\nContent-Type: application/epub+zip\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(b"\r\n");
+            for (name, value) in &fields {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/estimate")
+                        .header("host", TEST_HOST)
+                        .header("cookie", session_cookie_value("token-123"))
+                        .header("content-type", "multipart/form-data; boundary=B")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let payload = response_json(response).await;
+            (status, payload)
+        }
+    };
+
+    let (status_fast, fast) = send_estimate(&[
+        ("provider", "deepseek"),
+        ("model", "deepseek-v4-flash"),
+        ("target", "Italian"),
+        ("profile", "v1-fast"),
+        ("qa", "off"),
+        ("context_window", "0"),
+    ])
+    .await;
+    assert_eq!(status_fast, StatusCode::OK, "fast: {fast}");
+    assert_eq!(fast["profile"], json!("v1_fast"));
+    assert_eq!(fast["qa"], json!("off"));
+    assert!(
+        fast["est_cost_usd_passes"].get("qa review").is_none(),
+        "qa=off must not include a qa review surcharge: {fast}"
+    );
+
+    let (status_bal, bal) = send_estimate(&[
+        ("provider", "deepseek"),
+        ("model", "deepseek-v4-flash"),
+        ("target", "Italian"),
+        ("profile", "balanced"),
+        ("qa", "suspicious"),
+        ("context_window", "3"),
+    ])
+    .await;
+    assert_eq!(status_bal, StatusCode::OK, "bal: {bal}");
+    assert_eq!(bal["profile"], json!("balanced"));
+    assert_eq!(bal["qa"], json!("suspicious"));
+    assert_eq!(bal["context_window"], json!(3));
+    assert!(
+        bal["segments"].as_u64().unwrap() > fast["segments"].as_u64().unwrap(),
+        "balanced profile must split long chapter into more segments than v1-fast: bal={bal}, fast={fast}"
+    );
+    assert!(
+        bal["input_tokens"].as_u64().unwrap() > fast["input_tokens"].as_u64().unwrap(),
+        "balanced + context_window=3 must increase rendered input tokens over v1-fast + ctx 0"
+    );
+    assert!(
+        bal["est_cost_usd_passes"].get("qa review").is_some(),
+        "qa=suspicious must include qa review surcharge"
+    );
+
+    // Unpriced custom model preserves cost as null/unknown rather than $0.
+    let (status_unpriced, unpriced) = send_estimate(&[
+        ("provider", "openai-compatible"),
+        ("model", "my-custom-unpriced"),
+        ("target", "Italian"),
+        ("profile", "balanced"),
+        ("qa", "suspicious"),
+    ])
+    .await;
+    assert_eq!(status_unpriced, StatusCode::OK, "unpriced: {unpriced}");
+    assert_eq!(unpriced["cost_usd"], serde_json::Value::Null);
+    assert_eq!(unpriced["cost_usd_primary"], serde_json::Value::Null);
+    assert_eq!(unpriced["est_cost_usd_total"], serde_json::Value::Null);
+    assert_eq!(unpriced["cost_usd_range"], serde_json::Value::Null);
 }
 
 // -----------------------------------------------------------------------

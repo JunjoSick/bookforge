@@ -73,6 +73,8 @@ const App = {
   audioVoicesLoading: false,
   audioEstimateTimer: null,
   audioEstimateRequest: 0,
+  estimateRequest: 0,
+  estimateAbort: null,
   runtimeSettings: null,
   runtimeJob: null,
   runtimeRefreshPending: false,
@@ -103,7 +105,7 @@ function applyTheme() {
 function bfTheme() { App.theme = App.theme === "dark" ? "light" : "dark"; localStorage.setItem("bf-theme", App.theme); applyTheme(); }
 
 function bfGo(screen, opts) { Object.assign(App, opts || {}); App.screen = screen; if (screen !== "progress") closeStream(); render(); }
-function bfStartNew() { App.wizard = freshWizard(); App.screen = "wizard"; closeStream(); render(); }
+function bfStartNew() { invalidateWizardEstimate(); App.wizard = freshWizard(); App.screen = "wizard"; closeStream(); render(); }
 function bfStartAudiobook() { App.audioWizard = freshAudioWizard(); App.audioSelected = null; localStorage.removeItem("bf-audiobook-id"); App.screen = "audiobook"; closeStream(); render(); }
 
 const NAV = [["library","Library"],["audiobook","Audiobooks"],["progress","Progress"],["review","Review"],["validation","Validation"],["glossary","Glossary"],["styles","Styles"],["entities","Entities"]];
@@ -290,8 +292,30 @@ function renderWizBody() {
     renderReviewStep(body);
   }
 }
+function wizardEstimateKey(w) {
+  if (!w) return "";
+  return [
+    w.fileName || "",
+    w.from || "",
+    w.to || "",
+    w.profile || "",
+    w.provider || "",
+    w.model || "",
+    w.qa || "",
+    String(w.context ?? ""),
+  ].join("\u001f");
+}
+function invalidateWizardEstimate() {
+  App.estimateRequest += 1;
+  if (App.estimateAbort) {
+    try { App.estimateAbort.abort(); } catch (e) {}
+    App.estimateAbort = null;
+  }
+  if (App.wizard) App.wizard.estimate = null;
+}
 function syncWizInputs() {
   const w = App.wizard; if (!w) return;
+  const before = wizardEstimateKey(w);
   const from = $("#w_from"); if (from) w.from = from.value.trim();
   const to = $("#w_to"); if (to) w.to = to.value.trim();
   if (w.to.toLowerCase() === "toki pona" && w.qa === "suspicious") w.qa = "off";
@@ -299,11 +323,12 @@ function syncWizInputs() {
   const base = $("#w_base"); if (base) w.baseUrl = base.value.trim();
   const conc = $("#w_conc"); if (conc) w.concurrency = Math.max(1, Math.min(16, parseInt(conc.value,10) || 1));
   const mid = $("#w_modelid"); if (mid && mid.value.trim()) w.model = mid.value.trim();
+  if (wizardEstimateKey(w) !== before) invalidateWizardEstimate();
 }
 function bfPickFile(input) {
   const f = input.files && input.files[0];
   if (!f) return;
-  App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.estimate = null;
+  App.wizard.file = f; App.wizard.fileName = f.name; invalidateWizardEstimate();
   renderWizard($("#stage"));
 }
 /* Drag-and-drop onto a .drop zone. dragover/dragenter must preventDefault or the
@@ -321,19 +346,55 @@ function bfDroppedEpub(e) {
 function bfDropFile(e) {
   const f = bfDroppedEpub(e);
   if (!f) { toastWiz("drop an EPUB (.epub) file"); return; }
-  App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.estimate = null;
+  App.wizard.file = f; App.wizard.fileName = f.name; invalidateWizardEstimate();
   renderWizard($("#stage"));
 }
-function bfSwapLangs() { syncWizInputs(); const w = App.wizard; const t = w.from; w.from = w.to; w.to = t; renderWizBody(); }
+function bfSwapLangs() { syncWizInputs(); const w = App.wizard; const t = w.from; w.from = w.to; w.to = t; invalidateWizardEstimate(); renderWizBody(); }
 function bfPickTo(name) {
   syncWizInputs(); App.wizard.to = name;
   if (name.toLowerCase() === "toki pona" && App.wizard.qa === "suspicious") App.wizard.qa = "off";
+  invalidateWizardEstimate();
   renderWizBody();
 }
 function bfPickTier(id) {
   const q = QUALITY.find(q => q.id === id); if (!q) return;
   const w = App.wizard; w.quality = id; w.profile = q.profile; w.provider = q.provider; w.model = q.model;
-  w.estimate = null; renderWizBody();
+  invalidateWizardEstimate(); renderWizBody();
+}
+
+function fmtEstimatePrice(v) {
+  if (v == null) return "Unavailable";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "Unavailable";
+  if (n > 0 && n < 0.01) return "$" + n.toFixed(4);
+  return "$" + n.toFixed(2);
+}
+
+function renderEstimateSummaryHtml(est, w) {
+  if (!est) {
+    const label = w.file ? "…" : "add a file";
+    return `<div><div class="ck">Primary translation estimate</div><div class="cv" id="costv">${label}</div></div>
+      <div class="cm"><span id="esttokens">—</span> tokens<br>${w.file ? "calculating from rendered prompts…" : "parses your EPUB"}</div>`;
+  }
+  const primaryLabel = est.cost_usd == null ? "Unavailable (unpriced)" : fmtEstimatePrice(est.cost_usd);
+  const totalTokens = (est.input_tokens || 0) + (est.output_tokens || 0);
+  const passEntries = Object.entries(est.est_cost_usd_passes || {});
+  const passSummary = passEntries.length
+    ? passEntries.map(([name, usd]) => `${esc(name)}: ${usd == null ? "unavailable" : "+" + fmtEstimatePrice(usd)}`).join(" · ")
+    : "none";
+  const totalLabel = est.est_cost_usd_total == null
+    ? "Unavailable"
+    : fmtEstimatePrice(est.est_cost_usd_total);
+  const overhead = est.prompt_overhead_tokens != null ? ` (${num(est.source_tokens || 0)} source + ${num(est.prompt_overhead_tokens)} prompt/context)` : "";
+  const catalog = est.pricing_updated_at
+    ? `${esc(est.pricing_source || "catalog")} · updated ${esc(est.pricing_updated_at)}`
+    : "priced from catalog";
+  return `<div>
+      <div class="ck">Primary translation estimate</div>
+      <div class="cv" id="costv">${primaryLabel}</div>
+      <div class="cm" id="estpasses" style="margin-top:4px">Optional passes (${esc(est.qa || w.qa)} QA): ${passSummary} · <b>Total incl. passes: ${totalLabel}</b></div>
+    </div>
+    <div class="cm"><span id="esttokens">${num(totalTokens)}</span> rendered tokens${overhead}<br>${num(est.segments || 0)} segments · ${esc(est.profile || w.profile)} · ctx ${esc(String(est.context_window ?? w.context))}<br>${catalog}</div>`;
 }
 
 function renderReviewStep(body) {
@@ -348,16 +409,13 @@ function renderReviewStep(body) {
     { k:"Profile", v:esc(w.profile) },
   ];
   const est = w.estimate;
-  const costLabel = est ? fmtCost(est.cost_usd) : (w.file ? "…" : "add a file");
-  const tokens = est ? num(est.input_tokens + est.output_tokens) : "—";
   const providerChips = (App.options.providers||[]).map(p =>
     `<div class="chip ${w.provider===p.id?"on":""}" onclick="bfPickProvider('${p.id}')">${esc(p.label||p.id)}</div>`).join("");
   const models = (opt.models||[]).map(m =>
     `<div class="modelcard ${w.model===m?"on":""}" onclick="bfPickModel('${esc(m)}')"><div style="min-width:0"><div class="ml">${esc(m)}</div></div></div>`).join("");
   body.innerHTML = `
     <div class="facts">${facts.map(f=>`<div class="fact"><div class="k">${f.k}</div><div class="v ${f.mono?"mono":""}">${f.v}</div></div>`).join("")}</div>
-    <div class="costbox"><div><div class="ck">Estimated cost</div><div class="cv" id="costv">${costLabel}</div></div>
-      <div class="cm"><span id="esttokens">${tokens}</span> tokens<br>${est?"priced from catalog":"parses your EPUB"}</div></div>
+    <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
     <div class="advtoggle" onclick="bfToggleAdvanced()"><span><span style="color:var(--accent)">⚙</span> Advanced — provider, model, concurrency, QA, context, validation</span><span>${w.advancedOpen?"▾":"▸"}</span></div>
     <div class="advbody" ${w.advancedOpen?"":"hidden"}>
       <div class="field-label">Provider</div>
@@ -368,7 +426,7 @@ function renderReviewStep(body) {
       <div class="modelcards">${models||`<div style="color:var(--faint);font-size:12px;padding:8px">No preset models</div>`}</div>
       <div style="display:flex;align-items:center;gap:8px;margin:2px 0 6px">
         <span style="font:400 11px var(--sans);color:var(--faint);white-space:nowrap">Or type any ID</span>
-        <input class="inp" id="w_modelid" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();App.wizard.estimate=null" onchange="requestEstimate()"></div>
+        <input class="inp" id="w_modelid" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();invalidateWizardEstimate()" onchange="requestEstimate()"></div>
       <div class="adv-grid" style="margin-top:6px">
         <div class="adv-cell"><span>Concurrency</span><div class="stepper">
           <div class="stepbtn" onclick="bfConc(-1)">−</div>
@@ -382,29 +440,53 @@ function renderReviewStep(body) {
   if (w.file && !w.estimate) requestEstimate();
 }
 function bfToggleAdvanced() { syncWizInputs(); App.wizard.advancedOpen = !App.wizard.advancedOpen; renderReviewStep($("#wizbody")); }
-function bfPickProvider(id) { syncWizInputs(); const w = App.wizard; w.provider = id; const opt = providerOption(id); w.model = opt.default_model || (opt.models||[])[0] || w.model; w.estimate = null; renderReviewStep($("#wizbody")); }
-function bfPickModel(m) { syncWizInputs(); App.wizard.model = m; App.wizard.estimate = null; renderReviewStep($("#wizbody")); }
+function bfPickProvider(id) { syncWizInputs(); const w = App.wizard; w.provider = id; const opt = providerOption(id); w.model = opt.default_model || (opt.models||[])[0] || w.model; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
+function bfPickModel(m) { syncWizInputs(); App.wizard.model = m; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
 function bfConc(d) { const el = $("#w_conc"); if (!el) return; let v = (parseInt(el.value,10)||1) + d; v = Math.max(1, Math.min(16, v)); el.value = v; App.wizard.concurrency = v; }
-function bfCycleQa() { syncWizInputs(); const w = App.wizard; w.qa = w.qa === "off" ? "suspicious" : w.qa === "suspicious" ? "all" : "off"; renderReviewStep($("#wizbody")); }
-function bfCycleContext() { syncWizInputs(); const w = App.wizard; w.context = w.context >= 6 ? 0 : w.context + 1; renderReviewStep($("#wizbody")); }
+function bfCycleQa() { syncWizInputs(); const w = App.wizard; w.qa = w.qa === "off" ? "suspicious" : w.qa === "suspicious" ? "all" : "off"; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
+function bfCycleContext() { syncWizInputs(); const w = App.wizard; w.context = w.context >= 6 ? 0 : w.context + 1; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
 function bfToggleValidate() { syncWizInputs(); App.wizard.validate = !App.wizard.validate; renderReviewStep($("#wizbody")); }
 
 async function requestEstimate() {
-  const w = App.wizard; if (!w.file) return;
+  const w = App.wizard; if (!w || !w.file) return;
+  if (App.estimateAbort) {
+    try { App.estimateAbort.abort(); } catch (e) {}
+    App.estimateAbort = null;
+  }
+  const reqId = ++App.estimateRequest;
+  const requestKey = wizardEstimateKey(w);
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  App.estimateAbort = controller;
   const fd = new FormData();
-  fd.append("file", w.file); fd.append("provider", w.provider);
+  fd.append("file", w.file);
+  fd.append("provider", w.provider);
   if (w.model) fd.append("model", w.model);
+  if (w.from) fd.append("source", w.from);
   if (w.to) fd.append("target", w.to);
+  if (w.profile) fd.append("profile", w.profile);
+  if (w.qa) fd.append("qa", w.qa);
+  fd.append("context_window", String(w.context ?? 3));
   try {
-    const r = await bfFetch("/api/estimate", { method: "POST", body: fd });
+    const fetchOpts = { method: "POST", body: fd };
+    if (controller) fetchOpts.signal = controller.signal;
+    const r = await bfFetch("/api/estimate", fetchOpts);
     const j = await r.json();
     if (!r.ok) return;
-    if (App.screen === "wizard" && App.wizard === w) {
+    if (
+      reqId === App.estimateRequest &&
+      App.screen === "wizard" &&
+      App.wizard === w &&
+      wizardEstimateKey(w) === requestKey
+    ) {
       w.estimate = j;
-      const cv = $("#costv"); if (cv) cv.textContent = fmtCost(j.cost_usd);
-      const et = $("#esttokens"); if (et) et.textContent = num(j.input_tokens + j.output_tokens);
+      const box = $("#costbox");
+      if (box) box.innerHTML = renderEstimateSummaryHtml(j, w);
     }
-  } catch (e) {}
+  } catch (e) {} finally {
+    if (controller && App.estimateAbort === controller) {
+      App.estimateAbort = null;
+    }
+  }
 }
 
 async function bfWizNext() {

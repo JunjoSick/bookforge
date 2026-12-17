@@ -19,6 +19,7 @@ pub use batch::{
     build_translation_batches, collect_repair_items, parse_batch_response, split_batch,
     translate_batches_with_callback, translate_batches_with_control,
 };
+pub use budget::{RenderedPrimaryEstimate, estimate_rendered_primary_requests};
 pub use concurrency::{AdaptiveLimiter, PauseSignal, PauseState};
 pub use double_check::{
     CorrectionItem, CorrectionRecord, CorrectionStatus, DoubleCheckItem, run_double_check,

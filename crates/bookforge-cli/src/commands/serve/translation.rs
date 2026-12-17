@@ -206,10 +206,11 @@ async fn launch_translate(
 }
 
 /// Estimate tokens and cost for an uploaded EPUB before the user commits to a
-/// run. Shares [`estimate_epub`](super::estimate::estimate_epub) with the CLI
-/// `estimate` command. The upload lives only inside a per-request private
-/// temp directory (SERVE-5): 0700 on Unix, unpredictable name, deleted on
-/// drop whether parsing succeeds, fails, or panics.
+/// run. Shares [`estimate_epub_with_options`](super::estimate::estimate_epub_with_options)
+/// with the CLI `estimate` command so profile, context, prompt rendering, and
+/// review settings match the launched translation run. The upload lives only
+/// inside a per-request private temp directory (SERVE-5): 0700 on Unix,
+/// unpredictable name, deleted on drop whether parsing succeeds, fails, or panics.
 async fn estimate_translate(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -238,14 +239,73 @@ async fn estimate_translate(
         return Ok(bad_request("unsupported provider"));
     }
     let model = field_value(&fields, "model");
+    let source = field_value(&fields, "source");
     let target = field_value(&fields, "target").unwrap_or_else(|| "Italian".to_string());
+    let profile = match field_value(&fields, "profile") {
+        Some(raw) => match parse_dashboard_profile(&raw) {
+            Some(profile) => profile,
+            None => return Ok(bad_request("unsupported profile")),
+        },
+        None => bookforge_core::TranslationProfile::V1Fast,
+    };
+    let context_window = match field_value(&fields, "context_window") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) => value.min(16),
+            Err(_) => return Ok(bad_request("invalid context_window")),
+        },
+        None => 3,
+    };
+    let qa = match field_value(&fields, "qa") {
+        Some(raw) => match parse_dashboard_qa(&raw) {
+            Some(mode) => Some(mode),
+            None => return Ok(bad_request("unsupported qa mode")),
+        },
+        None => None,
+    };
+    let double_check = match field_value(&fields, "double_check") {
+        Some(raw) => match parse_dashboard_double_check(&raw) {
+            Some(mode) => Some(mode),
+            None => return Ok(bad_request("unsupported double_check mode")),
+        },
+        None => None,
+    };
+    let compact_prompts = match field_value(&fields, "compact_prompts") {
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" => Some(true),
+            "false" | "0" | "off" => Some(false),
+            _ => return Ok(bad_request("invalid compact_prompts value")),
+        },
+        None => None,
+    };
     let provider_for_passes = provider.clone();
+    let provider_for_json = provider.clone();
 
     let result = tokio::task::spawn_blocking(move || {
         let temp = PrivateTempDir::create().context("failed to create a private temp directory")?;
         let path = temp.path.join("book.epub");
         write_private_file(&path, &bytes)?;
-        super::estimate::estimate_epub(&path, &target, &provider, model.as_deref(), None)
+        let options = super::estimate::EstimateOptions {
+            source_language: source.as_deref(),
+            target_language: &target,
+            provider: &provider,
+            model: model.as_deref(),
+            pricing_path: None,
+            profile,
+            max_segment_tokens: None,
+            context_tokens: None,
+            context_window,
+            context_budget_tokens: 1200,
+            context_scope: bookforge_core::config::ContextScope::Chapter,
+            compact_prompts,
+            qa,
+            double_check,
+            glossary: &[],
+            glossary_budget_tokens: 800,
+            glossary_format: bookforge_core::GlossaryFormat::Json,
+            style: &[],
+            entities: &[],
+        };
+        super::estimate::estimate_epub_with_options(&path, &options)
     })
     .await?;
 
@@ -266,16 +326,68 @@ async fn estimate_translate(
         (Some(primary), Some(surcharges)) => Some(primary + surcharges),
         _ => None,
     };
+    let cost_usd_range = match (est.cost_low_usd, est.cost_high_usd) {
+        (Some(low), Some(high)) => Some(json!({ "low": low, "high": high })),
+        _ => None,
+    };
     Ok(Json(json!({
         "segments": est.segments,
+        "primary_requests": est.primary_requests,
+        "source_tokens": est.source_tokens,
+        "prompt_overhead_tokens": est.prompt_overhead_tokens,
         "input_tokens": est.input_tokens,
         "output_tokens": est.output_tokens,
+        "output_tokens_low": est.output_tokens_low,
+        "output_tokens_high": est.output_tokens_high,
+        "provider": provider_for_json,
         "model": est.model,
+        "profile": est.profile.namespace_str(),
+        "context_window": est.context_window,
+        "compact_prompts": est.compact_prompts,
+        "qa": est.qa_mode.map(|mode| mode.as_str()).unwrap_or("all"),
+        "pricing_source": est.pricing_label,
+        "pricing_updated_at": est.pricing_updated_at,
         "cost_usd": est.cost_usd,
+        "cost_usd_primary": est.cost_usd,
+        "cost_usd_range": cost_usd_range,
         "est_cost_usd_passes": est_cost_usd_passes,
+        "est_cost_usd_optional_passes": surcharge_total,
         "est_cost_usd_total": est_cost_usd_total,
     }))
     .into_response())
+}
+
+fn parse_dashboard_profile(raw: &str) -> Option<bookforge_core::TranslationProfile> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "safe" => Some(bookforge_core::TranslationProfile::Safe),
+        "balanced" => Some(bookforge_core::TranslationProfile::Balanced),
+        "fastest" => Some(bookforge_core::TranslationProfile::Fastest),
+        "free-tier" | "free_tier" => Some(bookforge_core::TranslationProfile::FreeTier),
+        "turbo-text-only" | "turbo_text_only" => {
+            Some(bookforge_core::TranslationProfile::TurboTextOnly)
+        }
+        "v1-fast" | "v1_fast" => Some(bookforge_core::TranslationProfile::V1Fast),
+        _ => None,
+    }
+}
+
+fn parse_dashboard_qa(raw: &str) -> Option<crate::QaMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(crate::QaMode::Off),
+        "suspicious" => Some(crate::QaMode::Suspicious),
+        "all" => Some(crate::QaMode::All),
+        _ => None,
+    }
+}
+
+fn parse_dashboard_double_check(raw: &str) -> Option<bookforge_core::DoubleCheckMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(bookforge_core::DoubleCheckMode::Off),
+        "formatting" => Some(bookforge_core::DoubleCheckMode::Formatting),
+        "semantic" => Some(bookforge_core::DoubleCheckMode::Semantic),
+        "full" => Some(bookforge_core::DoubleCheckMode::Full),
+        _ => None,
+    }
 }
 
 fn supported_provider(provider: &str) -> bool {

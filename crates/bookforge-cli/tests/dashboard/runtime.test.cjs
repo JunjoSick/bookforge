@@ -12,7 +12,7 @@ async function dashboard() {
   const calls = [], redirects = [];
   let respond = () => ({ ok: true, json: async () => [] });
   const context = vm.createContext({
-    console, URL, URLSearchParams, FormData, encodeURIComponent, AbortController, TextDecoder,
+    console, URL, URLSearchParams, FormData, Blob, encodeURIComponent, AbortController, TextDecoder,
     document: { querySelector: id => nodes.get(id) || null, querySelectorAll: () => [], documentElement: node(), createElement: node, body: { appendChild(n) { nodes.set('#' + n.id, n); } } },
     localStorage: { getItem() { return null; }, setItem() {} },
     location: { replace: url => redirects.push(url) },
@@ -97,4 +97,168 @@ test('unauthorized metadata shows a single signed-out notice', async () => {
   assert.match(notice.textContent, /session expired or signed out/);
   await d.context.loadProviderStatus();
   assert.equal(d.nodes.get('#auth-notice'), notice);
+});
+
+test('wizard estimate sends resolved profile, qa, and context_window and separates primary vs pass costs', async () => {
+  const d = await dashboard();
+  const costbox = { innerHTML: '', textContent: '' };
+  d.nodes.set('#costbox', costbox);
+  d.nodes.set('#wizbody', { innerHTML: '', textContent: '' });
+  d.run(`
+    App.screen = "wizard";
+    App.options.providers = [
+      { id: "deepseek", label: "DeepSeek", default_model: "deepseek-v4-flash", models: ["deepseek-v4-flash"] },
+      { id: "openrouter", label: "OpenRouter", default_model: "openai/gpt-5.1", models: ["openai/gpt-5.1"] },
+    ];
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.file = new Blob(["epub"], { type: "application/epub+zip" });
+    App.wizard.fileName = "book.epub";
+    App.wizard.from = "English";
+  `);
+  d.respond((url, opts) => {
+    assert.equal(url, '/api/estimate');
+    assert.equal(opts.body.get('profile'), 'balanced');
+    assert.equal(opts.body.get('qa'), 'suspicious');
+    assert.equal(opts.body.get('context_window'), '3');
+    assert.equal(opts.body.get('source'), 'English');
+    assert.equal(opts.body.get('target'), 'Italian');
+    assert.equal(opts.body.get('provider'), 'deepseek');
+    assert.equal(opts.body.get('model'), 'deepseek-v4-flash');
+    assert.ok(opts.signal instanceof AbortSignal);
+    return {
+      ok: true,
+      json: async () => ({
+        segments: 1171,
+        source_tokens: 100000,
+        prompt_overhead_tokens: 48000,
+        input_tokens: 148000,
+        output_tokens: 115000,
+        profile: 'balanced',
+        context_window: 3,
+        qa: 'suspicious',
+        provider: 'deepseek',
+        model: 'deepseek-v4-flash',
+        pricing_source: 'bundled pricing/providers.json',
+        pricing_updated_at: '2026-06-20',
+        cost_usd: 0.42,
+        est_cost_usd_passes: { 'qa review': 0.11, 'repair share': 0.02 },
+        est_cost_usd_total: 0.55,
+      }),
+    };
+  });
+  await d.context.requestEstimate();
+  assert.equal(d.run('App.wizard.estimate.profile'), 'balanced');
+  assert.ok(costbox.innerHTML.includes('Primary translation estimate'));
+  assert.ok(costbox.innerHTML.includes('$0.42'));
+  assert.ok(costbox.innerHTML.includes('Optional passes (suspicious QA)'));
+  assert.ok(costbox.innerHTML.includes('Total incl. passes: $0.55'));
+  assert.ok(costbox.innerHTML.includes('updated 2026-06-20'));
+  assert.ok(costbox.innerHTML.includes('prompt/context'));
+
+  // Unpriced model must render Unavailable, never $0.00.
+  d.respond(() => ({
+    ok: true,
+    json: async () => ({
+      segments: 10,
+      source_tokens: 500,
+      prompt_overhead_tokens: 300,
+      input_tokens: 800,
+      output_tokens: 575,
+      profile: 'balanced',
+      context_window: 3,
+      qa: 'suspicious',
+      provider: 'openai-compatible',
+      model: 'custom-unpriced',
+      pricing_source: 'bundled pricing/providers.json',
+      pricing_updated_at: '2026-06-20',
+      cost_usd: null,
+      est_cost_usd_passes: { 'qa review': null },
+      est_cost_usd_total: null,
+    }),
+  }));
+  await d.context.requestEstimate();
+  assert.ok(costbox.innerHTML.includes('Unavailable (unpriced)'));
+  assert.ok(!costbox.innerHTML.includes('$0.00'));
+});
+
+test('rapid provider/model switches abort obsolete requests and ignore delayed out-of-order replies', async () => {
+  const d = await dashboard();
+  const costbox = { innerHTML: '', textContent: '' };
+  d.nodes.set('#costbox', costbox);
+  d.nodes.set('#wizbody', { innerHTML: '', textContent: '' });
+  d.run(`
+    App.screen = "wizard";
+    App.options.providers = [
+      { id: "deepseek", label: "DeepSeek", default_model: "deepseek-v4-flash", models: ["deepseek-v4-flash"] },
+      { id: "openrouter", label: "OpenRouter", default_model: "anthropic/claude-opus-5", models: ["anthropic/claude-opus-5"] },
+    ];
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.file = new Blob(["epub"], { type: "application/epub+zip" });
+    App.wizard.fileName = "book.epub";
+  `);
+
+  const pending = [];
+  d.respond((url, opts) => new Promise(resolve => {
+    pending.push({ model: opts.body.get('model'), qa: opts.body.get('qa'), ctx: opts.body.get('context_window'), signal: opts.signal, resolve });
+  }));
+
+  // 1. Trigger initial estimate for deepseek-v4-flash (held in-flight).
+  const firstPromise = d.context.requestEstimate();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].model, 'deepseek-v4-flash');
+  assert.equal(pending[0].signal.aborted, false);
+
+  // 2. Rapidly switch provider -> openrouter (aborts request #1 and starts request #2).
+  d.context.bfPickProvider('openrouter');
+  assert.equal(pending[0].signal.aborted, true, 'superseded estimate request must be aborted');
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].model, 'anthropic/claude-opus-5');
+  assert.equal(pending[1].signal.aborted, false);
+
+  // 3. Resolve request #2 FIRST, then resolve the delayed request #1 AFTERWARD.
+  pending[1].resolve({
+    ok: true,
+    json: async () => ({
+      segments: 100, input_tokens: 2000, output_tokens: 1500, source_tokens: 1200,
+      prompt_overhead_tokens: 800, profile: 'balanced', context_window: 3, qa: 'suspicious',
+      provider: 'openrouter', model: 'anthropic/claude-opus-5',
+      pricing_source: 'bundled pricing/providers.json', pricing_updated_at: '2026-06-20',
+      cost_usd: 1.25, est_cost_usd_passes: { 'qa review': 0.25 }, est_cost_usd_total: 1.50,
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(d.run('App.wizard.estimate.model'), 'anthropic/claude-opus-5');
+  assert.equal(d.run('App.wizard.estimate.cost_usd'), 1.25);
+
+  // Delayed reply from earlier deepseek request arrives now (even without rejecting on abort).
+  pending[0].resolve({
+    ok: true,
+    json: async () => ({
+      segments: 100, input_tokens: 2000, output_tokens: 1500, source_tokens: 1200,
+      prompt_overhead_tokens: 800, profile: 'balanced', context_window: 3, qa: 'suspicious',
+      provider: 'deepseek', model: 'deepseek-v4-flash',
+      pricing_source: 'bundled pricing/providers.json', pricing_updated_at: '2026-06-20',
+      cost_usd: 0.05, est_cost_usd_passes: { 'qa review': 0.01 }, est_cost_usd_total: 0.06,
+    }),
+  });
+  await firstPromise;
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(
+    d.run('App.wizard.estimate.model'),
+    'anthropic/claude-opus-5',
+    'delayed stale estimate reply must never overwrite the newer selected model'
+  );
+  assert.equal(d.run('App.wizard.estimate.cost_usd'), 1.25);
+
+  // 4. Cycling QA or context window invalidates the quote and sends the updated values.
+  d.context.bfCycleQa();
+  assert.equal(pending.length, 3);
+  assert.equal(pending[2].qa, 'all');
+  d.context.bfCycleContext();
+  assert.equal(pending[2].signal.aborted, true);
+  assert.equal(pending.length, 4);
+  assert.equal(pending[3].ctx, '4');
 });

@@ -304,6 +304,51 @@ impl ContextRegistry {
     /// In strict mode this waits until every prior segment has completed.
     /// In best-effort mode (the default) it returns immediately with
     /// whatever predecessors happen to be done.
+    /// Synchronous non-strict snapshot of completed context pairs for
+    /// estimation and offline planning.
+    pub(crate) fn snapshot_context_for(
+        &self,
+        segment_id: &SegmentId,
+        config: ContextRunConfig,
+    ) -> Vec<CompletedContext> {
+        if !config.enabled() {
+            return Vec::new();
+        }
+        let Some(loc) = self.inner.segment_index.get(segment_id) else {
+            return Vec::new();
+        };
+        let prior: Vec<SegmentId> = match config.scope {
+            ContextScope::Chapter => {
+                let Some(section) = self.inner.section_order.get(&loc.section_id) else {
+                    return Vec::new();
+                };
+                prior_segments_before(section, segment_id, config.window)
+            }
+            ContextScope::Book => {
+                prior_segments_before(&self.inner.book_order, segment_id, config.window)
+            }
+        };
+        if prior.is_empty() {
+            return Vec::new();
+        }
+        let map = self
+            .inner
+            .completed
+            .lock()
+            .expect("context registry mutex poisoned");
+        let succeeded: Vec<CompletedContext> = prior
+            .iter()
+            .filter_map(|id| map.get(id).cloned())
+            .filter(|ctx| {
+                matches!(
+                    ctx.status,
+                    SegmentStatus::Succeeded | SegmentStatus::SkippedCached
+                )
+            })
+            .collect();
+        apply_context_budget(succeeded, config.budget_tokens)
+    }
+
     pub async fn await_context_for(
         &self,
         segment_id: &SegmentId,
@@ -493,7 +538,7 @@ impl SegmentTranslation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TranslationMode {
+pub(crate) enum TranslationMode {
     Plain,
     MarkerSafe,
     RunPreserving,
@@ -1016,7 +1061,7 @@ fn estimated_request_prompt_tokens(rendered: &crate::prompt::Rendered) -> usize 
     crate::budget::estimate_rendered_tokens(rendered)
 }
 
-fn select_mode(segment: &Segment) -> TranslationMode {
+pub(crate) fn select_mode(segment: &Segment) -> TranslationMode {
     if segment.source.blocks.len() <= 1 && segment.constraints.preserve_markers.is_empty() {
         TranslationMode::Plain
     } else {
@@ -1249,7 +1294,7 @@ pub(crate) fn clamped_output_budget(
     )
 }
 
-fn render_prompt(
+pub(crate) fn render_prompt(
     template: &PromptTemplate,
     segment: &Segment,
     config: &TranslationRunConfig,
