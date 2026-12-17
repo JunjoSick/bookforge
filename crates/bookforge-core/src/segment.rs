@@ -33,7 +33,9 @@ pub const CACHE_KEY_SCHEMA_VERSION: u32 = 3;
 /// rendered glossary/style/entity blocks — not just the configuration that
 /// produced them. Two identical source texts in different contexts, or with
 /// different per-segment glossary selections, can never reuse a cache row.
-pub const CACHE_IDENTITY_SCHEMA_VERSION: u32 = 2;
+///
+/// v3: isolate custom provider endpoints, including configured fallbacks.
+pub const CACHE_IDENTITY_SCHEMA_VERSION: u32 = 3;
 /// Bumped when Segment / SegmentBlock layout changes incompatibly.
 pub const SEGMENT_SCHEMA_VERSION: u32 = 1;
 /// Stable label for the canonical unit checkpointed, retried, resumed, and
@@ -188,6 +190,9 @@ pub struct CacheIdentity {
     /// Effective provider that produced the output (not necessarily the
     /// primary run config — fallback outputs keep their real provenance).
     pub provider: String,
+    /// Digest only. Endpoint URLs can include private paths or credentials.
+    #[serde(default)]
+    pub endpoint_fingerprint: Option<String>,
     /// Effective model that produced the output.
     pub model: String,
     pub source_lang: Option<String>,
@@ -273,6 +278,7 @@ impl CacheIdentity {
             schema_version: CACHE_IDENTITY_SCHEMA_VERSION,
             source_hash: args.segment.checksum.clone(),
             provider: args.provider.to_string(),
+            endpoint_fingerprint: None,
             model: args.model.to_string(),
             source_lang: args.source_lang.map(str::to_string),
             target_lang: args.target_lang.to_string(),
@@ -311,6 +317,22 @@ impl CacheIdentity {
         }
     }
 
+    /// Include both routes because the same provider/model label may be
+    /// configured for primary and fallback requests to different servers.
+    pub fn endpoint_digest(primary: Option<&str>, fallback: Option<&str>) -> Option<String> {
+        if primary.is_none() && fallback.is_none() {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        if let Some(url) = primary {
+            feed(&mut hasher, "primary", url.as_bytes());
+        }
+        if let Some(url) = fallback {
+            feed(&mut hasher, "fallback", url.as_bytes());
+        }
+        Some(hex_digest(&hasher.finalize()))
+    }
+
     /// Deterministic, domain-separated serialization of every identity
     /// field. Field names act as domain separators (a value cannot alias
     /// another field's name), and the schema version is hashed first so a
@@ -324,6 +346,14 @@ impl CacheIdentity {
         );
         feed(&mut hasher, "source_hash", self.source_hash.as_bytes());
         feed(&mut hasher, "provider", self.provider.as_bytes());
+        feed(
+            &mut hasher,
+            "endpoint",
+            self.endpoint_fingerprint
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes(),
+        );
         feed(&mut hasher, "model", self.model.as_bytes());
         feed(
             &mut hasher,
@@ -494,13 +524,7 @@ impl CacheIdentity {
                 JsonMode::PromptOnly => b"prompt_only".as_slice(),
             },
         );
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            use std::fmt::Write as _;
-            write!(&mut hex, "{byte:02x}").expect("writing to string should not fail");
-        }
-        hex
+        hex_digest(&hasher.finalize())
     }
 }
 
@@ -839,7 +863,10 @@ fn block_text(block: &Block) -> String {
 }
 
 fn stable_hash(value: &str) -> String {
-    let digest = Sha256::digest(value.as_bytes());
+    hex_digest(&Sha256::digest(value.as_bytes()))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
     let mut output = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;

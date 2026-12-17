@@ -176,6 +176,12 @@ impl RunConfigSnapshot {
         CacheIdentity {
             schema_version: crate::segment::CACHE_IDENTITY_SCHEMA_VERSION,
             source_hash: segment.checksum.clone(),
+            endpoint_fingerprint: CacheIdentity::endpoint_digest(
+                self.base_url.as_deref(),
+                self.fallback
+                    .as_ref()
+                    .and_then(|route| route.base_url.as_deref()),
+            ),
             provider: provider.to_string(),
             model: model.to_string(),
             source_lang: self.source_language.clone(),
@@ -636,6 +642,25 @@ mod tests {
         let strict = snapshot.cache_identity(request(Some(true)));
         let unknown = snapshot.cache_identity(request(None));
 
+        let mut routed = snapshot.clone();
+        routed.base_url = Some("https://a.example/private".into());
+        let first = routed.cache_identity(request(Some(false)));
+        assert_ne!(first.fingerprint(), loose.fingerprint());
+        assert!(!serde_json::to_string(&first).unwrap().contains("private"));
+        routed.base_url = Some("https://b.example/private".into());
+        let second = routed.cache_identity(request(Some(false)));
+        assert_ne!(first.fingerprint(), second.fingerprint());
+        routed.fallback = Some(FallbackRunConfigSnapshot {
+            provider: routed.provider.clone(),
+            model: routed.model.clone(),
+            base_url: Some("https://a.example/private".into()),
+            api_key_env: None,
+            scope: crate::FallbackScope::Failed,
+        });
+        assert_ne!(
+            routed.cache_identity(request(Some(false))).fingerprint(),
+            second.fingerprint()
+        );
         assert_ne!(loose.fingerprint(), strict.fingerprint());
         assert_ne!(unknown.fingerprint(), loose.fingerprint());
         assert_ne!(unknown.fingerprint(), strict.fingerprint());

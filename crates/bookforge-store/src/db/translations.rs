@@ -1304,6 +1304,7 @@ fn segment_exists_on(conn: &Connection, job_id: &str, segment_id: &str) -> Resul
 /// caller transaction so a book's segments do not re-read the snapshot or
 /// re-run glossary selection per row.
 struct CacheIdentityContext {
+    base_url: Option<String>,
     source_lang: Option<String>,
     target_lang: String,
     snapshot: Option<RunConfigSnapshot>,
@@ -1325,8 +1326,8 @@ fn load_cache_identity_context(
     job_id: &str,
     segments: &[Segment],
 ) -> Result<CacheIdentityContext> {
-    let (source_lang, target_lang, config_json, policy_json) = conn.query_row(
-        "SELECT source_lang, target_lang, config_json, cache_policy_json FROM jobs WHERE id = ?1",
+    let (source_lang, target_lang, config_json, policy_json, base_url) = conn.query_row(
+        "SELECT source_lang, target_lang, config_json, cache_policy_json, base_url FROM jobs WHERE id = ?1",
         params![job_id],
         |row| {
             Ok((
@@ -1334,11 +1335,13 @@ fn load_cache_identity_context(
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         },
     )?;
     let Some(config_json) = config_json.filter(|json| !json.trim().is_empty()) else {
         return Ok(CacheIdentityContext {
+            base_url,
             source_lang,
             target_lang,
             snapshot: None,
@@ -1360,6 +1363,7 @@ fn load_cache_identity_context(
         Some(selection.entries_by_segment)
     };
     Ok(CacheIdentityContext {
+        base_url,
         source_lang,
         target_lang,
         snapshot: Some(snapshot),
@@ -1385,7 +1389,7 @@ fn cache_identity_fingerprint_for(
     cache_namespace: &str,
 ) -> String {
     let Some(snapshot) = &ctx.snapshot else {
-        return CacheIdentity::minimal(MinimalCacheIdentity {
+        let mut identity = CacheIdentity::minimal(MinimalCacheIdentity {
             segment,
             provider,
             model,
@@ -1393,8 +1397,10 @@ fn cache_identity_fingerprint_for(
             target_lang: &ctx.target_lang,
             prompt_version,
             cache_namespace,
-        })
-        .fingerprint();
+        });
+        identity.endpoint_fingerprint =
+            CacheIdentity::endpoint_digest(ctx.base_url.as_deref(), None);
+        return identity.fingerprint();
     };
     let glossary_rendered = ctx
         .glossary_entries
