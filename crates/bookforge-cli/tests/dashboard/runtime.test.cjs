@@ -262,3 +262,74 @@ test('rapid provider/model switches abort obsolete requests and ignore delayed o
   assert.equal(pending.length, 4);
   assert.equal(pending[3].ctx, '4');
 });
+
+test('library, progress, and validation render authenticated EPUB download links and fast exit-3 launches open review', async () => {
+  const d = await dashboard();
+  d.respond(url => ({
+    ok: true,
+    json: async () => url === '/api/jobs'
+      ? [{
+          id: 'job_dl',
+          provider: 'mock',
+          model: 'mock-prefix-target',
+          status: 'succeeded',
+          target_lang: 'Italian',
+          input_path: '.bookforge/serve-uploads/1765999999000-1-novel.epub',
+          output_path: '.bookforge/serve-uploads/1765999999000-1-novel.Italian.epub',
+          output_exists: true,
+          output_is_draft: false,
+          download_url: '/api/jobs/job_dl/epub',
+          download_filename: 'novel.Italian.epub',
+          done: 4,
+          total_segments: 4,
+        }]
+      : [],
+  }));
+  await d.context.loadLibraryJobs();
+  const gridHtml = d.nodes.get('#grid').innerHTML;
+  assert.ok(gridHtml.includes('/api/jobs/job_dl/epub'), 'library card must link to EPUB download route');
+  assert.ok(gridHtml.includes('Download EPUB'));
+  assert.ok(gridHtml.includes('novel.Italian.epub'));
+
+  // Fast exit-3 launch returning a durable job_id navigates straight to review without polling.
+  const launchstatus = { innerHTML: '', textContent: '' };
+  const wiznext = { disabled: false, style: {}, textContent: 'Start translation' };
+  d.nodes.set('#launchstatus', launchstatus);
+  d.nodes.set('#wiznext', wiznext);
+  d.run(`
+    App.screen = "wizard";
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.provider = "mock";
+    App.wizard.model = "mock-malformed-json";
+    App.wizard.file = new Blob(["epub"], { type: "application/epub+zip" });
+    App.wizard.fileName = "novel.epub";
+  `);
+  d.respond(url => {
+    if (url === '/api/translate') {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          job_id: 'job_fast_review',
+          input_path: '.bookforge/serve-uploads/1-novel.epub',
+          completed_immediately: true,
+          completed_with_failures: true,
+        }),
+      };
+    }
+    if (url.endsWith('/review')) {
+      return { ok: true, json: async () => ({ segments: [], source_language: 'English', target_language: 'Italian', totals: {} }) };
+    }
+    return { ok: true, json: async () => ({ id: 'job_fast_review', status: 'needs_review', output_exists: true, output_is_draft: true, download_url: '/api/jobs/job_fast_review/epub', download_filename: 'novel.Italian.draft.epub', output_path: 'out.epub' }) };
+  });
+  await d.context.launchTranslation();
+  assert.equal(d.run('App.screen'), 'review');
+  assert.equal(d.run('App.selected'), 'job_fast_review');
+
+  // Timeout on trySelectPending re-enables form and links to Library.
+  let reenabled = false;
+  await d.context.trySelectPending('missing.epub', 26, () => { reenabled = true; });
+  assert.equal(reenabled, true);
+  assert.ok(launchstatus.innerHTML.includes('Open Library'));
+});

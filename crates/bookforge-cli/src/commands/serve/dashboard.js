@@ -160,15 +160,19 @@ async function loadLibraryJobs() {
     const done = jobDone(st);
     const action = done ? "Review →" : (st === "failed" || st === "error") ? "Inspect →" : (p > 0 ? "View progress →" : "Open →");
     const title = titleFromPath(j.input_path);
+    const dlBtn = j.output_exists && j.download_url
+      ? `<a class="narrate-action" href="${esc(j.download_url)}" download="${esc(j.download_filename || "book.epub")}" onclick="event.stopPropagation()">${j.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
+      : "";
     return `<div class="book-card" onclick="bfOpenJob('${esc(j.id)}','${st}')">
       <div class="cover">${esc(title.charAt(0))}</div>
       <div class="book-main">
         <div class="book-title">${esc(title)}</div>
         <div class="book-sub">${esc(j.provider)} / ${esc(j.model)}</div>
         <div class="book-meta"><span class="badge ${st}">${esc(j.status)}</span><span class="mono">${j.done}/${j.total_segments} · ${esc(j.target_lang)}</span></div>
+        ${j.output_path ? `<div class="book-sub" style="font-size:11px;opacity:.8">${esc(j.output_path)}</div>` : ""}
         <div class="bar-track" ${p?"":'style="opacity:0"'}><div class="bar-fill" style="width:${p}%;${done?"background:var(--good)":""}"></div></div>
       </div>
-      <div class="book-actions"><span class="book-action">${esc(action)}</span>${done?`<button class="narrate-action" onclick="event.stopPropagation();bfNarrateJob('${esc(j.id)}')">Narrate this book</button>`:""}</div></div>`;
+      <div class="book-actions"><span class="book-action">${esc(action)}</span>${dlBtn}${done?`<button class="narrate-action" onclick="event.stopPropagation();bfNarrateJob('${esc(j.id)}')">Narrate this book</button>`:""}</div></div>`;
   }).join("");
   const audiobookCards = audiobooks.map(a => {
     const warnings = audioWarnings(a);
@@ -526,18 +530,31 @@ async function launchTranslation() {
     const r = await bfFetch("/api/translate", { method: "POST", body: fd });
     const j = await r.json();
     if (!r.ok) { reenable(); toastWiz(j.error || "launch failed"); return; }
-    toastWiz("started — locating job…");
     await loadProviderStatus();
-    trySelectPending(j.input_path, 0);
+    if (j.job_id) {
+      toastWiz(j.completed_with_failures ? "finished with review items — opening review…" : "started — opening job…");
+      bfGo(j.completed_with_failures ? "review" : "progress", { selected: j.job_id });
+      return;
+    }
+    toastWiz("started — locating job…");
+    trySelectPending(j.input_path, 0, reenable);
   } catch (e) { reenable(); toastWiz("launch failed"); }
 }
-async function trySelectPending(inputPath, attempt) {
-  if (attempt > 25) return;
+async function trySelectPending(inputPath, attempt, reenable) {
+  if (attempt > 25) {
+    if (typeof reenable === "function") reenable();
+    const el = $("#launchstatus");
+    if (el) {
+      el.innerHTML = `Still locating job — <button class="btn btn-ghost" type="button" style="padding:2px 8px;font-size:12px" onclick="bfGo('library')">Open Library</button>`;
+    }
+    if (App.wizard) App.wizard.status = "Still locating job — open the Library to view it.";
+    return;
+  }
   let jobs = [];
   try { jobs = await (await bfFetch("/api/jobs")).json(); } catch (e) {}
   const match = jobs.find(j => j.input_path === inputPath);
-  if (match) { bfGo("progress", { selected: match.id }); return; }
-  setTimeout(() => trySelectPending(inputPath, attempt + 1), 900);
+  if (match) { bfGo(match.status === "needs_review" ? "review" : "progress", { selected: match.id }); return; }
+  setTimeout(() => trySelectPending(inputPath, attempt + 1, reenable), 900);
 }
 
 /* ---------------- Audiobooks ---------------- */
@@ -975,10 +992,15 @@ async function renderProgress(stage) {
   App.runtimeSettings = runtime;
   App.runtimeJob = id;
   const title = titleFromPath(d.input_path);
+  const dlLink = d.output_exists && d.download_url
+    ? `<a class="btn btn-primary" id="download-epub-btn" href="${esc(d.download_url)}" download="${esc(d.download_filename || "book.epub")}">${d.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
+    : "";
+  const exportLine = d.output_path ? `<div class="m" id="prog-output-path">Output: ${esc(d.output_path)}</div>` : "";
   stage.innerHTML = `<div class="wrap">
     <div class="prog-hero"><div class="prog-cover">${esc(title.charAt(0))}</div>
       <div class="h"><div class="t">${esc(d.id)}</div>
-        <div class="m">${esc(d.provider)} / ${esc(d.model)} · ${esc(d.source_lang||"auto")} → ${esc(d.target_lang)}</div></div>
+        <div class="m">${esc(d.provider)} / ${esc(d.model)} · ${esc(d.source_lang||"auto")} → ${esc(d.target_lang)}</div>${exportLine}</div>
+      ${dlLink}
       <span class="badge ${badgeClass(d.status)}" id="progpill">${esc(d.status)}</span></div>
     <div class="prog-card">
       <div class="prog-top"><div class="prog-pct"><span id="pctv">0</span><small>%</small></div>
@@ -1289,13 +1311,17 @@ async function renderReview(stage) {
   const id = App.selected;
   if (!id) { placeholder(stage, "Review", "Side-by-side source and translation."); return; }
   stage.innerHTML = `<div class="review"><div class="rev-empty">Loading review…</div></div>`;
-  let doc;
+  let doc, jobMeta = null;
   try {
-    const r = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review");
+    const [r, jr] = await Promise.all([
+      bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review"),
+      bfFetch("/api/jobs/" + encodeURIComponent(id)).catch(() => null),
+    ]);
     doc = await r.json();
     if (!r.ok) { stage.innerHTML = `<div class="wrap"><div class="empty">${esc(doc.error || "Review is not available for this job.")}</div></div>`; return; }
+    if (jr && jr.ok) jobMeta = await jr.json();
   } catch (e) { stage.innerHTML = `<div class="wrap"><div class="empty">Could not load review.</div></div>`; return; }
-  App.review = { doc, idx: 0, filter: "all", hintOpen: false, hintText: "", notice: "" };
+  App.review = { doc, jobMeta, idx: 0, filter: "all", hintOpen: false, hintText: "", notice: "" };
   drawReview();
 }
 function bfReviewPick(i) { App.review.idx = i; App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; drawReview(); }
@@ -1405,6 +1431,8 @@ function drawReview() {
     <div class="rev-list"><div class="lh"><div class="t">${esc(shorten(title, 32))}</div>
         <div class="m">${langs} · ${segs.length} segments</div>
         <div class="m" title="Latest saved checkpoints at primary model rates, including fallback results. Excludes replaced checkpoints and separate QA/double-check calls.">Saved checkpoints: ${fmtCost(doc.totals && doc.totals.estimated_cost_usd)}</div>
+        ${R.jobMeta && R.jobMeta.output_path ? `<div class="m" id="rev-output-path" style="font-size:11px;word-break:break-all">Output: ${esc(R.jobMeta.output_path)}</div>` : ""}
+        ${R.jobMeta && R.jobMeta.output_exists && R.jobMeta.download_url ? `<div style="margin-top:8px"><a class="btn btn-primary" id="rev-download-epub" style="padding:5px 10px;font-size:12px" href="${esc(R.jobMeta.download_url)}" download="${esc(R.jobMeta.download_filename || "book.epub")}">${R.jobMeta.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a></div>` : ""}
         <div class="rev-filters">${filters.map(([f, l]) => `<div class="rev-filter ${R.filter === f ? "on" : ""}" onclick="bfReviewFilter('${f}')">${esc(l)}</div>`).join("")}</div></div>
       <div class="rev-rows scr">${rows}</div></div>
     <div class="rev-main">${main}</div></div>`;
@@ -1439,6 +1467,11 @@ function drawValidation(rep) {
   const ecUnavailable = ec.status === "unavailable";
   const sub = ec.ran ? `EPUBCheck ${esc(ec.version || "")} · ${esc(ec.status)}. BookForge validators: ${esc(bf.status || "-")}.`
     : `EPUBCheck not run. BookForge validators: ${esc(bf.status || "-")}.`;
+  const validatedAt = rep.validated_at_ms ? ` · Validated ${esc(new Date(rep.validated_at_ms).toLocaleString())}` : "";
+  const outputMeta = rep.output_path ? `<div class="s">Output: ${esc(rep.output_path)}${validatedAt}</div>` : (validatedAt ? `<div class="s">${validatedAt.slice(3)}</div>` : "");
+  const dlBtn = rep.download_url
+    ? `<a class="btn btn-primary" id="val-download-epub" href="${esc(rep.download_url)}" download="${esc(rep.download_filename || "book.epub")}">${rep.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
+    : "";
   const note = ecUnavailable ? `<div class="val-note">EPUBCheck is unavailable — install <b>epubcheck</b> on PATH or set <b>BOOKFORGE_EPUBCHECK</b> to include the reader-compatibility pass. BookForge's own structural validators still ran.</div>` : "";
   const rows = msgs.length ? msgs.map(m => {
     const cls = sevRank(m.severity);
@@ -1448,7 +1481,8 @@ function drawValidation(rep) {
   }).join("") : `<div class="val-item"><span class="val-dot good">✓</span><div class="m"><div class="mt">No issues reported.</div></div></div>`;
   $("#stage").innerHTML = `<div class="wrap">
     <div class="val-hero"><div class="val-icon ${overall}">${overall === "bad" ? "✗" : overall === "warn" ? "!" : "✓"}</div>
-      <div class="h"><div class="t">${title}</div><div class="s">${sub}</div></div>
+      <div class="h"><div class="t">${title}</div><div class="s">${sub}</div>${outputMeta}</div>
+      ${dlBtn}
       <button class="btn btn-ghost" onclick="bfRevalidate()">Re-run check</button></div>
     ${note}
     <div class="val-stats">

@@ -5084,3 +5084,195 @@ async fn retry_failed_spawn_failure_releases_claim_and_launch_slot() {
         "the pre-retry process.json must survive a failed spawn byte-for-byte"
     );
 }
+
+#[tokio::test]
+async fn job_epub_download_serves_authenticated_epub_and_enforces_safety() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store_path = temp.path().join("jobs.sqlite");
+    let input_path = temp.path().join("1765999999000-4-my-novel.epub");
+    let output_path = temp.path().join("1765999999000-4-my-novel.Italian.epub");
+    build_fixture_epub(&input_path);
+    build_fixture_epub(&output_path);
+    let expected_bytes = std::fs::read(&output_path).unwrap();
+
+    let store = JobStore::open(&store_path).unwrap();
+    let job = store
+        .create_job(bookforge_store::CreateJob {
+            input: &input_path,
+            output: &output_path,
+            source_lang: Some("English"),
+            target_lang: "Italian",
+            provider: "mock",
+            model: "mock-prefix-target",
+            base_url: None,
+            api_key_env: None,
+            book_id: None,
+            series_id: None,
+        })
+        .unwrap();
+    store.mark_job_succeeded(&job.id).unwrap();
+
+    let mut state = test_state_with_upload_dir("token-123", temp.path().to_path_buf());
+    state.store_path = store_path.clone();
+
+    // 1. Unauthenticated request must be rejected.
+    let unauth = dashboard_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/jobs/{}/epub", job.id))
+                .header("host", TEST_HOST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Authenticated download returns exact EPUB bytes + readable attachment name.
+    let ok = dashboard_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/jobs/{}/epub", job.id))
+                .header("host", TEST_HOST)
+                .header("cookie", session_cookie_value("token-123"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(
+        ok.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/epub+zip")
+    );
+    assert_eq!(
+        ok.headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"my-novel.Italian.epub\"")
+    );
+    assert_eq!(
+        ok.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body_bytes = axum::body::to_bytes(ok.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(body_bytes.as_ref(), expected_bytes.as_slice());
+
+    // 3. Job detail & validation report expose download metadata + output digest.
+    let detail_resp = dashboard_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/jobs/{}", job.id))
+                .header("host", TEST_HOST)
+                .header("cookie", session_cookie_value("token-123"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail = response_json(detail_resp).await;
+    assert_eq!(detail["output_exists"], json!(true));
+    assert_eq!(detail["output_is_draft"], json!(false));
+    assert_eq!(detail["download_filename"], json!("my-novel.Italian.epub"));
+    assert_eq!(
+        detail["download_url"],
+        json!(format!("/api/jobs/{}/epub", job.id))
+    );
+    let digest = detail["output_sha256"]
+        .as_str()
+        .expect("output_sha256 must be populated")
+        .to_string();
+    assert_eq!(digest.len(), 64);
+
+    // 4. Draft status labels the download as `.draft.epub`.
+    store.mark_job_needs_review(&job.id).unwrap();
+    let draft_resp = dashboard_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/jobs/{}/epub", job.id))
+                .header("host", TEST_HOST)
+                .header("cookie", session_cookie_value("token-123"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(draft_resp.status(), StatusCode::OK);
+    assert_eq!(
+        draft_resp
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"my-novel.Italian.draft.epub\"")
+    );
+
+    // 5. Symlink output path is refused.
+    #[cfg(unix)]
+    {
+        let target = temp.path().join("other.epub");
+        build_fixture_epub(&target);
+        std::fs::remove_file(&output_path).unwrap();
+        std::os::unix::fs::symlink(&target, &output_path).unwrap();
+        let sym = dashboard_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/jobs/{}/epub", job.id))
+                    .header("host", TEST_HOST)
+                    .header("cookie", session_cookie_value("token-123"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sym.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 6. Startup exit classifier treats exit 3 as completed-with-failures, not launch error.
+    let exit_0 = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .status()
+        .unwrap();
+    let exit_3 = std::process::Command::new("sh")
+        .args(["-c", "exit 3"])
+        .status()
+        .unwrap();
+    let exit_1 = std::process::Command::new("sh")
+        .args(["-c", "exit 1"])
+        .status()
+        .unwrap();
+    assert_eq!(
+        translation::classify_startup_exit(None),
+        translation::StartupExitOutcome::StillRunning
+    );
+    assert_eq!(
+        translation::classify_startup_exit(Some(exit_0)),
+        translation::StartupExitOutcome::Succeeded
+    );
+    assert_eq!(
+        translation::classify_startup_exit(Some(exit_3)),
+        translation::StartupExitOutcome::CompletedWithFailures
+    );
+    assert_eq!(
+        translation::classify_startup_exit(Some(exit_1)),
+        translation::StartupExitOutcome::Failed(exit_1)
+    );
+    assert_eq!(
+        translation::lookup_registered_job_id(&store_path, &input_path).await,
+        Some(job.id)
+    );
+}

@@ -178,31 +178,80 @@ async fn launch_translate(
         }
     };
     let pid = child.id();
-    let completed_immediately = if let Some(status) =
-        child_exit_status_after(&mut child, CHILD_STARTUP_CHECK).await?
-    {
-        if !status.success() {
-            let _ = std::fs::remove_file(&input_path);
-            let _ = std::fs::remove_file(&out_path);
+    let (completed_immediately, completed_with_failures) = match classify_startup_exit(
+        child_exit_status_after(&mut child, CHILD_STARTUP_CHECK).await?,
+    ) {
+        StartupExitOutcome::StillRunning => (false, false),
+        StartupExitOutcome::Succeeded => (true, false),
+        StartupExitOutcome::CompletedWithFailures => (true, true),
+        StartupExitOutcome::Failed(status) => {
+            // Only remove freshly written upload/output if no job record was
+            // created yet; once registered, keep the job's artifacts intact.
+            let registered = lookup_registered_job_id(&state.store_path, &input_path).await;
+            if registered.is_none() {
+                let _ = std::fs::remove_file(&input_path);
+                let _ = std::fs::remove_file(&out_path);
+            }
             return Err(anyhow::anyhow!(
                     "translation process exited immediately with {status}; check the serve console for details"
                 )
                 .into());
         }
-        true
-    } else {
-        false
     };
+    let job_id = lookup_registered_job_id(&state.store_path, &input_path).await;
     drop(slot);
 
     Ok(Json(json!({
         "ok": true,
+        "job_id": job_id,
         "input_path": input_path.display().to_string(),
+        "output_path": out_path.display().to_string(),
         "provider": provider,
         "pid": pid,
         "completed_immediately": completed_immediately,
+        "completed_with_failures": completed_with_failures,
     }))
     .into_response())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartupExitOutcome {
+    StillRunning,
+    Succeeded,
+    CompletedWithFailures,
+    Failed(std::process::ExitStatus),
+}
+
+pub(super) fn classify_startup_exit(
+    status: Option<std::process::ExitStatus>,
+) -> StartupExitOutcome {
+    match status {
+        None => StartupExitOutcome::StillRunning,
+        Some(status) if status.success() => StartupExitOutcome::Succeeded,
+        Some(status) if status.code() == Some(crate::exit_code::COMPLETED_WITH_FAILURES) => {
+            StartupExitOutcome::CompletedWithFailures
+        }
+        Some(status) => StartupExitOutcome::Failed(status),
+    }
+}
+
+pub(super) async fn lookup_registered_job_id(
+    store_path: &Path,
+    input_path: &Path,
+) -> Option<String> {
+    let store_path = store_path.to_path_buf();
+    let target_input = input_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let store = JobStore::open(store_path).ok()?;
+        let summaries = store.list_job_summaries().ok()?;
+        summaries
+            .into_iter()
+            .find(|(job, _)| job.input_path == target_input)
+            .map(|(job, _)| job.id)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Estimate tokens and cost for an uploaded EPUB before the user commits to a
