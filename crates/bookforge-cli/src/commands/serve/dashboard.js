@@ -78,6 +78,7 @@ const App = {
   runtimeSettings: null,
   runtimeJob: null,
   runtimeRefreshPending: false,
+  reviewDrafts: {},
 };
 
 function freshWizard() {
@@ -104,9 +105,31 @@ function applyTheme() {
 }
 function bfTheme() { App.theme = App.theme === "dark" ? "light" : "dark"; localStorage.setItem("bf-theme", App.theme); applyTheme(); }
 
-function bfGo(screen, opts) { Object.assign(App, opts || {}); App.screen = screen; if (screen !== "progress") closeStream(); render(); }
-function bfStartNew() { invalidateWizardEstimate(); App.wizard = freshWizard(); App.screen = "wizard"; closeStream(); render(); }
-function bfStartAudiobook() { App.audioWizard = freshAudioWizard(); App.audioSelected = null; localStorage.removeItem("bf-audiobook-id"); App.screen = "audiobook"; closeStream(); render(); }
+function confirmLeaveDirtyReview(nextScreen, opts) {
+  if (App.screen !== "review" || !App.review) return true;
+  const switchingJob = !!(opts && Object.prototype.hasOwnProperty.call(opts, "selected") && opts.selected !== App.selected);
+  if (nextScreen === "review" && !switchingJob) return true;
+  const dirty = dirtyReviewDraftCount();
+  if (!dirty) return true;
+  if (typeof window !== "undefined" && typeof window.confirm === "function") {
+    const ok = window.confirm(`You have ${dirty} unsaved review draft${dirty === 1 ? "" : "s"}. Leave Review and discard unsaved edits?`);
+    if (!ok) return false;
+  }
+  if (App.selected && App.reviewDrafts) App.reviewDrafts[App.selected] = {};
+  if (App.review) App.review.drafts = {};
+  return true;
+}
+function bfGo(screen, opts) { if (!confirmLeaveDirtyReview(screen, opts)) return; Object.assign(App, opts || {}); App.screen = screen; if (screen !== "progress") closeStream(); render(); }
+function bfStartNew() { if (!confirmLeaveDirtyReview("wizard")) return; invalidateWizardEstimate(); App.wizard = freshWizard(); App.screen = "wizard"; closeStream(); render(); }
+function bfStartAudiobook() { if (!confirmLeaveDirtyReview("audiobook")) return; App.audioWizard = freshAudioWizard(); App.audioSelected = null; localStorage.removeItem("bf-audiobook-id"); App.screen = "audiobook"; closeStream(); render(); }
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("beforeunload", e => {
+    if (App.screen === "review" && dirtyReviewDraftCount() > 0) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+}
 
 const NAV = [["library","Library"],["audiobook","Audiobooks"],["progress","Progress"],["review","Review"],["validation","Validation"],["glossary","Glossary"],["styles","Styles"],["entities","Entities"]];
 function renderNav() {
@@ -1230,11 +1253,26 @@ function closeStream() {
 }
 async function bfRetry(id) {
   const btn = $("#retrybtn"), toast = $("#toast");
-  if (btn) btn.disabled = true; if (toast) toast.textContent = "submitting…";
+  if (btn) btn.disabled = true; if (toast) toast.textContent = "queuing retries…";
   try {
     const r = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/retry", { method: "POST" });
     const j = await r.json();
-    if (toast) toast.textContent = r.ok ? `marked ${j.retried} segment(s) — run: bookforge resume ${id}` : (j.error || "retry failed");
+    if (!r.ok) {
+      if (toast) toast.textContent = j.error || "retry failed";
+    } else {
+      const retried = Number(j.retried || 0);
+      const queued = j.retry_pending != null ? Number(j.retry_pending) : retried;
+      const unresolved = j.unresolved != null ? Number(j.unresolved) : queued;
+      if (toast) {
+        if (retried > 0 || queued > 0) {
+          toast.innerHTML = `Queued ${retried} segment${retried === 1 ? "" : "s"} for retry (${unresolved} unresolved · ${queued} queued). <button class="btn btn-primary" id="retry-resume-now" type="button" style="margin-left:8px" onclick="bfJobControl('${esc(id)}','resume')">Resume now</button>`;
+        } else {
+          toast.textContent = unresolved > 0
+            ? `No new segments queued (${unresolved} unresolved).`
+            : "No failed or needs-review segments to retry.";
+        }
+      }
+    }
   } catch (e) { if (toast) toast.textContent = "retry failed"; }
   if (btn) btn.disabled = false;
 }
@@ -1275,7 +1313,10 @@ async function bfJobControl(id, command, apiKey) {
     const j = await r.json();
     if (r.ok) {
       if (command === "pause") setProgressStatus("paused");
-      if (command === "resume") setProgressStatus("running");
+      if (command === "resume") {
+        setProgressStatus("running");
+        if (App.validation) delete App.validation[id];
+      }
       if (command === "stop") setProgressStatus("stopped");
       let message = `${command} requested`;
       if (command === "resume" && j.mode === "signaled") message = "Resume signaled to the live worker.";
@@ -1299,9 +1340,73 @@ function placeholder(stage, title, note) {
   stage.innerHTML = `<div class="wrap"><div class="pagehead"><div><h1>${title}</h1><p>${note}</p></div></div>
     <div class="empty">${App.selected ? "Loading…" : "Open a job from the library first."}</div></div>`;
 }
-function segTag(seg, flagged) {
+function reviewDraftsFor(jobId) {
+  App.reviewDrafts = App.reviewDrafts || {};
+  if (!App.reviewDrafts[jobId]) App.reviewDrafts[jobId] = {};
+  return App.reviewDrafts[jobId];
+}
+function reviewBlockValue(R, seg, block) {
+  const segDraft = R && R.drafts && seg && R.drafts[seg.segment_id];
+  if (segDraft && Object.prototype.hasOwnProperty.call(segDraft, block.block_id)) {
+    return segDraft[block.block_id];
+  }
+  return block.target_text || "";
+}
+function syncSegmentDraftState(R, seg) {
+  if (!R || !R.drafts || !seg) return;
+  const segDraft = R.drafts[seg.segment_id];
+  if (!segDraft) return;
+  const blocks = seg.blocks || [];
+  let dirty = false;
+  for (const block of blocks) {
+    if (Object.prototype.hasOwnProperty.call(segDraft, block.block_id)) {
+      if (segDraft[block.block_id] !== (block.target_text || "")) dirty = true;
+      else delete segDraft[block.block_id];
+    }
+  }
+  if (!dirty || !Object.keys(segDraft).length) delete R.drafts[seg.segment_id];
+}
+function segmentHasDraft(R, seg) {
+  return !!(R && R.drafts && seg && R.drafts[seg.segment_id] && Object.keys(R.drafts[seg.segment_id]).length);
+}
+function captureActiveReviewDraft() {
+  const R = App.review;
+  if (App.screen !== "review" || !R || !R.doc) return;
+  const seg = (R.doc.segments || [])[R.idx];
+  if (!seg) return;
+  const edits = Array.from(document.querySelectorAll(".rev-edit") || []);
+  if (!edits.length) return;
+  R.drafts[seg.segment_id] = R.drafts[seg.segment_id] || {};
+  for (const el of edits) {
+    const blockId = el.dataset && el.dataset.blockId;
+    if (blockId) R.drafts[seg.segment_id][blockId] = el.value;
+  }
+  syncSegmentDraftState(R, seg);
+}
+function dirtyReviewDraftCount() {
+  if (App.screen === "review") captureActiveReviewDraft();
+  const R = App.review;
+  if (!R || !R.drafts) return 0;
+  return Object.keys(R.drafts).filter(segId => R.drafts[segId] && Object.keys(R.drafts[segId]).length > 0).length;
+}
+function bfReviewDraftInput(segmentId, blockId, value) {
+  const R = App.review; if (!R || !R.doc) return;
+  const seg = (R.doc.segments || []).find(s => s.segment_id === segmentId);
+  R.drafts = R.drafts || {};
+  R.drafts[segmentId] = R.drafts[segmentId] || {};
+  R.drafts[segmentId][blockId] = value;
+  if (seg) syncSegmentDraftState(R, seg);
+  const badge = $("#rev-draft-badge");
+  if (badge) {
+    const hasDraft = seg ? segmentHasDraft(R, seg) : true;
+    badge.textContent = hasDraft ? " · unsaved draft" : "";
+  }
+}
+function segTag(seg, flagged, hasDraft) {
+  if (hasDraft) return { label:"draft", cls:"warn" };
   if (flagged) return { label:"Flagged", cls:"bad" };
   if (seg.human_corrected) return { label:"corrected", cls:"" };
+  if (seg.status === "retry_pending") return { label:"queued", cls:"warn" };
   if (seg.status === "failed") return { label:"failed", cls:"bad" };
   if (seg.status === "needs_review") return { label:"review", cls:"warn" };
   if ((seg.soft_warnings || []).length) return { label:"check", cls:"warn" };
@@ -1321,13 +1426,14 @@ async function renderReview(stage) {
     if (!r.ok) { stage.innerHTML = `<div class="wrap"><div class="empty">${esc(doc.error || "Review is not available for this job.")}</div></div>`; return; }
     if (jr && jr.ok) jobMeta = await jr.json();
   } catch (e) { stage.innerHTML = `<div class="wrap"><div class="empty">Could not load review.</div></div>`; return; }
-  App.review = { doc, jobMeta, idx: 0, filter: "all", hintOpen: false, hintText: "", notice: "" };
+  App.review = { jobId: id, doc, jobMeta, idx: 0, filter: "all", hintOpen: false, hintText: "", notice: "", canResume: false, resumeKeyPrompt: null, drafts: reviewDraftsFor(id) };
   drawReview();
 }
-function bfReviewPick(i) { App.review.idx = i; App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; drawReview(); }
-function bfReviewNav(d) { const n = (App.review.doc.segments || []).length; App.review.idx = Math.max(0, Math.min(n - 1, App.review.idx + d)); App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; drawReview(); }
-function bfReviewFilter(f) { App.review.filter = f; drawReview(); }
+function bfReviewPick(i) { captureActiveReviewDraft(); App.review.idx = i; App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; App.review.canResume=false; drawReview(); }
+function bfReviewNav(d) { captureActiveReviewDraft(); const n = (App.review.doc.segments || []).length; App.review.idx = Math.max(0, Math.min(n - 1, App.review.idx + d)); App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; App.review.canResume=false; drawReview(); }
+function bfReviewFilter(f) { captureActiveReviewDraft(); App.review.filter = f; drawReview(); }
 async function bfReviewFlag() {
+  captureActiveReviewDraft();
   const R = App.review, seg = R.doc.segments[R.idx]; if (!seg) return;
   const next = !seg.flagged;
   try {
@@ -1339,10 +1445,14 @@ async function bfReviewFlag() {
   } catch (e) { window.alert(e.message || "flag update failed"); }
 }
 async function bfReviewSave() {
+  captureActiveReviewDraft();
   const R = App.review, seg = R && R.doc.segments[R.idx]; if (!seg) return;
   const status = $("#rev-save-status"), button = $("#rev-save");
-  const blocks = Array.from(document.querySelectorAll(".rev-edit")).map(el => ({ block_id: el.dataset.blockId, text: el.value }));
-  if (blocks.some(block => !block.text.trim())) { if (status) status.textContent = "every block needs translation text"; return; }
+  const domEdits = Array.from(document.querySelectorAll(".rev-edit") || []);
+  const blocks = domEdits.length
+    ? domEdits.map(el => ({ block_id: el.dataset.blockId, text: el.value }))
+    : (seg.blocks || []).map(block => ({ block_id: block.block_id, text: reviewBlockValue(R, seg, block) }));
+  if (blocks.some(block => !String(block.text || "").trim())) { if (status) status.textContent = "every block needs translation text"; return; }
   if (button) button.disabled = true; if (status) status.textContent = "saving and rebuilding…";
   try {
     const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/segments/${encodeURIComponent(seg.segment_id)}/translation`, {
@@ -1350,13 +1460,30 @@ async function bfReviewSave() {
     });
     const body = await r.json();
     if (!r.ok) throw new Error(body.error || "correction failed");
-    if (status) status.textContent = `saved · ${body.job_status}`;
+    if (R.drafts) delete R.drafts[seg.segment_id];
+    if (App.validation) delete App.validation[App.selected];
+    if (body.output_path || body.output_sha256 || body.download_url) {
+      R.jobMeta = Object.assign({}, R.jobMeta || {}, {
+        status: body.job_status || (R.jobMeta && R.jobMeta.status),
+        output_path: body.output_path || (R.jobMeta && R.jobMeta.output_path),
+        output_exists: body.output_exists != null ? body.output_exists : (R.jobMeta && R.jobMeta.output_exists),
+        output_is_draft: body.output_is_draft != null ? body.output_is_draft : (R.jobMeta && R.jobMeta.output_is_draft),
+        download_url: body.download_url != null ? body.download_url : (R.jobMeta && R.jobMeta.download_url),
+        download_filename: body.download_filename || (R.jobMeta && R.jobMeta.download_filename),
+        output_sha256: body.output_sha256 || (R.jobMeta && R.jobMeta.output_sha256),
+      });
+    }
+    R.notice = `saved · ${body.job_status}`;
+    R.canResume = false;
+    if (status) status.textContent = R.notice;
     const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(App.selected) + "/review");
-    R.doc = await refreshed.json(); drawReview();
+    if (refreshed.ok) R.doc = await refreshed.json();
+    drawReview();
   } catch (e) { if (status) status.textContent = e.message || "correction failed"; }
   finally { if (button) button.disabled = false; }
 }
 function bfReviewRetry() {
+  captureActiveReviewDraft();
   const R = App.review, seg = R && R.doc.segments[R.idx]; if (!seg || seg.human_corrected) return;
   R.hintOpen = true;
   const panel = $("#rev-hint-panel"), input = $("#rev-hint-text");
@@ -1377,8 +1504,9 @@ async function bfReviewStopForRetry() {
   } catch (e) { if (status) status.textContent = e.message || "stop failed"; }
 }
 async function bfReviewRetrySubmit() {
+  captureActiveReviewDraft();
   const R = App.review, seg = R && R.doc.segments[R.idx]; if (!seg) return;
-  const input = $("#rev-hint-text"), guidance = input ? input.value.trim() : "";
+  const input = $("#rev-hint-text"), guidance = input ? input.value.trim() : (R.hintText || "").trim();
   R.hintText = guidance;
   const status = $("#rev-save-status"); if (status) status.textContent = "queuing segment retry…";
   try {
@@ -1386,12 +1514,79 @@ async function bfReviewRetrySubmit() {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({guidance})
     });
     const body = await r.json(); if (!r.ok) throw new Error(body.error || "retry request failed");
-    seg.status = "retry_pending"; R.hintOpen=false; R.hintText=""; R.notice=`Retry queued. Resume ${App.selected}.`; drawReview();
+    seg.status = "retry_pending";
+    const segs = R.doc.segments || [];
+    const queued = body.queued_count != null ? Number(body.queued_count) : segs.filter(s => s.status === "retry_pending").length;
+    const unresolved = body.unresolved != null ? Number(body.unresolved) : segs.filter(s => s.status === "failed" || s.status === "needs_review" || s.status === "retry_pending").length;
+    R.hintOpen = false; R.hintText = ""; R.canResume = true; R.resumeKeyPrompt = null;
+    R.notice = `Retry queued (${unresolved} unresolved · ${queued} queued).`;
+    drawReview();
   } catch (e) { if (status) status.textContent = e.message || "retry request failed"; }
+}
+async function bfReviewRetryAll() {
+  captureActiveReviewDraft();
+  const R = App.review, id = App.selected; if (!R || !id) return;
+  const status = $("#rev-save-status"); if (status) status.textContent = "queuing unresolved segments…";
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
+    const body = await r.json(); if (!r.ok) throw new Error(body.error || "retry failed");
+    const retried = Number(body.retried || 0);
+    const queued = body.retry_pending != null ? Number(body.retry_pending) : retried;
+    const unresolved = body.unresolved != null ? Number(body.unresolved) : queued;
+    const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review");
+    if (refreshed.ok) R.doc = await refreshed.json();
+    R.canResume = retried > 0 || queued > 0;
+    R.resumeKeyPrompt = null;
+    R.notice = retried > 0 || queued > 0
+      ? `Queued ${retried} segment${retried === 1 ? "" : "s"} for retry (${unresolved} unresolved · ${queued} queued).`
+      : (unresolved > 0 ? `No new segments queued (${unresolved} unresolved).` : "No failed or needs-review segments to retry.");
+    drawReview();
+  } catch (e) { if (status) status.textContent = e.message || "retry failed"; }
+}
+async function bfReviewResumeNow(apiKey) {
+  captureActiveReviewDraft();
+  const R = App.review, id = App.selected; if (!R || !id) return;
+  const status = $("#rev-save-status"); if (status) status.textContent = "resuming job…";
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(apiKey ? { api_key: apiKey } : {}),
+    });
+    const j = await r.json();
+    if (r.ok) {
+      if (App.validation) delete App.validation[id];
+      if (R.jobMeta) R.jobMeta.status = "running";
+      R.resumeKeyPrompt = null;
+      R.canResume = false;
+      if (j.mode === "signaled") R.notice = "Resume signaled to the live worker.";
+      else if (j.mode === "spawned") R.notice = `Resume worker started${j.pid ? " (PID " + j.pid + ")" : ""}.`;
+      else if (j.mode === "launching") R.notice = "A resume worker is already starting.";
+      else R.notice = "Resume requested.";
+      drawReview();
+    } else if (j.requires_api_key) {
+      R.resumeKeyPrompt = j;
+      R.notice = `API key required for ${j.provider || "provider"}${j.api_key_env ? " (" + j.api_key_env + ")" : ""}.`;
+      drawReview();
+    } else {
+      if (status) status.textContent = j.error || "resume failed";
+    }
+  } catch (e) { if (status) status.textContent = "resume failed"; }
+}
+function bfReviewResumeWithKey() {
+  const input = $("#rev-resume-key"), status = $("#rev-save-status");
+  const apiKey = input ? input.value.trim() : "";
+  if (!apiKey) { if (status) status.textContent = "Paste the provider API key to resume."; return; }
+  if (input) input.value = "";
+  bfReviewResumeNow(apiKey);
 }
 function drawReview() {
   const R = App.review, doc = R.doc, segs = doc.segments || [];
   const flaggedCount = segs.filter(seg => seg.flagged).length;
+  const failedCount = segs.filter(seg => seg.status === "failed").length;
+  const reviewCount = segs.filter(seg => seg.status === "needs_review").length;
+  const retryQueuedCount = segs.filter(seg => seg.status === "retry_pending").length;
+  const unresolvedCount = failedCount + reviewCount + retryQueuedCount;
   const visible = segs.map((s, i) => ({ s, i })).filter(({ s }) => {
     if (R.filter === "flagged") return !!s.flagged;
     if (R.filter === "warnings") return (s.soft_warnings || []).length || (s.status !== "succeeded" && s.status !== "skipped_cached");
@@ -1400,7 +1595,8 @@ function drawReview() {
   const filters = [["all", `All ${segs.length}`], ["warnings", "To check"], ["flagged", `Flagged ${flaggedCount}`]];
   const rows = visible.map(({ s, i }) => {
     const flagged = !!s.flagged;
-    const tag = segTag(s, flagged);
+    const hasDraft = segmentHasDraft(R, s);
+    const tag = segTag(s, flagged, hasDraft);
     const ref = `${s.chapter_title || s.chapter_id} ¶${s.ordinal}`;
     return `<div class="rev-row ${i === R.idx ? "on" : ""}" onclick="bfReviewPick(${i})">
       <div class="r"><span class="ref">${esc(shorten(ref, 24))}</span><span class="rev-tag ${tag.cls}">${tag.label}</span></div>
@@ -1409,22 +1605,40 @@ function drawReview() {
   const cur = segs[R.idx];
   const title = doc.source_book_title || titleFromPath(App.selected);
   const langs = `${esc(doc.source_language || "auto")} → ${esc(doc.target_language)}`;
+  const unresolvedParts = [];
+  if (failedCount) unresolvedParts.push(`${failedCount} failed`);
+  if (reviewCount) unresolvedParts.push(`${reviewCount} needs review`);
+  if (retryQueuedCount) unresolvedParts.push(`${retryQueuedCount} queued`);
+  const unresolvedSummary = unresolvedCount > 0
+    ? `<div class="m" id="rev-unresolved-summary" style="margin-top:6px;color:var(--warn)">${unresolvedCount} unresolved (${esc(unresolvedParts.join(" · "))})</div>
+       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+         ${failedCount + reviewCount > 0 ? `<button class="btn btn-ghost" id="rev-retry-all" style="padding:4px 8px;font-size:12px" onclick="bfReviewRetryAll()">Retry all unresolved</button>` : ""}
+         ${retryQueuedCount > 0 || (R.jobMeta && ["paused","stopped","needs_review","failed"].includes(R.jobMeta.status)) ? `<button class="btn btn-primary" id="rev-resume-now" style="padding:4px 8px;font-size:12px" onclick="bfReviewResumeNow()">Resume now</button>` : ""}
+       </div>`
+    : "";
   let main;
   if (!cur) {
     main = `<div class="rev-empty">No translated segments yet.</div>`;
   } else {
     const flagged = !!cur.flagged;
+    const hasDraft = segmentHasDraft(R, cur);
     const ref = `${cur.chapter_title || cur.chapter_id} ¶${cur.ordinal}`;
     const notes = (cur.soft_warnings || []).map(w =>
       `<div class="rev-note"><b>⚑ ${esc((w.kind || "note").replace(/_/g, " "))}</b> — ${esc(w.message || "")}</div>`).join("");
-    const blockEditors = (cur.blocks || []).map(block => `<div class="rev-block"><div class="rev-block-id">${esc(block.block_id)}</div><textarea class="rev-edit" data-block-id="${esc(block.block_id)}">${esc(block.target_text || "")}</textarea></div>`).join("");
+    const blockEditors = (cur.blocks || []).map(block => `<div class="rev-block"><div class="rev-block-id">${esc(block.block_id)}</div><textarea class="rev-edit" data-block-id="${esc(block.block_id)}" oninput="bfReviewDraftInput('${esc(cur.segment_id)}','${esc(block.block_id)}',this.value)">${esc(reviewBlockValue(R, cur, block))}</textarea></div>`).join("");
     const hintPanel = `<div class="rev-hint" id="rev-hint-panel" ${R.hintOpen ? "" : "hidden"}><label for="rev-hint-text">Guidance for the next translation attempt (optional)</label><textarea id="rev-hint-text" oninput="App.review.hintText=this.value" placeholder="Explain terminology, tone, or a specific correction.">${esc(R.hintText || "")}</textarea><div class="note">Stop the job before queuing a retry. Running and paused jobs reject retry changes.</div><div class="actions"><button class="btn btn-primary" onclick="bfReviewRetrySubmit()">Queue retry</button><button class="btn btn-ghost" onclick="bfReviewRetryCancel()">Cancel</button><button class="btn btn-ghost" onclick="bfReviewStopForRetry()">Stop job</button></div></div>`;
-    main = `<div class="rev-bar"><span class="ref">${esc(ref)} · ${esc(cur.status)}${cur.human_corrected ? " · manual" : ""}</span>
+    const resumeInlineBtn = (R.canResume || retryQueuedCount > 0)
+      ? `<button class="btn btn-primary" id="rev-inline-resume" type="button" onclick="bfReviewResumeNow()">Resume now</button>`
+      : "";
+    const resumeKeyBox = R.resumeKeyPrompt
+      ? `<div class="rev-hint" id="rev-resume-key-panel"><label for="rev-resume-key">API key for ${esc(R.resumeKeyPrompt.provider || "provider")}${R.resumeKeyPrompt.api_key_env ? " (" + esc(R.resumeKeyPrompt.api_key_env) + ")" : ""}</label><input class="inp" id="rev-resume-key" type="password" autocomplete="off" placeholder="Paste API key"><div class="actions"><button class="btn btn-primary" id="rev-resume-key-submit" type="button" onclick="bfReviewResumeWithKey()">Supply key &amp; resume</button></div></div>`
+      : "";
+    main = `<div class="rev-bar"><span class="ref">${esc(ref)} · ${esc(cur.status)}${cur.human_corrected ? " · manual" : ""}<span id="rev-draft-badge">${hasDraft ? " · unsaved draft" : ""}</span></span>
         <div class="rev-nav"><button class="rev-flag ${flagged ? "on" : ""}" onclick="bfReviewFlag()">⚑ ${flagged ? "Flagged" : "Flag"}</button>
           <button class="rev-btn" onclick="bfReviewNav(-1)">←</button><button class="rev-btn" onclick="bfReviewNav(1)">→</button></div></div>
       <div class="rev-cols scr">
         <div class="rev-col"><div class="cl">Source · ${esc(doc.source_language || "auto")}</div><div class="rev-text">${esc(cur.source_text)}</div></div>
-        <div class="rev-col tgt"><div class="cl">Translation · ${esc(doc.target_language)}</div>${blockEditors}<div class="rev-save-row"><button class="btn btn-primary" id="rev-save" onclick="bfReviewSave()">Save & rebuild</button><button class="btn btn-ghost" onclick="bfReviewRetry()" ${cur.human_corrected ? "disabled" : ""}>Re-translate with hint</button><span class="rev-save-status" id="rev-save-status">${R.notice || (cur.human_corrected ? "human correction saved" : "")}</span></div>${hintPanel}${notes}</div>
+        <div class="rev-col tgt"><div class="cl">Translation · ${esc(doc.target_language)}</div>${blockEditors}<div class="rev-save-row"><button class="btn btn-primary" id="rev-save" onclick="bfReviewSave()">Save & rebuild</button><button class="btn btn-ghost" onclick="bfReviewRetry()" ${cur.human_corrected ? "disabled" : ""}>Re-translate with hint</button>${resumeInlineBtn}<span class="rev-save-status" id="rev-save-status">${esc(R.notice || (cur.human_corrected ? "human correction saved" : ""))}</span></div>${resumeKeyBox}${hintPanel}${notes}</div>
       </div>`;
   }
   $("#stage").innerHTML = `<div class="review">
@@ -1433,6 +1647,7 @@ function drawReview() {
         <div class="m" title="Latest saved checkpoints at primary model rates, including fallback results. Excludes replaced checkpoints and separate QA/double-check calls.">Saved checkpoints: ${fmtCost(doc.totals && doc.totals.estimated_cost_usd)}</div>
         ${R.jobMeta && R.jobMeta.output_path ? `<div class="m" id="rev-output-path" style="font-size:11px;word-break:break-all">Output: ${esc(R.jobMeta.output_path)}</div>` : ""}
         ${R.jobMeta && R.jobMeta.output_exists && R.jobMeta.download_url ? `<div style="margin-top:8px"><a class="btn btn-primary" id="rev-download-epub" style="padding:5px 10px;font-size:12px" href="${esc(R.jobMeta.download_url)}" download="${esc(R.jobMeta.download_filename || "book.epub")}">${R.jobMeta.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a></div>` : ""}
+        ${unresolvedSummary}
         <div class="rev-filters">${filters.map(([f, l]) => `<div class="rev-filter ${R.filter === f ? "on" : ""}" onclick="bfReviewFilter('${f}')">${esc(l)}</div>`).join("")}</div></div>
       <div class="rev-rows scr">${rows}</div></div>
     <div class="rev-main">${main}</div></div>`;
@@ -1441,7 +1656,24 @@ async function renderValidation(stage) {
   const id = App.selected;
   if (!id) { placeholder(stage, "Validation", "EPUBCheck and structural validators."); return; }
   App.validation = App.validation || {};
-  if (App.validation[id]) { drawValidation(App.validation[id]); } else { runValidation(); }
+  const cached = App.validation[id];
+  if (!cached || !cached.output_sha256) {
+    return runValidation();
+  }
+  try {
+    const r = await bfFetch("/api/jobs/" + encodeURIComponent(id));
+    if (App.screen !== "validation" || App.selected !== id) return;
+    if (r.ok) {
+      const detail = await r.json();
+      if (App.screen !== "validation" || App.selected !== id) return;
+      if (detail && detail.output_sha256 && detail.output_sha256 === cached.output_sha256) {
+        drawValidation(cached);
+        return;
+      }
+    }
+  } catch (_) {}
+  delete App.validation[id];
+  return runValidation();
 }
 async function runValidation() {
   const id = App.selected;

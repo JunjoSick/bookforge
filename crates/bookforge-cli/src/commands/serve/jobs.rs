@@ -240,6 +240,18 @@ struct ManualCorrectionRequest {
     blocks: Vec<super::correct::CorrectionBlock>,
 }
 
+#[derive(Debug, Serialize)]
+struct ManualCorrectionResponse {
+    #[serde(flatten)]
+    outcome: super::correct::CorrectionOutcome,
+    output_path: Option<String>,
+    output_exists: bool,
+    output_is_draft: bool,
+    download_url: Option<String>,
+    download_filename: Option<String>,
+    output_sha256: Option<String>,
+}
+
 async fn save_manual_translation(
     AxumPath((id, segment_id)): AxumPath<(String, String)>,
     State(state): State<AppState>,
@@ -266,14 +278,25 @@ async fn save_manual_translation(
     let evict_job_id = id.clone();
     let outcome = {
         let _guard = lock.lock().await;
-        tokio::task::spawn_blocking(move || -> Result<_> {
+        tokio::task::spawn_blocking(move || -> Result<ManualCorrectionResponse> {
             let store = JobStore::open(store_path)?;
-            super::correct::correct_job_segment(
+            let outcome = super::correct::correct_job_segment(
                 &store,
                 &id,
                 &segment_id,
                 super::correct::CorrectionPayload::Blocks(request.blocks),
-            )
+            )?;
+            let job = store.get_job(&id)?;
+            let export = job.as_ref().map(|j| export_info_for_job(j, true));
+            Ok(ManualCorrectionResponse {
+                outcome,
+                output_path: job.map(|j| j.output_path.display().to_string()),
+                output_exists: export.as_ref().is_some_and(|e| e.exists),
+                output_is_draft: export.as_ref().is_some_and(|e| e.is_draft),
+                download_url: export.as_ref().and_then(|e| e.download_url.clone()),
+                download_filename: export.as_ref().map(|e| e.download_filename.clone()),
+                output_sha256: export.and_then(|e| e.sha256),
+            })
         })
         .await?
     };
@@ -345,14 +368,22 @@ async fn retry_segment_with_guidance(
         return Ok(response);
     }
     let store_path = state.store_path.clone();
-    let outcome = tokio::task::spawn_blocking(move || -> Result<()> {
+    let outcome = tokio::task::spawn_blocking(move || -> Result<(usize, usize, String)> {
         let store = JobStore::open(store_path)?;
         store.request_segment_retry(&id, &segment_id, request.guidance.as_deref())?;
-        Ok(())
+        let summary = store.summary(&id)?.unwrap_or_default();
+        let unresolved = summary.failed + summary.needs_review + summary.retry_pending;
+        Ok((summary.retry_pending, unresolved, summary.status))
     })
     .await?;
     match outcome {
-        Ok(()) => Ok(Json(json!({ "retry_pending": true })).into_response()),
+        Ok((queued_count, unresolved, job_status)) => Ok(Json(json!({
+            "retry_pending": true,
+            "queued_count": queued_count,
+            "unresolved": unresolved,
+            "job_status": job_status,
+        }))
+        .into_response()),
         Err(err) => Ok(bad_request(&err.to_string())),
     }
 }
@@ -593,13 +624,27 @@ async fn retry_job(
         return Ok(response);
     }
     let store_path = state.store_path.clone();
-    let retried = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         let store = JobStore::open(store_path)?;
-        store.retry_segments(&id, RetryScope::All)
+        let retried = store.retry_segments(&id, RetryScope::All)?;
+        let summary = store.summary(&id)?.unwrap_or_default();
+        let unresolved = summary.failed + summary.needs_review + summary.retry_pending;
+        Ok::<_, bookforge_store::StoreError>((
+            retried,
+            unresolved,
+            summary.retry_pending,
+            summary.status,
+        ))
     })
     .await?;
-    match retried {
-        Ok(retried) => Ok(Json(json!({ "retried": retried })).into_response()),
+    match outcome {
+        Ok((retried, unresolved, retry_pending, job_status)) => Ok(Json(json!({
+            "retried": retried,
+            "unresolved": unresolved,
+            "retry_pending": retry_pending,
+            "job_status": job_status,
+        }))
+        .into_response()),
         Err(bookforge_store::StoreError::NotFound(_)) => Ok((
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no such job" })),

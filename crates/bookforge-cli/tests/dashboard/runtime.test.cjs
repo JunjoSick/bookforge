@@ -333,3 +333,120 @@ test('library, progress, and validation render authenticated EPUB download links
   assert.equal(reenabled, true);
   assert.ok(launchstatus.innerHTML.includes('Open Library'));
 });
+
+function reviewDoc(overrides) {
+  return Object.assign({
+    source_language: 'English',
+    target_language: 'Italian',
+    totals: {},
+    segments: [
+      { segment_id: 'seg_a', chapter_id: 'c1', ordinal: 1, status: 'needs_review', flagged: false, source_text: 'Hello', target_text: 'Ciao', blocks: [{ block_id: 'b1', target_text: 'Ciao' }] },
+      { segment_id: 'seg_b', chapter_id: 'c1', ordinal: 2, status: 'failed', flagged: false, source_text: 'World', target_text: 'Mondo', blocks: [{ block_id: 'b2', target_text: 'Mondo' }] },
+    ],
+  }, overrides || {});
+}
+
+test('flagging and navigating keep unsaved review drafts verbatim, keyed by segment', async () => {
+  const d = await dashboard();
+  d.run('App.selected = "job_r"; App.screen = "review"');
+  d.respond(url => ({
+    ok: true,
+    json: async () => url.endsWith('/review') ? reviewDoc() : (url.endsWith('/flag') ? { flagged: true } : { id: 'job_r', status: 'needs_review' }),
+  }));
+  await d.context.renderReview(d.nodes.get('#stage'));
+  d.context.bfReviewDraftInput('seg_a', 'b1', 'Ciao <draft> & "quoted"');
+  await d.context.bfReviewFlag();
+  assert.equal(d.run('App.review.doc.segments[0].flagged'), true);
+  assert.equal(d.run('App.review.drafts.seg_a.b1'), 'Ciao <draft> & "quoted"');
+  let html = d.nodes.get('#stage').innerHTML;
+  assert.ok(html.includes('Ciao &lt;draft&gt; &amp; &quot;quoted&quot;</textarea>'), 'flag must not replace unsaved text');
+  assert.ok(html.includes('unsaved draft'));
+
+  d.context.bfReviewNav(1);
+  d.context.bfReviewFilter('warnings');
+  d.context.bfReviewPick(0);
+  html = d.nodes.get('#stage').innerHTML;
+  assert.ok(html.includes('Ciao &lt;draft&gt; &amp; &quot;quoted&quot;</textarea>'), 'navigation must keep drafts');
+
+  // Leaving Review with a dirty draft asks first; declining keeps the user on Review.
+  const prompts = [];
+  d.context.window = { confirm: msg => { prompts.push(msg); return false; }, alert() {} };
+  d.context.bfGo('library');
+  assert.equal(d.run('App.screen'), 'review');
+  assert.match(prompts[0], /1 unsaved review draft/);
+});
+
+test('saving a correction invalidates validation and a changed digest forces a fresh validate', async () => {
+  const d = await dashboard();
+  d.run('App.selected = "job_v"; App.screen = "review"');
+  let digest = 'a'.repeat(64);
+  d.respond((url, opts) => {
+    if (url.endsWith('/review')) return { ok: true, json: async () => reviewDoc() };
+    if (url.endsWith('/translation')) {
+      digest = 'b'.repeat(64);
+      return { ok: true, json: async () => ({ job_status: 'needs_review', output_sha256: digest, output_path: 'out.epub', output_exists: true, download_url: '/api/jobs/job_v/epub' }) };
+    }
+    if (url.endsWith('/validate')) return { ok: true, json: async () => ({ output_sha256: digest, validated_at_ms: 1, epubcheck: {}, bookforge_validators: { status: 'passed', messages: [] } }) };
+    return { ok: true, json: async () => ({ id: 'job_v', status: 'needs_review', output_sha256: digest }) };
+  });
+
+  // Validate once at digest A.
+  d.run('App.screen = "validation"');
+  await d.context.renderValidation(d.nodes.get('#stage'));
+  assert.equal(d.calls.filter(c => c[0].endsWith('/validate')).length, 1);
+  // Revisit with unchanged digest: cached result, zero new validations.
+  await d.context.renderValidation(d.nodes.get('#stage'));
+  assert.equal(d.calls.filter(c => c[0].endsWith('/validate')).length, 1);
+
+  // Save a correction: cache dropped, digest now B.
+  d.run('App.screen = "review"');
+  await d.context.renderReview(d.nodes.get('#stage'));
+  d.context.bfReviewDraftInput('seg_a', 'b1', 'Ciao corretto');
+  await d.context.bfReviewSave();
+  const save = d.calls.find(c => c[0].endsWith('/translation'));
+  assert.deepEqual(JSON.parse(save[1].body), { blocks: [{ block_id: 'b1', text: 'Ciao corretto' }] });
+  assert.equal(d.run('App.validation.job_v'), undefined);
+  assert.equal(d.run('App.review.drafts.seg_a'), undefined);
+  assert.equal(d.run('App.review.jobMeta.output_sha256'), 'b'.repeat(64));
+
+  d.run('App.screen = "validation"');
+  await d.context.renderValidation(d.nodes.get('#stage'));
+  assert.equal(d.calls.filter(c => c[0].endsWith('/validate')).length, 2, 'revisit after save must re-validate');
+
+  // Even if the cache survived (e.g. edit from another tab), a digest mismatch re-validates.
+  d.run(`App.validation.job_v.output_sha256 = "${'c'.repeat(64)}"`);
+  await d.context.renderValidation(d.nodes.get('#stage'));
+  assert.equal(d.calls.filter(c => c[0].endsWith('/validate')).length, 3);
+});
+
+test('queueing retries shows unresolved counts and resumes directly from the browser', async () => {
+  const d = await dashboard();
+  d.run('App.selected = "job_q"; App.screen = "review"');
+  d.respond((url, opts) => {
+    if (url.endsWith('/review')) return { ok: true, json: async () => reviewDoc() };
+    if (url.endsWith('/segments/seg_a/retry')) return { ok: true, json: async () => ({ retry_pending: true, queued_count: 1, unresolved: 2 }) };
+    if (url.endsWith('/resume')) return { ok: true, json: async () => ({ mode: 'spawned', pid: 42 }) };
+    if (url.endsWith('/retry')) return { ok: true, json: async () => ({ retried: 2, unresolved: 2, retry_pending: 2 }) };
+    return { ok: true, json: async () => ({ id: 'job_q', status: 'stopped' }) };
+  });
+  await d.context.renderReview(d.nodes.get('#stage'));
+  await d.context.bfReviewRetrySubmit();
+  let html = d.nodes.get('#stage').innerHTML;
+  assert.ok(html.includes('2 unresolved'), html);
+  assert.ok(html.includes('1 queued'));
+  assert.ok(html.includes('bfReviewResumeNow()'), 'review must offer a direct Resume now control');
+  assert.ok(!/bookforge resume/.test(html), 'review must not tell the reader to run a CLI command');
+
+  await d.context.bfReviewResumeNow();
+  const resume = d.calls.find(c => c[0] === '/api/jobs/job_q/resume');
+  assert.ok(resume, 'Resume now must POST /api/jobs/{id}/resume');
+  assert.equal(resume[1].method, 'POST');
+  assert.match(d.nodes.get('#stage').innerHTML, /Resume worker started \(PID 42\)/);
+
+  // Progress screen retry: counts + Resume now button, no CLI instruction.
+  const toast = d.nodes.get('#toast');
+  await d.context.bfRetry('job_q');
+  assert.ok(toast.innerHTML.includes('Queued 2 segments for retry (2 unresolved'), toast.innerHTML);
+  assert.ok(toast.innerHTML.includes(`bfJobControl('job_q','resume')`));
+  assert.ok(!/bookforge resume/.test(toast.innerHTML + toast.textContent));
+});

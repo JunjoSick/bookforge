@@ -2664,6 +2664,113 @@ async fn dashboard_review_and_mutation_endpoints_end_to_end() {
     );
 }
 
+/// Finding 23: every correction reports the rebuilt EPUB's digest, validation
+/// echoes the digest it checked, and a later correction changes it so the
+/// browser can invalidate a stale validation result. Retry responses carry the
+/// unresolved/queued counts the review UI shows next to "Resume now".
+#[tokio::test]
+async fn corrections_and_validation_report_output_digest_and_retry_counts() {
+    let fixture = build_mutation_fixture();
+    let router = dashboard_router(test_state_with_store(
+        &fixture.session,
+        fixture.store_path.clone(),
+    ));
+    let review = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}/review", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    assert_eq!(review.status(), StatusCode::OK);
+    let review = response_json(review).await;
+    let block_ids = review["segments"]
+        .as_array()
+        .expect("segments array")
+        .iter()
+        .find(|segment| segment["segment_id"] == fixture.segment_a)
+        .expect("segment_a should appear in the review")["blocks"]
+        .as_array()
+        .expect("blocks array")
+        .iter()
+        .map(|block| block["block_id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let translation_uri = format!(
+        "/api/jobs/{}/segments/{}/translation",
+        fixture.job_id, fixture.segment_a
+    );
+    let validate_uri = format!("/api/jobs/{}/validate", fixture.job_id);
+    let correct = |text: &'static str| {
+        json!({
+            "blocks": block_ids
+                .iter()
+                .map(|id| json!({ "block_id": id, "text": text }))
+                .collect::<Vec<_>>(),
+        })
+    };
+
+    let first = post_json(
+        &router,
+        &translation_uri,
+        Some(&fixture.session),
+        correct("First reviewer correction."),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = response_json(first).await;
+    assert!(
+        first["job_status"].is_string(),
+        "existing keys survive: {first}"
+    );
+    let first_digest = first["output_sha256"]
+        .as_str()
+        .expect("correction must report output digest")
+        .to_string();
+    assert_eq!(first_digest.len(), 64);
+    assert_eq!(first["output_exists"], json!(true));
+
+    let validated = post_json(&router, &validate_uri, Some(&fixture.session), json!({})).await;
+    assert_eq!(validated.status(), StatusCode::OK);
+    let validated = response_json(validated).await;
+    assert_eq!(validated["output_sha256"], json!(first_digest));
+    assert!(validated["validated_at_ms"].as_u64().unwrap_or_default() > 0);
+    assert!(validated.get("bookforge_validators").is_some());
+
+    let second = post_json(
+        &router,
+        &translation_uri,
+        Some(&fixture.session),
+        correct("Second, different reviewer correction."),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second = response_json(second).await;
+    let second_digest = second["output_sha256"].as_str().unwrap().to_string();
+    assert_ne!(
+        second_digest, first_digest,
+        "a new correction must change the output digest"
+    );
+
+    let revalidated = post_json(&router, &validate_uri, Some(&fixture.session), json!({})).await;
+    let revalidated = response_json(revalidated).await;
+    assert_eq!(revalidated["output_sha256"], json!(second_digest));
+
+    let retry = post_json(
+        &router,
+        &format!(
+            "/api/jobs/{}/segments/{}/retry",
+            fixture.job_id, fixture.segment_b
+        ),
+        Some(&fixture.session),
+        json!({ "guidance": "More literal." }),
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let retry = response_json(retry).await;
+    assert_eq!(retry["retry_pending"], json!(true));
+    assert_eq!(retry["queued_count"], json!(1));
+    assert!(retry["unresolved"].as_u64().unwrap() >= 1);
+}
+
 // -----------------------------------------------------------------------
 // H-5 / SERVE-1: session-token authentication on every route
 // -----------------------------------------------------------------------
