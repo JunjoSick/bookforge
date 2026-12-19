@@ -40,7 +40,7 @@ pub struct ValidateArgs {
     #[arg(long)]
     pub report: Option<PathBuf>,
 
-    /// Treat EPUBCheck warnings as validation failures.
+    /// Require EPUBCheck and fail validation on warnings.
     #[arg(long)]
     pub strict_epubcheck: bool,
 }
@@ -48,7 +48,7 @@ pub struct ValidateArgs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ValidationReport {
     schema_version: u32,
-    epub_path: String,
+    pub(super) epub_path: String,
     epubcheck: EpubCheckReport,
     bookforge_validators: BookforgeValidatorReport,
 }
@@ -169,7 +169,7 @@ pub(crate) fn validate_path(input: &Path, strict_epubcheck: bool) -> ValidationO
 fn validation_failed(bookforge_status: &str, epubcheck_status: &str, strict: bool) -> bool {
     bookforge_status == "errors"
         || epubcheck_status == "errors"
-        || (strict && epubcheck_status == "warnings")
+        || (strict && epubcheck_status != "valid")
 }
 
 fn run_bookforge_validators(input: &Path) -> BookforgeValidatorReport {
@@ -923,6 +923,9 @@ mod tests {
     fn warning_only_epubcheck_fails_only_in_strict_mode() {
         assert!(!validation_failed("valid", "warnings", false));
         assert!(validation_failed("valid", "warnings", true));
+        assert!(validation_failed("valid", "unavailable", true));
+        assert!(!validation_failed("valid", "unavailable", false));
+        assert!(!validation_failed("valid", "valid", true));
         assert!(validation_failed("errors", "valid", false));
     }
 

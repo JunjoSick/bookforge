@@ -26,9 +26,17 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
         anyhow::bail!("job '{}' summary unavailable", args.job_id);
     };
     let snapshot = store.load_job_config_snapshot(&args.job_id)?;
+    let pending_publication = store.get_pending_publication(&args.job_id)?;
+    let ledger = store.job_attempt_ledger_summary(&args.job_id)?;
 
     println!("Job: {}", summary.id);
     println!("Status: {}", summary.status);
+    if let Some(pending) = pending_publication.as_ref() {
+        println!(
+            "Pending publication: interrupted during {} publication ({})",
+            pending.kind, pending.publication_id
+        );
+    }
     println!();
     println!("Input: {}", job.input_path.display());
     println!("Output: {}", job.output_path.display());
@@ -77,6 +85,55 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
     println!("  output: {}", summary.output_tokens);
     println!();
     println!("Retried segments: {}", summary.retried);
+    if ledger.actual_sends > 0 {
+        println!();
+        println!("Attempt ledger (lifetime wire sends):");
+        println!(
+            "  sends: {} (completed: {}, failed: {}, cancelled: {}, in-flight/unknown: {}, 429: {})",
+            ledger.actual_sends,
+            ledger.completed_calls,
+            ledger.failed_calls,
+            ledger.cancelled_calls,
+            ledger.in_flight_or_unknown_calls,
+            ledger.rate_limited_calls
+        );
+        println!(
+            "  tokens: {} input ({} cached), {} output",
+            ledger.input_tokens, ledger.input_cached_tokens, ledger.output_tokens
+        );
+        match (
+            ledger.known_cost_usd,
+            ledger.has_unpriced_or_incomplete_calls,
+        ) {
+            (Some(cost), false) => println!("  known cost: ${cost:.6}"),
+            (Some(cost), true) => println!(
+                "  known cost: ${cost:.6} (incomplete: {} unpriced/incomplete call(s))",
+                ledger.unpriced_or_incomplete_calls
+            ),
+            (None, true) => println!(
+                "  known cost: unknown ({} unpriced/incomplete call(s))",
+                ledger.unpriced_or_incomplete_calls
+            ),
+            (None, false) => println!("  known cost: n/a"),
+        }
+    }
+    if let Some(budget) = snapshot
+        .as_ref()
+        .map(|s| &s.budget)
+        .filter(|b| !b.is_empty())
+    {
+        println!();
+        println!("Job budgets:");
+        if let Some(max_requests) = budget.max_requests {
+            println!("  max requests: {max_requests}");
+        }
+        if let Some(max_tokens) = budget.max_tokens {
+            println!("  max tokens:   {max_tokens}");
+        }
+        if let Some(max_cost_usd) = budget.max_cost_usd() {
+            println!("  max cost USD: ${max_cost_usd:.6}");
+        }
+    }
 
     let event_log_path = event_log_path_for_status(&job, snapshot.as_ref(), &args.job_id);
     if event_log_path.exists() {
@@ -94,14 +151,18 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
         None => println!("  unavailable: no event log found"),
     }
 
-    match guidance_for_summary(&summary) {
-        Some(StatusGuidance::Resume) => println!("Resume: bookforge resume {}", args.job_id),
-        Some(StatusGuidance::Review) => {
-            println!(
-                "Review: segments need manual review; default resume skips needs-review segments."
-            );
+    if pending_publication.is_some() {
+        println!("Resume: bookforge resume {}", args.job_id);
+    } else {
+        match guidance_for_summary(&summary) {
+            Some(StatusGuidance::Resume) => println!("Resume: bookforge resume {}", args.job_id),
+            Some(StatusGuidance::Review) => {
+                println!(
+                    "Review: segments need manual review; default resume skips needs-review segments."
+                );
+            }
+            None => {}
         }
-        None => {}
     }
 
     Ok(())
@@ -273,6 +334,7 @@ mod tests {
             bilingual_css: None,
             fallback: None,
             finalize: bookforge_core::FinalizeCheckpointSnapshot::default(),
+            budget: bookforge_core::JobBudgetSnapshot::default(),
             qa_mode: "off".to_string(),
             validate_output: false,
             settings: bookforge_core::ResolvedRunSettingsSnapshot::from_settings(&settings),

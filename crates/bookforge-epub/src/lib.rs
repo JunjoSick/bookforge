@@ -22,4 +22,8 @@ pub use validate::{
     EpubValidationIssue, EpubValidationReport, ValidationSeverity, validate_block_translations,
     validate_translated_epub,
 };
-pub use writer::{RebuildOptions, rebuild_epub, rebuild_epub_with_options};
+pub use writer::{
+    RebuildBlockOutcome, RebuildCoverageReport, RebuildOptions, SectionRebuildCoverage,
+    epub_language_tag, is_rtl_language_tag, rebuild_epub, rebuild_epub_with_options,
+    rebuild_epub_with_report,
+};

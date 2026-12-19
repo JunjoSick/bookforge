@@ -129,31 +129,73 @@ async fn drive_watch(
         }
         for action in app.take_actions() {
             match action {
-                TuiAction::RetryFlagged => match store.retry_segments(job_id, RetryScope::All) {
-                    Ok(0) => app.set_status("no failed/needs-review segments to retry".to_string()),
-                    Ok(n) => app.set_status(format!(
-                        "marked {n} segment(s) for retry — run: bookforge resume {job_id}"
-                    )),
+                TuiAction::RetryFlagged => match store.get_job(job_id) {
+                    Ok(Some(job)) => match super::workflow::ensure_transition(
+                        job_id,
+                        &job.job_status(),
+                        super::workflow::JobAction::QueueRetry,
+                    ) {
+                        Ok(_) => match store.retry_segments(job_id, RetryScope::All) {
+                            Ok(0) => app
+                                .set_status("no failed/needs-review segments to retry".to_string()),
+                            Ok(n) => app.set_status(format!(
+                                "marked {n} segment(s) for retry — run: bookforge resume {job_id}"
+                            )),
+                            Err(err) => app.set_status(format!("retry failed: {err}")),
+                        },
+                        Err(err) => app.set_status(format!("retry failed: {err}")),
+                    },
+                    Ok(None) => {
+                        app.set_status(format!("retry failed: job '{job_id}' was not found"))
+                    }
                     Err(err) => app.set_status(format!("retry failed: {err}")),
                 },
-                TuiAction::PauseJob => {
-                    match crate::control::request_job_control(job_id, ControlCommand::Pause) {
-                        Ok(_) => app.set_status("pause requested".to_string()),
+                TuiAction::PauseJob => match store.get_job(job_id) {
+                    Ok(Some(job)) => match super::workflow::ensure_transition(
+                        job_id,
+                        &job.job_status(),
+                        super::workflow::JobAction::ControlSignal,
+                    ) {
+                        Ok(_) => {
+                            match crate::control::request_job_control(job_id, ControlCommand::Pause)
+                            {
+                                Ok(_) => app.set_status("pause requested".to_string()),
+                                Err(err) => app.set_status(format!("pause failed: {err}")),
+                            }
+                        }
                         Err(err) => app.set_status(format!("pause failed: {err}")),
+                    },
+                    Ok(None) => {
+                        app.set_status(format!("pause failed: job '{job_id}' was not found"))
                     }
-                }
+                    Err(err) => app.set_status(format!("pause failed: {err}")),
+                },
                 TuiAction::ResumeJob => {
                     match crate::control::request_job_control(job_id, ControlCommand::Resume) {
                         Ok(_) => app.set_status("resume requested".to_string()),
                         Err(err) => app.set_status(format!("resume failed: {err}")),
                     }
                 }
-                TuiAction::StopJob => {
-                    match crate::control::request_job_control(job_id, ControlCommand::Stop) {
-                        Ok(_) => app.set_status("stop requested".to_string()),
+                TuiAction::StopJob => match store.get_job(job_id) {
+                    Ok(Some(job)) => match super::workflow::ensure_transition(
+                        job_id,
+                        &job.job_status(),
+                        super::workflow::JobAction::ControlSignal,
+                    ) {
+                        Ok(_) => {
+                            match crate::control::request_job_control(job_id, ControlCommand::Stop)
+                            {
+                                Ok(_) => app.set_status("stop requested".to_string()),
+                                Err(err) => app.set_status(format!("stop failed: {err}")),
+                            }
+                        }
                         Err(err) => app.set_status(format!("stop failed: {err}")),
+                    },
+                    Ok(None) => {
+                        app.set_status(format!("stop failed: job '{job_id}' was not found"))
                     }
-                }
+                    Err(err) => app.set_status(format!("stop failed: {err}")),
+                },
             }
         }
         app.draw()?;

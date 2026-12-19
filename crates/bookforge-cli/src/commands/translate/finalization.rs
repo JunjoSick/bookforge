@@ -5,6 +5,7 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_translation_pipeline<P>(
     provider: &P,
+    ledger: &crate::accounting::JobLedgerHandle,
     cancel_token: &tokio_util::sync::CancellationToken,
     cli_args: &TranslateArgs,
     segments: &[Segment],
@@ -61,6 +62,7 @@ where
             &qa_run_config,
             qa_endpoint,
             cancel_token.clone(),
+            ledger.observer(bookforge_llm::AttemptPhase::Qa),
         )?;
         qa_reviews_for_mode_with_max_output_tokens(
             ProgressRequestProvider::new(qa_provider, progress.clone()),
@@ -85,6 +87,15 @@ where
         .await
     };
 
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(
+            store,
+            &job.id,
+            &reason,
+            human_stdout_enabled(cli_args.ui),
+        )?;
+        return Ok(());
+    }
     if !wait_for_finalize_stage_control(&mut control_poller, &pause_signal).await? {
         print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));
         return Ok(());
@@ -107,10 +118,20 @@ where
         progress.clone(),
         telemetry,
         glossary_rules,
+        Some(ledger),
         human_stdout_enabled(cli_args.ui),
     )
     .await?;
     *translations = fallback_translations;
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(
+            store,
+            &job.id,
+            &reason,
+            human_stdout_enabled(cli_args.ui),
+        )?;
+        return Ok(());
+    }
     if job_was_stopped(store, &job.id)? {
         print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));
         return Ok(());
@@ -126,6 +147,7 @@ where
     if !snapshot.finalize.double_check_complete
         && run_double_check_pass(DoubleCheckPass {
             provider,
+            ledger,
             cancel_token,
             cli_args,
             segments,
@@ -142,17 +164,46 @@ where
         snapshot.finalize.double_check_complete = true;
         store.update_job_config_snapshot(&job.id, snapshot)?;
     }
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(
+            store,
+            &job.id,
+            &reason,
+            human_stdout_enabled(cli_args.ui),
+        )?;
+        return Ok(());
+    }
     if job_was_stopped(store, &job.id)? {
         print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));
         return Ok(());
     }
 
+    // The performance report reads the JSONL log while the reporter is still running.
+    progress.flush().await?;
+    let _publication = crate::commands::output::lock_job(store, &job.id)?;
+    let validation_runtime = job_runtime_settings.borrow().clone();
     loop {
         if !wait_for_finalize_stage_control(&mut control_poller, &pause_signal).await? {
             print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));
             return Ok(());
         }
-        if mark_job_finished(store, &job.id, translations)? {
+        let published = print_summary_rebuild_and_report(
+            store,
+            job,
+            book,
+            segments,
+            translations,
+            &qa_reviews,
+            config,
+            rebuild_options,
+            validation_runtime.validate_output,
+            cli_args.strict_epubcheck,
+            human_stdout_enabled(cli_args.ui),
+        )
+        .inspect_err(|_| {
+            let _ = store.mark_job_failed(&job.id);
+        })?;
+        if published {
             break;
         }
         if job_was_stopped(store, &job.id)? {
@@ -160,20 +211,6 @@ where
             return Ok(());
         }
     }
-    let validation_runtime = job_runtime_settings.borrow().clone();
-    print_summary_rebuild_and_report(
-        store,
-        job,
-        book,
-        segments,
-        translations,
-        &qa_reviews,
-        config,
-        rebuild_options,
-        validation_runtime.validate_output,
-        cli_args.strict_epubcheck,
-        human_stdout_enabled(cli_args.ui),
-    )?;
     let summary = store
         .summary(&job.id)?
         .ok_or_else(|| anyhow::anyhow!("job '{}' summary unavailable", job.id))?;
@@ -226,6 +263,7 @@ pub(super) async fn wait_for_finalize_stage_control(
 
 struct DoubleCheckPass<'a, P> {
     provider: &'a P,
+    ledger: &'a crate::accounting::JobLedgerHandle,
     cancel_token: &'a tokio_util::sync::CancellationToken,
     cli_args: &'a TranslateArgs,
     segments: &'a [Segment],
@@ -284,6 +322,7 @@ where
 {
     let DoubleCheckPass {
         provider,
+        ledger,
         cancel_token,
         cli_args,
         segments,
@@ -305,7 +344,14 @@ where
 
     let endpoint = ReviewEndpoint::double_check(&settings.double_check);
     let (dc_provider, double_check_config) = if endpoint.is_overridden() {
-        configured_review_provider(snapshot, settings, config, endpoint, cancel_token.clone())?
+        configured_review_provider(
+            snapshot,
+            settings,
+            config,
+            endpoint,
+            cancel_token.clone(),
+            ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck),
+        )?
     } else {
         (ReviewProvider::Primary(provider.clone()), config.clone())
     };
@@ -436,14 +482,15 @@ fn configured_review_provider<P: LlmProvider>(
     primary: &TranslationRunConfig,
     endpoint: ReviewEndpoint<'_>,
     cancel_token: tokio_util::sync::CancellationToken,
+    attempt_observer: Arc<dyn bookforge_llm::WireAttemptObserver>,
 ) -> Result<(ReviewProvider<P>, TranslationRunConfig)> {
     let provider_name = endpoint.provider.unwrap_or(&snapshot.provider);
     let model = endpoint.model.unwrap_or(&snapshot.model);
     let provider = if provider_name == "mock" {
-        ReviewProvider::Mock(MockProvider::new(
-            mock_mode(model),
-            &primary.target_language,
-        ))
+        ReviewProvider::Mock(
+            MockProvider::new(mock_mode(model), &primary.target_language)
+                .with_attempt_observer(attempt_observer),
+        )
     } else {
         let config = provider_config(
             provider_name,
@@ -460,7 +507,8 @@ fn configured_review_provider<P: LlmProvider>(
         )?;
         ReviewProvider::OpenAi(
             OpenAiCompatibleProvider::new_with_cancel(config, cancel_token)
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .with_attempt_observer(attempt_observer),
         )
     };
     let config = review_run_config(
@@ -753,6 +801,16 @@ pub(super) fn mark_unfinished_segments_failed(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn compute_finished_job_status(
+    store: &JobStore,
+    job_id: &str,
+    translations: &[SegmentTranslation],
+) -> Result<bookforge_store::JobStatus> {
+    crate::commands::workflow::compute_finished_job_status(store, job_id, translations, false)
+}
+
+#[cfg(test)]
 pub(crate) fn mark_job_finished(
     store: &JobStore,
     job_id: &str,
@@ -761,39 +819,10 @@ pub(crate) fn mark_job_finished(
     if job_was_stopped(store, job_id)? || job_is_paused(store, job_id)? {
         return Ok(false);
     }
-    let Some(summary) = store.summary(job_id)? else {
-        anyhow::bail!("job '{job_id}' was not found");
-    };
-    let terminal_segments =
-        summary.succeeded + summary.cached + summary.failed + summary.needs_review;
-    // The DB summary is authoritative: segments can hold a Failed or
-    // NeedsReview row WITHOUT any stored translation blocks (e.g. they failed
-    // again during a resume pass), so scanning only in-memory translations
-    // would green-light a book whose output still contains raw source text
-    // (H-4 / CLI-1).
-    if terminal_segments < summary.total_segments || summary.retry_pending > 0 {
-        store.mark_job_needs_review(job_id)?;
-        return Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?);
+    match compute_finished_job_status(store, job_id, translations)? {
+        bookforge_store::JobStatus::NeedsReview => store.mark_job_needs_review(job_id)?,
+        _ => store.mark_job_complete(job_id)?,
     }
-    if summary.failed > 0 || summary.needs_review > 0 {
-        store.mark_job_needs_review(job_id)?;
-        return Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?);
-    }
-    if translations
-        .iter()
-        .any(|translation| translation.status == SegmentStatus::Failed)
-    {
-        store.mark_job_needs_review(job_id)?;
-        return Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?);
-    }
-    if translations
-        .iter()
-        .any(|translation| translation.status == SegmentStatus::NeedsReview)
-    {
-        store.mark_job_needs_review(job_id)?;
-        return Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?);
-    }
-    store.mark_job_complete(job_id)?;
     Ok(!job_was_stopped(store, job_id)? && !job_is_paused(store, job_id)?)
 }
 
@@ -803,6 +832,7 @@ pub(crate) fn job_was_stopped(store: &JobStore, job_id: &str) -> Result<bool> {
         .is_some_and(|job| job.status == "stopped"))
 }
 
+#[cfg(test)]
 fn job_is_paused(store: &JobStore, job_id: &str) -> Result<bool> {
     Ok(store
         .get_job(job_id)?

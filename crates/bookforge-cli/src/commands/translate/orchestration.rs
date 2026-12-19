@@ -13,6 +13,24 @@ pub async fn run(
         .out
         .clone()
         .unwrap_or_else(|| default_output_path(&args.input, &args.language.target));
+    let inputs = std::iter::once(&args.input)
+        .chain(&args.glossary)
+        .chain(&args.entities)
+        .chain(&args.style)
+        .chain(&args.bilingual_css)
+        .map(PathBuf::as_path);
+    crate::commands::output::preflight_paths(
+        inputs,
+        std::path::Path::new(".bookforge/jobs.sqlite"),
+        &output,
+        args.progress_jsonl.as_deref(),
+    )?;
+    let _export = crate::commands::output::reserve_export(
+        &JobStore::open_default()?,
+        None,
+        &output,
+        args.progress_jsonl.as_deref(),
+    )?;
     let config = TranslationConfig {
         source_language: args.language.source.clone(),
         target_language: args.language.target.clone(),
@@ -333,7 +351,7 @@ async fn run_translation_with_store<P>(
     store: Option<JobStore>,
 ) -> Result<()>
 where
-    P: LlmProvider + Clone,
+    P: LlmProvider + Clone + crate::accounting::AttachAttemptObserver,
 {
     let started = std::time::Instant::now();
     progress.emit(bookforge_core::ProgressEvent::StageStarted {
@@ -478,6 +496,18 @@ where
         &cache_namespace,
     )?;
     let pause_signal = bookforge_llm::PauseSignal::new();
+    let prior_ledger = store.job_attempt_ledger_summary(&job.id)?;
+    let ledger = crate::accounting::JobLedgerHandle::new_with_budget(
+        store.path().to_path_buf(),
+        job.id.clone(),
+        snapshot.budget.clone(),
+        &prior_ledger,
+        Some(pause_signal.clone()),
+        progress.clone(),
+    );
+    let provider = provider_run
+        .provider
+        .attach_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Primary));
     let control_watcher = crate::control::ControlFileWatcher::spawn_with_stop_cancel(
         store.path().to_path_buf(),
         job.id.clone(),
@@ -512,20 +542,24 @@ where
         pause_signal: Some(pause_signal.clone()),
         runtime_settings: Some(control_watcher.runtime_settings()),
     };
-    let mut translations = apply_cached_translations(
-        &segments,
-        &segments,
-        CacheContext {
-            store: &store,
-            job_id: &job.id,
-            prompt_version: provider_run.prompt_version,
-            provider: &config.provider,
-            model: &provider_run.model,
-            source_lang: config.source_language.as_deref(),
-            target_lang: &config.target_language,
-            cache_namespace: &cache_namespace,
-        },
-    )?;
+    let mut translations = if cli_args.no_cache {
+        Vec::new()
+    } else {
+        apply_cached_translations(
+            &segments,
+            &segments,
+            CacheContext {
+                store: &store,
+                job_id: &job.id,
+                prompt_version: provider_run.prompt_version,
+                provider: &config.provider,
+                model: &provider_run.model,
+                source_lang: config.source_language.as_deref(),
+                target_lang: &config.target_language,
+                cache_namespace: &cache_namespace,
+            },
+        )?
+    };
     let pending_segments = pending_segments_for_job(&store, &job.id, &segments)?;
     progress.emit(bookforge_core::ProgressEvent::CacheScanFinished {
         hits: translations.len(),
@@ -535,7 +569,7 @@ where
     prepopulate_context_registry(context_registry.as_ref(), &segments, &translations);
     let telemetry = Arc::new(TelemetryLog::new());
     let fresh_translations = run_checkpointed_translation_instrumented(
-        provider_run.provider.clone(),
+        provider.clone(),
         &pending_segments,
         &run_config,
         settings,
@@ -553,6 +587,15 @@ where
         human_stdout_enabled(cli_args.ui),
     )
     .await?;
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(
+            &store,
+            &job.id,
+            &reason,
+            human_stdout_enabled(cli_args.ui),
+        )?;
+        return Ok(());
+    }
     if job_was_stopped(&store, &job.id)? {
         print_stopped_resume_hint(&job.id, human_stdout_enabled(cli_args.ui));
         return Ok(());
@@ -560,7 +603,8 @@ where
     translations.extend(fresh_translations);
 
     finish_translation_pipeline(
-        &provider_run.provider,
+        &provider,
+        &ledger,
         &provider_run.cancel_token,
         cli_args,
         &segments,

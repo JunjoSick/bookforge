@@ -44,8 +44,8 @@ pub use progress::{
     event_timestamp_ms, now_ms,
 };
 pub use run_snapshot::{
-    FallbackRunConfigSnapshot, FinalizeCheckpointSnapshot, ResolvedRunSettingsSnapshot,
-    RunConfigSnapshot,
+    FallbackRunConfigSnapshot, FinalizeCheckpointSnapshot, JobBudgetSnapshot,
+    ResolvedRunSettingsSnapshot, RunConfigSnapshot,
 };
 pub use scheduler::SchedulerConfig;
 pub use script::{ScriptClass, is_space_delimited, script_class, script_counts};

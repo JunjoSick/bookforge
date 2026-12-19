@@ -1343,6 +1343,38 @@ fn dashboard_assets_substitute_placeholders_and_normalize_newlines() {
     );
     assert!(!DASHBOARD_HTML.contains("{{BOOKFORGE_DASHBOARD_CSS}}"));
     assert!(!DASHBOARD_HTML.contains("{{BOOKFORGE_DASHBOARD_JS}}"));
+    assert!(!DASHBOARD_HTML.contains("{{BOOKFORGE_DASHBOARD_VERSION}}"));
+    assert!(!DASHBOARD_HTML.contains("<small>v2</small>"));
+    assert!(
+        DASHBOARD_HTML.contains(&format!(
+            "<small>{}</small>",
+            crate::dashboard_version_label()
+        )),
+        "dashboard brand must show the live build version label"
+    );
+    let options = options::dashboard_options_payload();
+    assert_eq!(options.version, env!("CARGO_PKG_VERSION"));
+    for label in options.languages {
+        let tag = options
+            .language_tags
+            .get(label)
+            .expect("every dashboard language option must publish a canonical BCP 47 tag");
+        assert!(
+            !tag.is_empty() && tag != "und",
+            "dashboard language option '{label}' mapped to invalid/und tag '{tag}'"
+        );
+    }
+    assert_eq!(
+        options
+            .language_tags
+            .get("Chinese (Simplified)")
+            .map(String::as_str),
+        Some("zh-Hans")
+    );
+    assert_eq!(
+        options.language_tags.get("Hebrew").map(String::as_str),
+        Some("he")
+    );
 }
 
 #[test]
@@ -1530,8 +1562,15 @@ fn build_mutation_fixture_for_provider(
         "fixture EPUB (one paragraph per chapter) should yield exactly two chapter segments"
     );
 
+    let namespace = bookforge_core::segment::compute_cache_namespace_v1(
+        settings.segmentation.max_segment_tokens,
+        settings.segmentation.context_tokens,
+        settings.profile.namespace_str(),
+        settings.batch.enabled,
+        "v1",
+    );
     store
-        .insert_segments(&job.id, &segments, "v1", provider, model, "test_ns")
+        .insert_segments(&job.id, &segments, "v1", provider, model, &namespace)
         .expect("segments should insert");
 
     for segment in &segments {
@@ -1592,7 +1631,7 @@ fn build_mutation_fixture_for_provider(
         profile: settings.profile,
         provider_preset: None,
         prompt_version: "v1".to_string(),
-        cache_namespace: "test_ns".to_string(),
+        cache_namespace: namespace,
         book_id: None,
         series_id: None,
         glossary_budget_tokens: 800,
@@ -1613,6 +1652,7 @@ fn build_mutation_fixture_for_provider(
         bilingual_css: None,
         fallback: None,
         finalize: bookforge_core::run_snapshot::FinalizeCheckpointSnapshot::default(),
+        budget: bookforge_core::JobBudgetSnapshot::default(),
         qa_mode: "off".to_string(),
         validate_output: false,
         settings: bookforge_core::ResolvedRunSettingsSnapshot::from_settings(&settings),
@@ -2656,6 +2696,113 @@ async fn dashboard_review_and_mutation_endpoints_end_to_end() {
     );
 }
 
+/// Finding 23: every correction reports the rebuilt EPUB's digest, validation
+/// echoes the digest it checked, and a later correction changes it so the
+/// browser can invalidate a stale validation result. Retry responses carry the
+/// unresolved/queued counts the review UI shows next to "Resume now".
+#[tokio::test]
+async fn corrections_and_validation_report_output_digest_and_retry_counts() {
+    let fixture = build_mutation_fixture();
+    let router = dashboard_router(test_state_with_store(
+        &fixture.session,
+        fixture.store_path.clone(),
+    ));
+    let review = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}/review", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    assert_eq!(review.status(), StatusCode::OK);
+    let review = response_json(review).await;
+    let block_ids = review["segments"]
+        .as_array()
+        .expect("segments array")
+        .iter()
+        .find(|segment| segment["segment_id"] == fixture.segment_a)
+        .expect("segment_a should appear in the review")["blocks"]
+        .as_array()
+        .expect("blocks array")
+        .iter()
+        .map(|block| block["block_id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let translation_uri = format!(
+        "/api/jobs/{}/segments/{}/translation",
+        fixture.job_id, fixture.segment_a
+    );
+    let validate_uri = format!("/api/jobs/{}/validate", fixture.job_id);
+    let correct = |text: &'static str| {
+        json!({
+            "blocks": block_ids
+                .iter()
+                .map(|id| json!({ "block_id": id, "text": text }))
+                .collect::<Vec<_>>(),
+        })
+    };
+
+    let first = post_json(
+        &router,
+        &translation_uri,
+        Some(&fixture.session),
+        correct("First reviewer correction."),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = response_json(first).await;
+    assert!(
+        first["job_status"].is_string(),
+        "existing keys survive: {first}"
+    );
+    let first_digest = first["output_sha256"]
+        .as_str()
+        .expect("correction must report output digest")
+        .to_string();
+    assert_eq!(first_digest.len(), 64);
+    assert_eq!(first["output_exists"], json!(true));
+
+    let validated = post_json(&router, &validate_uri, Some(&fixture.session), json!({})).await;
+    assert_eq!(validated.status(), StatusCode::OK);
+    let validated = response_json(validated).await;
+    assert_eq!(validated["output_sha256"], json!(first_digest));
+    assert!(validated["validated_at_ms"].as_u64().unwrap_or_default() > 0);
+    assert!(validated.get("bookforge_validators").is_some());
+
+    let second = post_json(
+        &router,
+        &translation_uri,
+        Some(&fixture.session),
+        correct("Second, different reviewer correction."),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second = response_json(second).await;
+    let second_digest = second["output_sha256"].as_str().unwrap().to_string();
+    assert_ne!(
+        second_digest, first_digest,
+        "a new correction must change the output digest"
+    );
+
+    let revalidated = post_json(&router, &validate_uri, Some(&fixture.session), json!({})).await;
+    let revalidated = response_json(revalidated).await;
+    assert_eq!(revalidated["output_sha256"], json!(second_digest));
+
+    let retry = post_json(
+        &router,
+        &format!(
+            "/api/jobs/{}/segments/{}/retry",
+            fixture.job_id, fixture.segment_b
+        ),
+        Some(&fixture.session),
+        json!({ "guidance": "More literal." }),
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let retry = response_json(retry).await;
+    assert_eq!(retry["retry_pending"], json!(true));
+    assert_eq!(retry["queued_count"], json!(1));
+    assert!(retry["unresolved"].as_u64().unwrap() >= 1);
+}
+
 // -----------------------------------------------------------------------
 // H-5 / SERVE-1: session-token authentication on every route
 // -----------------------------------------------------------------------
@@ -3435,9 +3582,22 @@ async fn estimate_endpoint_parses_upload_from_a_private_temp_dir_end_to_end() {
     // only ever lived inside the per-request private temp directory.
     assert_eq!(payload["segments"], json!(3), "payload: {payload}");
     assert_eq!(payload["model"], json!("mock-prefix-target"));
-    // 36 under the canonical chars/4-style estimator (was 33 under the
-    // retired 4.5-chars/token dominant-class formula).
-    assert_eq!(payload["input_tokens"], json!(36));
+    // Raw source tokens stay 36 under the canonical estimator, while rendered
+    // input_tokens includes system + user prompt template and batch JSON overhead.
+    assert_eq!(payload["source_tokens"], json!(36));
+    assert!(
+        payload["input_tokens"].as_u64().unwrap() > 36,
+        "rendered input_tokens must exceed source-only 36: {payload}"
+    );
+    assert_eq!(
+        payload["prompt_overhead_tokens"].as_u64().unwrap(),
+        payload["input_tokens"].as_u64().unwrap() - 36
+    );
+    assert!(
+        payload["pricing_updated_at"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
     // Pass-cost planning surcharges: one entry per pass plus a REAL total
     // (primary + surcharges). The mock provider prices everything at $0, so
     // both are exact zeros — but they must be present and coherent.
@@ -3450,6 +3610,153 @@ async fn estimate_endpoint_parses_upload_from_a_private_temp_dir_end_to_end() {
     );
     assert!(passes.values().all(|value| value.as_f64() == Some(0.0)));
     assert_eq!(payload["est_cost_usd_total"], json!(0.0));
+}
+
+#[tokio::test]
+async fn estimate_endpoint_honors_profile_qa_context_and_preserves_unknown_cost() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let upload_dir = tempfile::tempdir().expect("temp dir should be created");
+    let epub = tempfile::tempdir().expect("fixture dir should be created");
+    let epub_path = epub.path().join("long.epub");
+    // Build an EPUB large enough that `balanced` (max_segment_tokens=2500) and
+    // `v1-fast` (max_segment_tokens=12000) produce different segment counts.
+    {
+        use std::io::Write;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+        let mut zip = ZipWriter::new(std::fs::File::create(&epub_path).unwrap());
+        let long_para =
+            "The silver sailboat crossed the quiet harbor beneath evening clouds. ".repeat(260);
+        let chapter = format!(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Long</title></head><body><p>{long_para}</p><p>{long_para}</p></body></html>"#
+        );
+        let entries = [
+            ("mimetype", "application/epub+zip".to_string()),
+            (
+                "META-INF/container.xml",
+                r#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_string(),
+            ),
+            (
+                "content.opf",
+                r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">profile-est</dc:identifier><dc:title>Long Fixture</dc:title><dc:language>en</dc:language></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#.to_string(),
+            ),
+            ("c.xhtml", chapter),
+        ];
+        for (name, contents) in entries {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let bytes = std::fs::read(&epub_path).unwrap();
+
+    let send_estimate = |fields: &[(&str, &str)]| {
+        let bytes = bytes.clone();
+        let fields: Vec<(String, String)> = fields
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let router = dashboard_router(test_state_with_upload_dir(
+            "token-123",
+            upload_dir.path().to_path_buf(),
+        ));
+        async move {
+            let boundary = "B";
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"long.epub\"\r\nContent-Type: application/epub+zip\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(b"\r\n");
+            for (name, value) in &fields {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/estimate")
+                        .header("host", TEST_HOST)
+                        .header("cookie", session_cookie_value("token-123"))
+                        .header("content-type", "multipart/form-data; boundary=B")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let payload = response_json(response).await;
+            (status, payload)
+        }
+    };
+
+    let (status_fast, fast) = send_estimate(&[
+        ("provider", "deepseek"),
+        ("model", "deepseek-v4-flash"),
+        ("target", "Italian"),
+        ("profile", "v1-fast"),
+        ("qa", "off"),
+        ("context_window", "0"),
+    ])
+    .await;
+    assert_eq!(status_fast, StatusCode::OK, "fast: {fast}");
+    assert_eq!(fast["profile"], json!("v1_fast"));
+    assert_eq!(fast["qa"], json!("off"));
+    assert!(
+        fast["est_cost_usd_passes"].get("qa review").is_none(),
+        "qa=off must not include a qa review surcharge: {fast}"
+    );
+
+    let (status_bal, bal) = send_estimate(&[
+        ("provider", "deepseek"),
+        ("model", "deepseek-v4-flash"),
+        ("target", "Italian"),
+        ("profile", "balanced"),
+        ("qa", "suspicious"),
+        ("context_window", "3"),
+    ])
+    .await;
+    assert_eq!(status_bal, StatusCode::OK, "bal: {bal}");
+    assert_eq!(bal["profile"], json!("balanced"));
+    assert_eq!(bal["qa"], json!("suspicious"));
+    assert_eq!(bal["context_window"], json!(3));
+    assert!(
+        bal["segments"].as_u64().unwrap() > fast["segments"].as_u64().unwrap(),
+        "balanced profile must split long chapter into more segments than v1-fast: bal={bal}, fast={fast}"
+    );
+    assert!(
+        bal["input_tokens"].as_u64().unwrap() > fast["input_tokens"].as_u64().unwrap(),
+        "balanced + context_window=3 must increase rendered input tokens over v1-fast + ctx 0"
+    );
+    assert!(
+        bal["est_cost_usd_passes"].get("qa review").is_some(),
+        "qa=suspicious must include qa review surcharge"
+    );
+
+    // Unpriced custom model preserves cost as null/unknown rather than $0.
+    let (status_unpriced, unpriced) = send_estimate(&[
+        ("provider", "openai-compatible"),
+        ("model", "my-custom-unpriced"),
+        ("target", "Italian"),
+        ("profile", "balanced"),
+        ("qa", "suspicious"),
+    ])
+    .await;
+    assert_eq!(status_unpriced, StatusCode::OK, "unpriced: {unpriced}");
+    assert_eq!(unpriced["cost_usd"], serde_json::Value::Null);
+    assert_eq!(unpriced["cost_usd_primary"], serde_json::Value::Null);
+    assert_eq!(unpriced["est_cost_usd_total"], serde_json::Value::Null);
+    assert_eq!(unpriced["cost_usd_range"], serde_json::Value::Null);
 }
 
 // -----------------------------------------------------------------------
@@ -4915,4 +5222,749 @@ async fn retry_failed_spawn_failure_releases_claim_and_launch_slot() {
         before,
         "the pre-retry process.json must survive a failed spawn byte-for-byte"
     );
+}
+
+#[tokio::test]
+async fn job_epub_download_serves_authenticated_epub_and_enforces_safety() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store_path = temp.path().join("jobs.sqlite");
+    let input_path = temp.path().join("1765999999000-4-my-novel.epub");
+    let output_path = temp.path().join("1765999999000-4-my-novel.Italian.epub");
+    build_fixture_epub(&input_path);
+    build_fixture_epub(&output_path);
+    let expected_bytes = std::fs::read(&output_path).unwrap();
+
+    let store = JobStore::open(&store_path).unwrap();
+    let job = store
+        .create_job(bookforge_store::CreateJob {
+            input: &input_path,
+            output: &output_path,
+            source_lang: Some("English"),
+            target_lang: "Italian",
+            provider: "mock",
+            model: "mock-prefix-target",
+            base_url: None,
+            api_key_env: None,
+            book_id: None,
+            series_id: None,
+        })
+        .unwrap();
+    store.mark_job_succeeded(&job.id).unwrap();
+
+    let mut state = test_state_with_upload_dir("token-123", temp.path().to_path_buf());
+    state.store_path = store_path.clone();
+
+    // 1. Unauthenticated request must be rejected.
+    let unauth = dashboard_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/jobs/{}/epub", job.id))
+                .header("host", TEST_HOST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Authenticated download returns exact EPUB bytes + readable attachment name.
+    let ok = dashboard_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/jobs/{}/epub", job.id))
+                .header("host", TEST_HOST)
+                .header("cookie", session_cookie_value("token-123"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(
+        ok.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/epub+zip")
+    );
+    assert_eq!(
+        ok.headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"my-novel.Italian.epub\"")
+    );
+    assert_eq!(
+        ok.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body_bytes = axum::body::to_bytes(ok.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(body_bytes.as_ref(), expected_bytes.as_slice());
+
+    // 3. Job detail & validation report expose download metadata + output digest.
+    let detail_resp = dashboard_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/jobs/{}", job.id))
+                .header("host", TEST_HOST)
+                .header("cookie", session_cookie_value("token-123"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail = response_json(detail_resp).await;
+    assert_eq!(detail["output_exists"], json!(true));
+    assert_eq!(detail["output_is_draft"], json!(false));
+    assert_eq!(detail["download_filename"], json!("my-novel.Italian.epub"));
+    assert_eq!(
+        detail["download_url"],
+        json!(format!("/api/jobs/{}/epub", job.id))
+    );
+    let digest = detail["output_sha256"]
+        .as_str()
+        .expect("output_sha256 must be populated")
+        .to_string();
+    assert_eq!(digest.len(), 64);
+
+    // 4. Draft status labels the download as `.draft.epub`.
+    store.mark_job_needs_review(&job.id).unwrap();
+    let draft_resp = dashboard_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/jobs/{}/epub", job.id))
+                .header("host", TEST_HOST)
+                .header("cookie", session_cookie_value("token-123"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(draft_resp.status(), StatusCode::OK);
+    assert_eq!(
+        draft_resp
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"my-novel.Italian.draft.epub\"")
+    );
+
+    // 5. Symlink output path is refused.
+    #[cfg(unix)]
+    {
+        let target = temp.path().join("other.epub");
+        build_fixture_epub(&target);
+        std::fs::remove_file(&output_path).unwrap();
+        std::os::unix::fs::symlink(&target, &output_path).unwrap();
+        let sym = dashboard_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/jobs/{}/epub", job.id))
+                    .header("host", TEST_HOST)
+                    .header("cookie", session_cookie_value("token-123"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sym.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 6. Startup exit classifier treats exit 3 as completed-with-failures, not launch error.
+    let exit_status = |code: i32| -> std::process::ExitStatus {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", &format!("exit /b {code}")])
+                .status()
+                .expect("cmd exit probe should run")
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .status()
+                .expect("sh exit probe should run")
+        }
+    };
+    let exit_0 = exit_status(0);
+    let exit_3 = exit_status(3);
+    let exit_1 = exit_status(1);
+    assert_eq!(
+        translation::classify_startup_exit(None),
+        translation::StartupExitOutcome::StillRunning
+    );
+    assert_eq!(
+        translation::classify_startup_exit(Some(exit_0)),
+        translation::StartupExitOutcome::Succeeded
+    );
+    assert_eq!(
+        translation::classify_startup_exit(Some(exit_3)),
+        translation::StartupExitOutcome::CompletedWithFailures
+    );
+    assert_eq!(
+        translation::classify_startup_exit(Some(exit_1)),
+        translation::StartupExitOutcome::Failed(exit_1)
+    );
+    assert_eq!(
+        translation::lookup_registered_job_id(&store_path, &input_path).await,
+        Some(job.id)
+    );
+}
+
+#[tokio::test]
+async fn translate_and_estimate_reject_invalid_preflight_settings_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let epub_path = temp.path().join("book.epub");
+    build_fixture_epub(&epub_path);
+    let epub_bytes = std::fs::read(&epub_path).unwrap();
+    let state = test_state_with_upload_dir("token-123", temp.path().join("uploads"));
+    let router = dashboard_router(state);
+
+    let send_multipart = |uri: &'static str, fields: &[(&str, &str)]| {
+        let boundary = "----bf-preflight-test";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"book.epub\"\r\nContent-Type: application/epub+zip\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&epub_bytes);
+        body.extend_from_slice(b"\r\n");
+        for (k, v) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let router = router.clone();
+        async move {
+            use axum::{body::Body, http::Request};
+            use tower::ServiceExt;
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("host", TEST_HOST)
+                        .header("cookie", session_cookie_value("token-123"))
+                        .header(
+                            "content-type",
+                            format!("multipart/form-data; boundary={boundary}"),
+                        )
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    for bad_case in [
+        vec![("target", "   "), ("provider", "mock")],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("concurrency", "0"),
+        ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("concurrency", "999"),
+        ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("profile", "unknown"),
+        ],
+        vec![("target", "Italian"), ("provider", "mock"), ("qa", "bogus")],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("context_window", "99"),
+        ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("double_check", "bogus"),
+        ],
+    ] {
+        let resp = send_multipart("/api/translate", &bad_case).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for /api/translate {bad_case:?}"
+        );
+    }
+
+    // Uploads directory must not even have been populated on rejected preflight.
+    assert!(!temp.path().join("uploads").exists());
+
+    // /api/estimate also rejects explicitly blank target and out-of-range context_window.
+    for bad_est in [
+        vec![("target", "   "), ("provider", "mock")],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("context_window", "99"),
+        ],
+    ] {
+        let resp = send_multipart("/api/estimate", &bad_est).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for /api/estimate {bad_est:?}"
+        );
+    }
+}
+
+/// Finding 32 parity test: a stopped job must produce identical workflow
+/// decisions across CLI helpers and dashboard HTTP endpoints:
+/// - manual corrections stay durable drafts without publishing a partial EPUB
+///   or flipping status out of `stopped`
+/// - runtime reconfigure is allowed on both CLI and dashboard
+/// - bulk and single-segment retries are allowed and preserve `stopped`
+/// - resume launches cleanly without requiring `--force`
+#[tokio::test]
+async fn stopped_job_workflow_parity_across_cli_and_dashboard() {
+    use crate::commands::workflow::{self, JobAction, TransitionDecision};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = build_mutation_fixture();
+    clean_runtime_files(&fixture.job_id);
+    {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        store
+            .mark_segment_failed(&fixture.job_id, &fixture.segment_b, "transient error")
+            .expect("segment_b marked failed");
+        store
+            .mark_job_stopped(&fixture.job_id)
+            .expect("job marked stopped");
+    }
+    assert!(
+        !fixture.output_path.exists(),
+        "stopped fixture begins without a published EPUB"
+    );
+
+    let launches = Arc::new(AtomicUsize::new(0));
+    let mut state = test_state_with_store(&fixture.session, fixture.store_path.clone());
+    state.resume_launches = Some(launches.clone());
+    let router = dashboard_router(state);
+
+    // 1. Read-only preflight succeeds without mutating status.
+    {
+        let ro = JobStore::open_read_only(&fixture.store_path).expect("read-only store opens");
+        let preflight = workflow::preflight_saved_job_readonly(&ro, &fixture.job_id)
+            .expect("read-only preflight passes on stopped job");
+        assert_eq!(preflight.job.status, "stopped");
+    }
+
+    // 2. Runtime reconfigure is allowed on both CLI transition table and dashboard API.
+    assert_eq!(
+        workflow::evaluate_transition(
+            &fixture.job_id,
+            &bookforge_store::JobStatus::Stopped,
+            JobAction::RuntimeReconfigure
+        ),
+        TransitionDecision::Allow
+    );
+    let reconf_uri = format!("/api/jobs/{}/reconfigure", fixture.job_id);
+    let reconf_view =
+        response_json(get_route_with_token(&router, &reconf_uri, Some(&fixture.session)).await)
+            .await;
+    assert_eq!(reconf_view["editable"], json!(true));
+    let reconf_post = post_json(
+        &router,
+        &reconf_uri,
+        Some(&fixture.session),
+        json!({ "concurrency": 2 }),
+    )
+    .await;
+    assert_eq!(reconf_post.status(), StatusCode::OK);
+
+    // 3. Manual correction on CLI (`correct_job_segment`) AND dashboard
+    //    (`POST /segments/{id}/translation`) both save a durable draft without
+    //    publishing a partial EPUB or leaving `stopped`.
+    let seg_a_blocks = {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        let preflight = workflow::preflight_saved_job_readonly(&store, &fixture.job_id).unwrap();
+        let seg = preflight
+            .segments
+            .iter()
+            .find(|s| s.id.0 == fixture.segment_a)
+            .expect("segment_a exists");
+        seg.source
+            .blocks
+            .iter()
+            .map(|b| b.block_id.0.clone())
+            .collect::<Vec<_>>()
+    };
+    {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        let cli_outcome = crate::commands::correct::correct_job_segment(
+            &store,
+            &fixture.job_id,
+            &fixture.segment_a,
+            crate::commands::correct::CorrectionPayload::Blocks(
+                seg_a_blocks
+                    .iter()
+                    .map(|id| crate::commands::correct::CorrectionBlock {
+                        block_id: id.clone(),
+                        text: "CLI stopped draft edit.".to_string(),
+                    })
+                    .collect(),
+            ),
+        )
+        .expect("CLI correction saves draft on stopped job");
+        assert!(!cli_outcome.published);
+        assert_eq!(cli_outcome.job_status, "stopped");
+    }
+    assert!(
+        !fixture.output_path.exists(),
+        "CLI draft correction on stopped job must not publish a partial EPUB"
+    );
+
+    let dash_corr = post_json(
+        &router,
+        &format!(
+            "/api/jobs/{}/segments/{}/translation",
+            fixture.job_id, fixture.segment_a
+        ),
+        Some(&fixture.session),
+        json!({
+            "blocks": seg_a_blocks.iter().map(|id| json!({
+                "block_id": id,
+                "text": "Dashboard stopped draft edit."
+            })).collect::<Vec<_>>()
+        }),
+    )
+    .await;
+    assert_eq!(dash_corr.status(), StatusCode::OK);
+    let dash_corr = response_json(dash_corr).await;
+    assert_eq!(dash_corr["published"], json!(false));
+    assert_eq!(dash_corr["job_status"], json!("stopped"));
+    assert!(
+        !fixture.output_path.exists(),
+        "dashboard draft correction on stopped job must not publish a partial EPUB"
+    );
+
+    // 4. Bulk retry (`POST /api/jobs/{id}/retry`) succeeds and keeps `stopped`.
+    let bulk_retry = post_json(
+        &router,
+        &format!("/api/jobs/{}/retry", fixture.job_id),
+        Some(&fixture.session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(bulk_retry.status(), StatusCode::OK);
+    let bulk_retry = response_json(bulk_retry).await;
+    assert_eq!(bulk_retry["retried"], json!(1));
+    assert_eq!(bulk_retry["job_status"], json!("stopped"));
+
+    // 5. Resume spawns a worker without `--force`.
+    let resume = post_json(
+        &router,
+        &format!("/api/jobs/{}/resume", fixture.job_id),
+        Some(&fixture.session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resume.status(), StatusCode::OK);
+    let resume = response_json(resume).await;
+    assert_eq!(resume["mode"], json!("spawned"));
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+    clean_runtime_files(&fixture.job_id);
+}
+
+/// Finding 32 parity test: active (`running` and `paused`) jobs must reject
+/// manual corrections and both bulk + per-segment retries identically across
+/// CLI and dashboard without mutating stored segments or job status.
+#[tokio::test]
+async fn active_jobs_reject_correction_and_retry_identically_across_cli_and_dashboard() {
+    use crate::commands::workflow::{self, JobAction, TransitionDecision};
+
+    for (status_label, status_enum) in [
+        ("running", bookforge_store::JobStatus::Running),
+        ("paused", bookforge_store::JobStatus::Paused),
+    ] {
+        let fixture = build_mutation_fixture();
+        clean_runtime_files(&fixture.job_id);
+        let seg_a_block_ids = {
+            let store = JobStore::open(&fixture.store_path).expect("store reopens");
+            store
+                .mark_segment_failed(&fixture.job_id, &fixture.segment_b, "active failure")
+                .expect("segment_b marked failed");
+            if status_enum == bookforge_store::JobStatus::Paused {
+                store.mark_job_paused(&fixture.job_id).unwrap();
+            } else {
+                store.mark_job_running_for_resume(&fixture.job_id).unwrap();
+            }
+            let preflight =
+                workflow::preflight_saved_job_readonly(&store, &fixture.job_id).unwrap();
+            preflight
+                .segments
+                .iter()
+                .find(|s| s.id.0 == fixture.segment_a)
+                .unwrap()
+                .source
+                .blocks
+                .iter()
+                .map(|b| b.block_id.0.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let router = dashboard_router(test_state_with_store(
+            &fixture.session,
+            fixture.store_path.clone(),
+        ));
+
+        // Transition table denies both correction and retry.
+        assert!(matches!(
+            workflow::evaluate_transition(
+                &fixture.job_id,
+                &status_enum,
+                JobAction::ManualCorrection
+            ),
+            TransitionDecision::Deny(_)
+        ));
+        assert!(matches!(
+            workflow::evaluate_transition(&fixture.job_id, &status_enum, JobAction::QueueRetry),
+            TransitionDecision::Deny(_)
+        ));
+
+        // CLI correction rejects.
+        {
+            let store = JobStore::open(&fixture.store_path).expect("store reopens");
+            let err = crate::commands::correct::correct_job_segment(
+                &store,
+                &fixture.job_id,
+                &fixture.segment_a,
+                crate::commands::correct::CorrectionPayload::Blocks(
+                    seg_a_block_ids
+                        .iter()
+                        .map(|id| crate::commands::correct::CorrectionBlock {
+                            block_id: id.clone(),
+                            text: "Blocked".to_string(),
+                        })
+                        .collect(),
+                ),
+            )
+            .expect_err("CLI correction must reject active job");
+            assert!(
+                err.to_string()
+                    .contains("stop it before applying a manual correction"),
+                "unexpected CLI error for {status_label}: {err}"
+            );
+        }
+
+        // Dashboard correction rejects with the exact same policy reason.
+        let dash_corr = post_json(
+            &router,
+            &format!(
+                "/api/jobs/{}/segments/{}/translation",
+                fixture.job_id, fixture.segment_a
+            ),
+            Some(&fixture.session),
+            json!({
+                "blocks": seg_a_block_ids
+                    .iter()
+                    .map(|id| json!({ "block_id": id, "text": "Blocked" }))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .await;
+        assert_eq!(dash_corr.status(), StatusCode::BAD_REQUEST);
+        let dash_corr = response_json(dash_corr).await;
+        assert!(
+            dash_corr["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stop it before applying a manual correction"),
+            "unexpected dashboard correction error for {status_label}: {dash_corr}"
+        );
+
+        // Dashboard bulk retry rejects without mutating segment_b or job status.
+        let bulk_retry = post_json(
+            &router,
+            &format!("/api/jobs/{}/retry", fixture.job_id),
+            Some(&fixture.session),
+            json!({}),
+        )
+        .await;
+        assert_eq!(bulk_retry.status(), StatusCode::BAD_REQUEST);
+        let bulk_retry = response_json(bulk_retry).await;
+        assert!(
+            bulk_retry["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stop it before requesting a retry"),
+            "unexpected bulk retry error for {status_label}: {bulk_retry}"
+        );
+
+        // Dashboard per-segment retry rejects with the same policy reason.
+        let seg_retry = post_json(
+            &router,
+            &format!(
+                "/api/jobs/{}/segments/{}/retry",
+                fixture.job_id, fixture.segment_b
+            ),
+            Some(&fixture.session),
+            json!({ "guidance": "try again" }),
+        )
+        .await;
+        assert_eq!(seg_retry.status(), StatusCode::BAD_REQUEST);
+        let seg_retry = response_json(seg_retry).await;
+        assert!(
+            seg_retry["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stop it before requesting a retry"),
+            "unexpected segment retry error for {status_label}: {seg_retry}"
+        );
+
+        // Store remains completely unchanged.
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        assert_eq!(
+            store.get_job(&fixture.job_id).unwrap().unwrap().status,
+            status_label
+        );
+        let seg_b = store
+            .segment_records(&fixture.job_id)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == fixture.segment_b)
+            .unwrap();
+        assert_eq!(seg_b.status, "failed");
+        assert_eq!(seg_b.error.as_deref(), Some("active failure"));
+    }
+}
+
+/// Finding 32 parity test: an incompatible snapshot (mismatched cache namespace)
+/// must be refused read-only across dashboard review, correction, bulk retry,
+/// and per-segment retry — matching CLI `resume --check`, `resume`, `retry`,
+/// `correct`, and `review` with zero mutations.
+#[tokio::test]
+async fn incompatible_snapshot_rejected_without_mutation_across_dashboard_and_cli() {
+    let fixture = build_mutation_fixture();
+    clean_runtime_files(&fixture.job_id);
+    let seg_a_block_id = {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        let preflight =
+            crate::commands::workflow::preflight_saved_job_readonly(&store, &fixture.job_id)
+                .unwrap();
+        let block_id = preflight
+            .segments
+            .iter()
+            .find(|s| s.id.0 == fixture.segment_a)
+            .unwrap()
+            .source
+            .blocks[0]
+            .block_id
+            .0
+            .clone();
+        let mut snapshot = store
+            .load_job_config_snapshot(&fixture.job_id)
+            .unwrap()
+            .unwrap();
+        snapshot.cache_namespace = "incompatible-old-build".to_owned();
+        store
+            .update_job_config_snapshot(&fixture.job_id, &snapshot)
+            .unwrap();
+        store
+            .mark_segment_failed(&fixture.job_id, &fixture.segment_b, "keep diagnostic")
+            .unwrap();
+        store.mark_job_stopped(&fixture.job_id).unwrap();
+        block_id
+    };
+
+    let router = dashboard_router(test_state_with_store(
+        &fixture.session,
+        fixture.store_path.clone(),
+    ));
+
+    // CLI read-only preflight rejects.
+    {
+        let ro = JobStore::open_read_only(&fixture.store_path).unwrap();
+        let err = crate::commands::workflow::preflight_saved_job_readonly(&ro, &fixture.job_id)
+            .err()
+            .expect("read-only preflight must fail on mismatched namespace");
+        assert!(err.to_string().contains("cache namespace mismatch"));
+    }
+
+    // Dashboard review rejects.
+    let review = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}/review", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    assert_eq!(review.status(), StatusCode::NOT_FOUND);
+    let review = response_json(review).await;
+    assert!(
+        review["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cache namespace mismatch")
+    );
+
+    // Dashboard correction, bulk retry, and per-segment retry all reject with 400.
+    for (uri, body) in [
+        (
+            format!(
+                "/api/jobs/{}/segments/{}/translation",
+                fixture.job_id, fixture.segment_a
+            ),
+            json!({ "blocks": [{ "block_id": seg_a_block_id, "text": "Changed" }] }),
+        ),
+        (format!("/api/jobs/{}/retry", fixture.job_id), json!({})),
+        (
+            format!(
+                "/api/jobs/{}/segments/{}/retry",
+                fixture.job_id, fixture.segment_b
+            ),
+            json!({ "guidance": "retry" }),
+        ),
+    ] {
+        let resp = post_json(&router, &uri, Some(&fixture.session), body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        let payload = response_json(resp).await;
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cache namespace mismatch"),
+            "uri={uri} payload={payload}"
+        );
+    }
+
+    // Verify zero database mutation happened across all 4 rejected requests.
+    let store = JobStore::open(&fixture.store_path).unwrap();
+    assert_eq!(
+        store.get_job(&fixture.job_id).unwrap().unwrap().status,
+        "stopped"
+    );
+    let seg_b = store
+        .segment_records(&fixture.job_id)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == fixture.segment_b)
+        .unwrap();
+    assert_eq!(seg_b.status, "failed");
+    assert_eq!(seg_b.error.as_deref(), Some("keep diagnostic"));
 }

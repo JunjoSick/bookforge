@@ -456,6 +456,7 @@ async fn fallback_pass_honors_stop_control_file() {
         &run_config,
         Some(&mut control),
         Arc::new(NullProgressSink),
+        None,
         false,
     )
     .await
@@ -1333,6 +1334,11 @@ fn translate_args_with_preset(
         model_context_tokens: None,
         max_output_tokens: None,
         batch_max_output_tokens: None,
+        max_job_requests: None,
+        max_job_tokens: None,
+        max_job_cost_usd: None,
+        no_cache: false,
+        model_revision: None,
         json_mode: bookforge_core::JsonMode::Auto,
         ui: crate::progress::UiMode::Quiet,
         progress_jsonl: None,

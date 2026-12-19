@@ -13,8 +13,8 @@ use bookforge_core::finding::findings_from_legacy_error_text;
 use bookforge_core::segment::{SEGMENT_UNIT_NAME, Segment};
 use bookforge_llm::{QaIssue, QaSegmentReview};
 use bookforge_store::{
-    JobRecord, JobStore, JobSummary, QaFinding, QaFindingCount, QaFindingSeverity, SegmentRecord,
-    StoredQaFinding, aggregate_findings,
+    JobAttemptLedgerSummary, JobRecord, JobStore, JobSummary, QaFinding, QaFindingCount,
+    QaFindingSeverity, SegmentRecord, StoredQaFinding, aggregate_findings,
 };
 use serde::Serialize;
 
@@ -77,6 +77,8 @@ pub(crate) struct ReportInput<'a> {
     /// recorded at checkpoint time.
     pub qa_findings: Vec<StoredQaFinding>,
     pub performance: Option<RunPerformanceSummary>,
+    pub attempt_ledger: Option<JobAttemptLedgerSummary>,
+    pub rebuild_coverage: Option<bookforge_epub::RebuildCoverageReport>,
     pub output: &'a Path,
     /// Count of segments whose stored translation carries a human
     /// (manual-correction) origin. Additive counterpart to the other
@@ -113,6 +115,126 @@ struct QaReport {
     qa_warnings: Vec<QaWarning>,
     finding_breakdown: Vec<QaFindingBreakdownEntry>,
     performance: Option<RunPerformanceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_ledger: Option<AttemptLedgerReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_coverage: Option<BlockCoverageReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SectionBlockCoverageReport {
+    section_id: String,
+    href: String,
+    applied_blocks: usize,
+    skipped_blocks: usize,
+    excluded_blocks: usize,
+    untranslated_blocks: usize,
+    unresolved_segments: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BlockCoverageReport {
+    total_blocks: usize,
+    applied_blocks: usize,
+    skipped_blocks: usize,
+    excluded_blocks: usize,
+    untranslated_blocks: usize,
+    unresolved_segments: usize,
+    sections: Vec<SectionBlockCoverageReport>,
+    skipped_details: Vec<bookforge_epub::RebuildBlockOutcome>,
+}
+
+fn build_block_coverage_report(
+    coverage: bookforge_epub::RebuildCoverageReport,
+    segments: &[Segment],
+    records: &[SegmentRecord],
+) -> BlockCoverageReport {
+    let unresolved_seg_ids: HashSet<&str> = records
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.status.as_str(),
+                "failed" | "needs_review" | "retry_pending"
+            )
+        })
+        .map(|r| r.id.as_str())
+        .collect();
+    let mut unresolved_by_section: BTreeMap<&str, usize> = BTreeMap::new();
+    for segment in segments {
+        if unresolved_seg_ids.contains(segment.id.0.as_str()) {
+            *unresolved_by_section
+                .entry(segment.section_id.0.as_str())
+                .or_insert(0) += 1;
+        }
+    }
+    let sections = coverage
+        .sections
+        .into_iter()
+        .map(|section| {
+            let unresolved_segments = unresolved_by_section
+                .get(section.section_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            SectionBlockCoverageReport {
+                section_id: section.section_id,
+                href: section.href,
+                applied_blocks: section.applied_blocks,
+                skipped_blocks: section.skipped_blocks,
+                excluded_blocks: section.excluded_blocks,
+                untranslated_blocks: section.untranslated_blocks,
+                unresolved_segments,
+            }
+        })
+        .collect();
+    BlockCoverageReport {
+        total_blocks: coverage.total_blocks,
+        applied_blocks: coverage.applied_blocks,
+        skipped_blocks: coverage.skipped_blocks,
+        excluded_blocks: coverage.excluded_blocks,
+        untranslated_blocks: coverage.untranslated_blocks,
+        unresolved_segments: unresolved_seg_ids.len(),
+        sections,
+        skipped_details: coverage.skipped_details,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AttemptLedgerReport {
+    actual_sends: usize,
+    completed_calls: usize,
+    failed_calls: usize,
+    partial_calls: usize,
+    cancelled_calls: usize,
+    in_flight_or_unknown_calls: usize,
+    rate_limited_calls: usize,
+    unknown_usage_calls: usize,
+    unknown_billing_calls: usize,
+    input_tokens: u64,
+    input_cached_tokens: u64,
+    output_tokens: u64,
+    known_cost_usd: Option<f64>,
+    has_unknown_billing: bool,
+}
+
+impl From<JobAttemptLedgerSummary> for AttemptLedgerReport {
+    fn from(summary: JobAttemptLedgerSummary) -> Self {
+        Self {
+            actual_sends: summary.actual_sends,
+            completed_calls: summary.completed_calls,
+            failed_calls: summary.failed_calls,
+            partial_calls: summary.partial_calls,
+            cancelled_calls: summary.cancelled_calls,
+            in_flight_or_unknown_calls: summary.in_flight_or_unknown_calls,
+            rate_limited_calls: summary.rate_limited_calls,
+            unknown_usage_calls: summary.unknown_usage_calls,
+            unknown_billing_calls: summary.unpriced_or_incomplete_calls,
+            input_tokens: summary.input_tokens,
+            input_cached_tokens: summary.input_cached_tokens,
+            output_tokens: summary.output_tokens,
+            known_cost_usd: summary.known_cost_usd,
+            has_unknown_billing: summary.has_unpriced_or_incomplete_calls,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,8 +303,14 @@ impl CollapsedQaIssue {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn write_report(input: ReportInput<'_>) -> Result<ReportFiles> {
-    let files = report_paths(input.output);
+    let output = input.output;
+    write_report_at(input, output)
+}
+
+pub(crate) fn write_report_at(input: ReportInput<'_>, destination: &Path) -> Result<ReportFiles> {
+    let files = report_paths(destination);
     let report = QaReport {
         job_id: input.job.id.clone(),
         status: input.summary.status.clone(),
@@ -219,13 +347,17 @@ pub(crate) fn write_report(input: ReportInput<'_>) -> Result<ReportFiles> {
         qa_warnings: qa_warnings(&input),
         finding_breakdown: finding_breakdown(input.segment_records, &input.qa_findings),
         performance: input.performance.clone(),
+        attempt_ledger: input.attempt_ledger.map(AttemptLedgerReport::from),
+        block_coverage: input
+            .rebuild_coverage
+            .map(|cov| build_block_coverage_report(cov, input.segments, input.segment_records)),
     };
 
     if let Some(parent) = files.json.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&files.json, serde_json::to_string_pretty(&report)?)?;
-    fs::write(&files.markdown, render_markdown(&report))?;
+    crate::commands::output::write_atomic(&files.json, &serde_json::to_vec_pretty(&report)?)?;
+    crate::commands::output::write_atomic(&files.markdown, render_markdown(&report).as_bytes())?;
     Ok(files)
 }
 
@@ -327,6 +459,20 @@ fn finding_severity(value: &str) -> QaFindingSeverity {
 fn qa_warnings(input: &ReportInput<'_>) -> Vec<QaWarning> {
     let mut warnings = Vec::new();
     let mut seen = BTreeSet::<(String, &'static str)>::new();
+
+    if let Some(coverage) = &input.rebuild_coverage {
+        for skipped in &coverage.skipped_details {
+            warnings.push(QaWarning {
+                severity: "warning",
+                kind: "skipped_inline_patch",
+                segment_id: None,
+                message: format!(
+                    "block '{}' in {} ({}) kept source text: {}",
+                    skipped.block_id, skipped.href, skipped.section_id, skipped.reason
+                ),
+            });
+        }
+    }
 
     for record in input.segment_records {
         match record.status.as_str() {
@@ -888,6 +1034,96 @@ fn render_markdown(report: &QaReport) -> String {
         output.push_str("Performance data unavailable: no event log was available.\n");
     }
 
+    if let Some(ledger) = &report.attempt_ledger {
+        output.push_str("\n## Attempt Ledger (lifetime wire sends)\n\n");
+        output.push_str(&format!("- Actual wire sends: {}\n", ledger.actual_sends));
+        output.push_str(&format!(
+            "- Completed/failed/partial/cancelled/in-flight-or-unknown calls: {}/{}/{}/{}/{}\n",
+            ledger.completed_calls,
+            ledger.failed_calls,
+            ledger.partial_calls,
+            ledger.cancelled_calls,
+            ledger.in_flight_or_unknown_calls
+        ));
+        output.push_str(&format!(
+            "- Rate-limited (429) sends: {}\n",
+            ledger.rate_limited_calls
+        ));
+        output.push_str(&format!(
+            "- Ledger input/cached/output tokens: {}/{}/{}\n",
+            ledger.input_tokens, ledger.input_cached_tokens, ledger.output_tokens
+        ));
+        match (ledger.known_cost_usd, ledger.has_unknown_billing) {
+            (Some(cost), false) => {
+                output.push_str(&format!("- Ledger known cost: ${cost:.6}\n"));
+            }
+            (Some(cost), true) => {
+                output.push_str(&format!(
+                    "- Ledger known cost: ${cost:.6} (incomplete: {} call(s) with unknown billing)\n",
+                    ledger.unknown_billing_calls
+                ));
+            }
+            (None, true) => {
+                output.push_str(&format!(
+                    "- Ledger known cost: unknown ({} call(s) with unknown billing)\n",
+                    ledger.unknown_billing_calls
+                ));
+            }
+            (None, false) => {
+                output.push_str("- Ledger known cost: not applicable (0 billed sends)\n");
+            }
+        }
+        if ledger.unknown_usage_calls > 0 {
+            output.push_str(&format!(
+                "- Calls with unknown token usage: {}\n",
+                ledger.unknown_usage_calls
+            ));
+        }
+    }
+
+    if let Some(cov) = &report.block_coverage {
+        output.push_str("\n## Block Coverage\n\n");
+        output.push_str(&format!(
+            "- Applied/skipped/excluded/untranslated blocks: {}/{}/{}/{} (total {})\n",
+            cov.applied_blocks,
+            cov.skipped_blocks,
+            cov.excluded_blocks,
+            cov.untranslated_blocks,
+            cov.total_blocks
+        ));
+        let incomplete_sections: Vec<_> = cov
+            .sections
+            .iter()
+            .filter(|s| {
+                s.skipped_blocks > 0 || s.untranslated_blocks > 0 || s.unresolved_segments > 0
+            })
+            .collect();
+        if !incomplete_sections.is_empty() {
+            output.push_str("- Locations with skipped, untranslated, or unresolved blocks:\n");
+            for s in incomplete_sections {
+                output.push_str(&format!(
+                    "  - `{}` (`{}`): applied={}, skipped={}, excluded={}, untranslated={}, unresolved_segments={}\n",
+                    s.href,
+                    s.section_id,
+                    s.applied_blocks,
+                    s.skipped_blocks,
+                    s.excluded_blocks,
+                    s.untranslated_blocks,
+                    s.unresolved_segments
+                ));
+            }
+        }
+        if !cov.skipped_details.is_empty() {
+            output.push_str("- Skipped inline patches:\n");
+            for item in &cov.skipped_details {
+                output.push_str(&format!(
+                    "  - `{}` in `{}`: {}\n",
+                    item.block_id, item.href, item.reason
+                ));
+            }
+        }
+    }
+
     output
 }
 
@@ -1211,6 +1447,8 @@ mod tests {
             qa_reviews: &reviews,
             qa_findings: Vec::new(),
             performance: None,
+            attempt_ledger: None,
+            rebuild_coverage: None,
             output: &output,
             corrected_segments: 0,
         })
@@ -1307,5 +1545,112 @@ mod tests {
             .expect("missing number should be reported");
 
         assert!(message.contains("-63.5"));
+    }
+
+    #[test]
+    fn write_report_includes_block_coverage_by_location_and_skipped_patch_warning() {
+        let job = JobRecord {
+            id: "job_cov".to_string(),
+            input_path: PathBuf::from("in.epub"),
+            input_snapshot_path: None,
+            input_sha256: None,
+            output_path: PathBuf::from("out.epub"),
+            input_hash: "hash".to_string(),
+            source_lang: Some("English".to_string()),
+            target_lang: "Italian".to_string(),
+            provider: "mock".to_string(),
+            model: "mock-identity".to_string(),
+            base_url: None,
+            api_key_env: None,
+            book_id: None,
+            series_id: None,
+            status: "needs_review".to_string(),
+            events_path: None,
+            report_json_path: None,
+            report_markdown_path: None,
+        };
+        let summary = JobSummary {
+            id: "job_cov".to_string(),
+            status: "needs_review".to_string(),
+            total_segments: 2,
+            succeeded: 1,
+            failed: 0,
+            needs_review: 1,
+            retry_pending: 0,
+            cached: 0,
+            retried: 0,
+            input_tokens: 10,
+            input_cached_tokens: 0,
+            output_tokens: 10,
+        };
+        let coverage = bookforge_epub::RebuildCoverageReport {
+            total_blocks: 4,
+            applied_blocks: 1,
+            skipped_blocks: 1,
+            excluded_blocks: 1,
+            untranslated_blocks: 1,
+            sections: vec![bookforge_epub::SectionRebuildCoverage {
+                section_id: "sec_000001".to_string(),
+                href: "chapter1.xhtml".to_string(),
+                applied_blocks: 1,
+                skipped_blocks: 1,
+                excluded_blocks: 1,
+                untranslated_blocks: 1,
+            }],
+            skipped_details: vec![bookforge_epub::RebuildBlockOutcome {
+                block_id: "b_000002".to_string(),
+                section_id: "sec_000001".to_string(),
+                href: "chapter1.xhtml".to_string(),
+                reason: "inline markers could not be applied: missing m1".to_string(),
+            }],
+        };
+        let output = std::env::temp_dir().join(format!(
+            "bookforge-cov-report-{}-{}.epub",
+            std::process::id(),
+            REPORT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let files = write_report(ReportInput {
+            job: &job,
+            summary: &summary,
+            segments: &[],
+            segment_records: &[],
+            translations: &[],
+            qa_reviews: &[],
+            qa_findings: Vec::new(),
+            performance: None,
+            attempt_ledger: None,
+            rebuild_coverage: Some(coverage),
+            output: &output,
+            corrected_segments: 0,
+        })
+        .expect("report writes");
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&files.json).unwrap()).unwrap();
+        assert_eq!(report["block_coverage"]["applied_blocks"], 1);
+        assert_eq!(report["block_coverage"]["skipped_blocks"], 1);
+        assert_eq!(report["block_coverage"]["excluded_blocks"], 1);
+        assert_eq!(report["block_coverage"]["untranslated_blocks"], 1);
+        assert_eq!(
+            report["block_coverage"]["sections"][0]["href"],
+            "chapter1.xhtml"
+        );
+        assert_eq!(
+            report["block_coverage"]["skipped_details"][0]["block_id"],
+            "b_000002"
+        );
+        assert!(report["qa_warnings"].as_array().unwrap().iter().any(|w| {
+            w["kind"] == "skipped_inline_patch"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("b_000002") && m.contains("chapter1.xhtml"))
+        }));
+        let md = fs::read_to_string(&files.markdown).unwrap();
+        assert!(md.contains("## Block Coverage"), "{md}");
+        assert!(md.contains("Applied/skipped/excluded/untranslated blocks: 1/1/1/1 (total 4)"));
+        assert!(md.contains("chapter1.xhtml"));
+        assert!(md.contains("b_000002"));
+
+        let _ = fs::remove_file(files.json);
+        let _ = fs::remove_file(files.markdown);
     }
 }

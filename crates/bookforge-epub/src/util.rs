@@ -44,6 +44,17 @@ pub(crate) fn never_translate_element(name: &[u8]) -> bool {
     matches!(name, b"script" | b"style" | b"svg" | b"math")
 }
 
+/// Reader and writer must assign a single reference marker to exactly
+/// the same protected subtree. Descendants stay out of provider payloads.
+pub(crate) fn opaque_subtree(element: &BytesStart<'_>, inline: bool) -> Result<bool> {
+    let name = element.name();
+    let name = local_name(name.as_ref().as_bytes());
+    Ok(never_translate_element(name)
+        || (inline && matches!(name, b"code" | b"pre"))
+        || attr_value_unescaped(element, b"translate")?
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("no")))
+}
+
 pub(crate) fn local_name(name: &[u8]) -> &[u8] {
     name.rsplit(|byte| *byte == b':').next().unwrap_or(name)
 }
@@ -208,7 +219,7 @@ pub(crate) fn normalize_epub_path(path: &str) -> String {
     normalized.join("/")
 }
 
-fn percent_decode_epub_path(path: &str) -> String {
+pub(crate) fn percent_decode_epub_path(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -343,6 +354,12 @@ pub(crate) fn is_block_level_name(name: &[u8]) -> bool {
             | b"aside"
             | b"figure"
             | b"figcaption"
+            | b"header"
+            | b"footer"
+            | b"address"
+            | b"main"
+            | b"nav"
+            | b"hgroup"
             | b"pre"
             | b"hr"
     )

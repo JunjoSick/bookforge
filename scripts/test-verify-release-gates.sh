@@ -134,7 +134,7 @@ all_pass() {
   local started="$1" completed="$2" sha="$3" id=100
   local names=( \
     'fmt' 'clippy' 'test' 'test (windows-msvc)' 'clippy (macos)' 'msrv (1.89.0)' \
-    'corpus (small)' 'RustSec advisory audit' 'CodeQL (Rust)' 'CodeQL' )
+    'corpus (EPUB)' 'RustSec advisory audit' 'CodeQL (Rust)' 'CodeQL' )
   local out="[]" name
   for name in "${names[@]}"; do
     id=$((id + 1))
@@ -241,6 +241,24 @@ base_json="$(jq -n \
                 merge_base_commit: { sha: $merge } },
      analyses: [ $analysis ],
      alerts: [] }')"
+
+# Push and scheduled runs now publish the same check. A skipped legacy
+# small job must never displace a successful full run on the same SHA.
+push_corpus="$(mkrun 201 'corpus (EPUB)' completed "$SUCCESS" "$old" "$old" "$TAG_SHA")"
+legacy_skip="$(mkrun 202 'corpus (small)' completed skipped "$new" "$new" "$TAG_SHA")"
+for conclusion in success failure skipped missing; do
+  nightly="$(mkrun 203 'corpus (EPUB)' completed "$conclusion" "$new" "$new" "$TAG_SHA")"
+  data="$(jq -c --argjson push "$push_corpus" --argjson skip "$legacy_skip" \
+    --argjson full "$nightly" --arg result "$conclusion" '
+      .check_pages[0] |= (
+       .check_runs = (.check_runs | map(select(.name != "corpus (EPUB)"))) +
+         (if $result == "missing" then [$skip] else [$push, $skip, $full] end) |
+       .total_count = (.check_runs | length))' <<<"$base_json")"
+  write_data "$data"
+  expected=1
+  if [[ "$conclusion" == success ]]; then expected=0; fi
+  run_case "scheduled corpus result $conclusion after push" "$expected"
+done
 
 # Case 1: duplicate old-success / new-failure -> the newer failure must win.
 fmt_old_success_new_failure="$(mkrun 1 'fmt' completed "$SUCCESS" "$old" "$old" "$TAG_SHA")"

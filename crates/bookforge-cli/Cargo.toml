@@ -13,6 +13,7 @@ name = "bookforge"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3"
 anyhow.workspace = true
 async-stream = { version = "0.3", optional = true }
 axum = { version = "0.8", optional = true, features = ["multipart"] }
@@ -81,6 +82,5 @@ serve = [
 assert_cmd = "2"
 predicates = "3"
 quick-xml.workspace = true
-tempfile = "3"
 tower = "0.5"
 zip.workspace = true

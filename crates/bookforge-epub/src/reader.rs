@@ -30,8 +30,8 @@ use crate::{
         validate_archive_metadata,
     },
     util::{
-        join_epub_path, local_name, marker_id, never_translate_element, normalize_space,
-        package_base_dir, resolve_general_ref,
+        join_epub_path, local_name, marker_id, normalize_space, opaque_subtree, package_base_dir,
+        resolve_general_ref,
     },
     xml_text::read_text_chunk,
 };
@@ -909,7 +909,10 @@ impl BlockBuilder {
             // previous inline element.
             if !text.is_empty()
                 && !self.visible_text.is_empty()
-                && !self.visible_text.ends_with(' ')
+                && !self
+                    .text_runs
+                    .last()
+                    .is_some_and(|run| run.text.ends_with(' '))
             {
                 self.visible_text.push(' ');
                 self.push_run(" ".to_string());
@@ -918,7 +921,7 @@ impl BlockBuilder {
         };
 
         if self.visible_text.is_empty() {
-            text = text.trim_start().to_string();
+            text = text.trim_ascii_start().to_string();
         }
 
         if text.is_empty() {
@@ -989,7 +992,7 @@ impl BlockBuilder {
             .rev()
             .find(|run| !is_marker_token(&run.text))
         {
-            run.text = run.text.trim_end().to_string();
+            run.text = run.text.trim_ascii_end().to_string();
         }
 
         self.text_runs.retain(|run| !run.text.is_empty());
@@ -1011,7 +1014,7 @@ fn extract_blocks(
     let mut current_path = Vec::<usize>::new();
     let mut active_block: Option<BlockBuilder> = None;
     let mut blocks = Vec::new();
-    // Depth of never-translate ancestors (script/style/head/svg/...).
+    // Stack depth of the outermost protected element, zero outside one.
     // While positive, loose text is not captured into lazy blocks.
     let mut suppress_depth = 0usize;
     let mut pending_event = None;
@@ -1036,9 +1039,6 @@ fn extract_blocks(
                 // emitted for its descendants. Only path bookkeeping and
                 // the never-translate depth advance.
                 if suppress_depth > 0 {
-                    if never_translate_element(&name) {
-                        suppress_depth += 1;
-                    }
                     continue;
                 }
 
@@ -1052,14 +1052,14 @@ fn extract_blocks(
                         .iter()
                         .any(|frame| frame.name == b"nav");
 
-                if never_translate_element(&name) {
+                if opaque_subtree(&element, active_block.is_some())? {
                     // Raw content (script bodies, SVG, MathML) must survive
                     // byte-for-byte and stay out of translation payloads.
                     // Inside an active block the whole subtree becomes one
                     // atomic reference marker (`<rN/>`): the model has no
                     // interior to fill in, and the writer splices the
                     // original bytes back verbatim.
-                    suppress_depth += 1;
+                    suppress_depth = element_stack.len();
                     if let Some(block) = active_block.as_mut() {
                         block.push_inline_empty(&name);
                     }
@@ -1115,12 +1115,10 @@ fn extract_blocks(
                 // Ends inside an opaque subtree, including its own root,
                 // close nothing: the subtree is a single atomic marker.
                 if suppress_depth > 0 {
-                    if element_stack
-                        .pop()
-                        .is_some_and(|frame| never_translate_element(&frame.name))
-                    {
-                        suppress_depth -= 1;
+                    if element_stack.len() == suppress_depth {
+                        suppress_depth = 0;
                     }
+                    element_stack.pop();
                     current_path.pop();
                     continue;
                 }
@@ -1200,7 +1198,7 @@ fn handle_text(
     let mut path = current_path.to_vec();
     path.push(bookforge_core::ir::TEXT_NODE_PATH_BASE + frame.text_count);
     frame.text_count += 1;
-    let visible = normalize_space(value);
+    let visible = collapse_layout_whitespace(value.trim());
     if visible.is_empty() {
         return;
     }
@@ -1351,16 +1349,21 @@ fn link_sections(sections: &mut [Section]) {
     }
 }
 
+// HTML layout collapses ASCII whitespace. NBSP, narrow no-break,
+// thin and hair spaces carry typography that must reach the translation.
+fn collapse_layout_whitespace(text: &str) -> String {
+    text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn normalize_text_fragment(text: &str) -> Option<String> {
-    if text.trim().is_empty() {
+    if text.trim_ascii().is_empty() {
         return None;
     }
-
-    let mut normalized = normalize_space(text);
-    if text.chars().next().is_some_and(char::is_whitespace) {
+    let mut normalized = collapse_layout_whitespace(text);
+    if text.starts_with(|c: char| c.is_ascii_whitespace()) {
         normalized.insert(0, ' ');
     }
-    if text.chars().last().is_some_and(char::is_whitespace) {
+    if text.ends_with(|c: char| c.is_ascii_whitespace()) {
         normalized.push(' ');
     }
     Some(normalized)
@@ -1834,7 +1837,7 @@ mod tests {
         .expect("block extraction should succeed");
 
         assert_eq!(blocks.len(), 1);
-        assert_eq!(block_text(&blocks[0]), "<m1>a</m1> <m2>b</m2>");
+        assert_eq!(block_text(&blocks[0]), "<m1>a</m1>\u{00a0}<m2>b</m2>");
     }
 
     #[test]
@@ -1939,6 +1942,28 @@ mod tests {
     }
 
     #[test]
+    fn inline_protected_subtrees_are_atomic_and_do_not_leak_or_shift_markers() {
+        let blocks = extract_blocks(
+            r#"<html><body><div translate="no"><p>Secret</p><p><em>More</em></p></div><p>One <code>x + y</code> <span translate="NO"><em>Hidden</em> phrase</span> <em>two</em>.</p></body></html>"#,
+            "chapter.xhtml", &SectionId("s".to_owned()), 0,
+        ).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(block_text(&blocks[0]), "One <r1/> <r2/> <m3>two</m3>.");
+    }
+
+    #[test]
+    fn layout_whitespace_collapses_but_typographic_spaces_survive() {
+        let blocks = extract_blocks(
+            "<html><body><p>   10&#x202F;000&nbsp;km&#x200A;—\n  end</p></body></html>",
+            "chapter.xhtml",
+            &SectionId("s".to_owned()),
+            0,
+        )
+        .unwrap();
+        assert_eq!(block_text(&blocks[0]), "10\u{202f}000\u{a0}km\u{200a}— end");
+    }
+
+    #[test]
     fn named_html_entities_decode_in_text() {
         let section_id = SectionId("sec_000000".to_string());
         let blocks = extract_blocks(
@@ -1950,7 +1975,7 @@ mod tests {
         .expect("named entities must not fail extraction");
 
         assert_eq!(blocks.len(), 1);
-        assert_eq!(block_text(&blocks[0]), "one two\u{2014}three");
+        assert_eq!(block_text(&blocks[0]), "one\u{a0}two\u{2014}three");
     }
 
     #[test]

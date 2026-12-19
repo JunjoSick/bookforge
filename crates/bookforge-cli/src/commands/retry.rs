@@ -63,9 +63,42 @@ pub enum RetryScope {
 
 pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()> {
     let store = JobStore::open_default()?;
+    let publication = super::output::lock_job(&store, &args.job_id)?;
     let Some(job) = store.get_job(&args.job_id)? else {
         anyhow::bail!("job '{}' was not found", args.job_id);
     };
+
+    // Refuse permanent input and compatibility failures while the previous
+    // statuses, diagnostic details and retry guidance are still intact.
+    let snapshot = super::workflow::check_saved_plan(&store, &job)?;
+    super::workflow::ensure_transition(
+        &args.job_id,
+        &job.job_status(),
+        super::workflow::JobAction::QueueRetry,
+    )?;
+    super::output::preflight_saved_job(
+        &store,
+        &job,
+        &snapshot,
+        &snapshot.output_path,
+        snapshot.events_path.as_deref(),
+    )?;
+    let export = super::output::reserve_export(
+        &store,
+        Some(&job),
+        &snapshot.output_path,
+        snapshot.events_path.as_deref(),
+    )?;
+    // Preflight before any supervision: without a run snapshot the
+    // replacement worker can only die repeatedly; a live worker or a
+    // mid-launch rival means spawning would double-run the job. When the
+    // preflight is clear it HANDS OVER the acquired launch claim so the
+    // supervisor can pass it to each replacement worker via the environment.
+    let launch_claim = match retry_launch_blocker(&store, &args.job_id)? {
+        RetryPreflight::Blocked(reason) => anyhow::bail!("{reason}"),
+        RetryPreflight::Ready(claim) => Some(claim),
+    };
+    super::workflow::recover_pending_publication(&store, &args.job_id)?;
 
     let mut guided = 0usize;
     if job.target_lang.eq_ignore_ascii_case("Toki Pona")
@@ -97,19 +130,24 @@ pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()>
         }
     }
     if count == 0 {
+        if store
+            .summary(&args.job_id)?
+            .is_some_and(|s| s.retry_pending > 0)
+        {
+            anyhow::bail!(
+                "job '{}' already has pending retries. Use bookforge resume {} to continue",
+                args.job_id,
+                args.job_id
+            );
+        }
+        if human_stdout {
+            println!("No segments matched this retry scope.");
+        }
         return Ok(());
     }
 
-    // Preflight before any supervision: without a run snapshot the
-    // replacement worker can only die repeatedly; a live worker or a
-    // mid-launch rival means spawning would double-run the job. When the
-    // preflight is clear it HANDS OVER the acquired launch claim so the
-    // supervisor can pass it to each replacement worker via the environment.
-    let launch_claim = match retry_launch_blocker(&store, &args.job_id)? {
-        RetryPreflight::Blocked(reason) => anyhow::bail!("{reason}"),
-        RetryPreflight::Ready(claim) => Some(claim),
-    };
-
+    drop(export);
+    drop(publication);
     let reporter = ProgressReporter::spawn_with_options(
         args.ui.unwrap_or(UiMode::Auto),
         None,
@@ -974,6 +1012,7 @@ mod supervisor_tests {
                     bilingual_css: None,
                     fallback: None,
                     finalize: bookforge_core::FinalizeCheckpointSnapshot::default(),
+                    budget: bookforge_core::JobBudgetSnapshot::default(),
                     qa_mode: "off".to_string(),
                     validate_output: false,
                     settings: bookforge_core::ResolvedRunSettingsSnapshot::from_settings(

@@ -96,7 +96,6 @@ enum PricingSource {
 #[derive(Debug, Clone, serde::Deserialize)]
 struct PricingFile {
     schema_version: u32,
-    #[allow(dead_code)]
     updated_at: String,
     providers: BTreeMap<String, ProviderPricing>,
 }
@@ -119,6 +118,10 @@ impl PricingCatalog {
             PricingSource::Bundled => "bundled pricing/providers.json".to_string(),
             PricingSource::File(path) => path.display().to_string(),
         }
+    }
+
+    pub fn updated_at(&self) -> &str {
+        &self.data.updated_at
     }
 
     pub fn token_prices(&self, provider: &str, model: &str) -> Option<TokenPrices> {

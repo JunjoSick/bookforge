@@ -100,6 +100,8 @@ pub struct RunConfigSnapshot {
     pub fallback: Option<FallbackRunConfigSnapshot>,
     #[serde(default)]
     pub finalize: FinalizeCheckpointSnapshot,
+    #[serde(default, skip_serializing_if = "JobBudgetSnapshot::is_empty")]
+    pub budget: JobBudgetSnapshot,
     /// CLI QA scope captured outside `ResolvedRunSettings` (off, suspicious,
     /// or all). Kept as a string so the core snapshot does not depend on the
     /// CLI's clap enum.
@@ -143,6 +145,15 @@ pub struct CachePolicySnapshot {
     /// a run that pins strictness (and vice versa).
     #[serde(default)]
     pub strict_context: Option<bool>,
+    /// Optional provider/model revision or deployment identifier pinned via
+    /// `--model-revision`. Included in [`CacheIdentity::fingerprint`] when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision: Option<String>,
+    /// When true (`--no-cache` / `--fresh`), cross-job cache reuse is skipped
+    /// on both initial execution and resume while keeping the job's own
+    /// already-checkpointed segments intact.
+    #[serde(default)]
+    pub bypass_cache: bool,
 }
 
 impl CachePolicySnapshot {
@@ -152,6 +163,8 @@ impl CachePolicySnapshot {
     pub fn conservative() -> Self {
         Self {
             strict_context: None,
+            model_revision: None,
+            bypass_cache: false,
         }
     }
 }
@@ -168,6 +181,7 @@ impl RunConfigSnapshot {
             segment,
             provider,
             model,
+            model_revision,
             prompt_version,
             cache_namespace,
             strict_context,
@@ -176,8 +190,18 @@ impl RunConfigSnapshot {
         CacheIdentity {
             schema_version: crate::segment::CACHE_IDENTITY_SCHEMA_VERSION,
             source_hash: segment.checksum.clone(),
+            endpoint_fingerprint: CacheIdentity::endpoint_digest(
+                self.base_url.as_deref(),
+                self.fallback
+                    .as_ref()
+                    .and_then(|route| route.base_url.as_deref()),
+            ),
             provider: provider.to_string(),
             model: model.to_string(),
+            model_revision: model_revision
+                .map(str::trim)
+                .filter(|rev| !rev.is_empty())
+                .map(str::to_string),
             source_lang: self.source_language.clone(),
             target_lang: self.target_language.clone(),
             prompt_version: prompt_version.to_string(),
@@ -224,6 +248,7 @@ pub struct CacheIdentityRequest<'a> {
     pub segment: &'a Segment,
     pub provider: &'a str,
     pub model: &'a str,
+    pub model_revision: Option<&'a str>,
     pub prompt_version: &'a str,
     pub cache_namespace: &'a str,
     pub strict_context: Option<bool>,
@@ -254,7 +279,47 @@ pub struct FallbackRunConfigSnapshot {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct JobBudgetSnapshot {
+    /// Whole-job ceiling on actual wire sends (retries, splits, repairs, QA,
+    /// fallback, double-check, and resumes combined).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u64>,
+    /// Whole-job ceiling on combined input + output tokens across wire sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// Whole-job USD spend ceiling stored in exact integer micro-dollars
+    /// (`$1.00 = 1_000_000`) so snapshots stay deterministic and `Eq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_micros: Option<u64>,
+}
+
+impl JobBudgetSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.max_requests.is_none() && self.max_tokens.is_none() && self.max_cost_micros.is_none()
+    }
+
+    pub fn max_cost_usd(&self) -> Option<f64> {
+        self.max_cost_micros
+            .map(|micros| micros as f64 / 1_000_000.0)
+    }
+
+    pub fn usd_to_micros(usd: f64) -> Option<u64> {
+        if !usd.is_finite() || usd <= 0.0 {
+            return None;
+        }
+        let scaled = (usd * 1_000_000.0).round();
+        if !scaled.is_finite() || scaled > u64::MAX as f64 {
+            return None;
+        }
+        Some((scaled as u64).max(1))
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct FinalizeCheckpointSnapshot {
+    /// Producing CLI revision and inline marker schema. Missing on legacy jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<String>,
     pub double_check_complete: bool,
     /// The offline plan applied when this job was created. This stays beside
     /// the other durable run-evolution metadata so later reconfiguration can
@@ -542,6 +607,7 @@ mod tests {
             bilingual_css: None,
             fallback: None,
             finalize: FinalizeCheckpointSnapshot::default(),
+            budget: JobBudgetSnapshot::default(),
             qa_mode: "off".to_string(),
             validate_output: false,
             settings: ResolvedRunSettingsSnapshot {
@@ -623,6 +689,7 @@ mod tests {
             segment: &segment,
             provider: "openrouter",
             model: "google/gemini-2.5-flash",
+            model_revision: None,
             prompt_version: "batch_v3",
             cache_namespace: "legacy_namespace",
             strict_context,
@@ -633,6 +700,25 @@ mod tests {
         let strict = snapshot.cache_identity(request(Some(true)));
         let unknown = snapshot.cache_identity(request(None));
 
+        let mut routed = snapshot.clone();
+        routed.base_url = Some("https://a.example/private".into());
+        let first = routed.cache_identity(request(Some(false)));
+        assert_ne!(first.fingerprint(), loose.fingerprint());
+        assert!(!serde_json::to_string(&first).unwrap().contains("private"));
+        routed.base_url = Some("https://b.example/private".into());
+        let second = routed.cache_identity(request(Some(false)));
+        assert_ne!(first.fingerprint(), second.fingerprint());
+        routed.fallback = Some(FallbackRunConfigSnapshot {
+            provider: routed.provider.clone(),
+            model: routed.model.clone(),
+            base_url: Some("https://a.example/private".into()),
+            api_key_env: None,
+            scope: crate::FallbackScope::Failed,
+        });
+        assert_ne!(
+            routed.cache_identity(request(Some(false))).fingerprint(),
+            second.fingerprint()
+        );
         assert_ne!(loose.fingerprint(), strict.fingerprint());
         assert_ne!(unknown.fingerprint(), loose.fingerprint());
         assert_ne!(unknown.fingerprint(), strict.fingerprint());
@@ -641,6 +727,25 @@ mod tests {
             snapshot.cache_identity(request(Some(false))),
             loose,
             "identity construction is deterministic"
+        );
+        let rev_a = snapshot.cache_identity(CacheIdentityRequest {
+            model_revision: Some("2026-12-r1"),
+            ..request(Some(false))
+        });
+        let rev_b = snapshot.cache_identity(CacheIdentityRequest {
+            model_revision: Some("2026-12-r2"),
+            ..request(Some(false))
+        });
+        assert_ne!(rev_a.fingerprint(), loose.fingerprint());
+        assert_ne!(rev_a.fingerprint(), rev_b.fingerprint());
+        assert_eq!(
+            snapshot
+                .cache_identity(CacheIdentityRequest {
+                    model_revision: Some("  "),
+                    ..request(Some(false))
+                })
+                .fingerprint(),
+            loose.fingerprint()
         );
     }
 
@@ -685,6 +790,7 @@ mod tests {
             bilingual_css: None,
             fallback: None,
             finalize: FinalizeCheckpointSnapshot::default(),
+            budget: JobBudgetSnapshot::default(),
             qa_mode: "off".to_string(),
             validate_output: false,
             settings: snapshot_fixture_settings(),
@@ -728,6 +834,7 @@ mod tests {
                 segment,
                 provider: "openrouter",
                 model: "google/gemini-2.5-flash",
+                model_revision: None,
                 prompt_version: "batch_v3",
                 cache_namespace: "legacy_namespace",
                 strict_context: Some(false),

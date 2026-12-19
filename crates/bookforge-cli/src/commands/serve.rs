@@ -126,6 +126,7 @@ const LANGUAGE_OPTIONS: &[&str] = &[
     "Chinese (Simplified)",
     "Chinese (Traditional)",
     "Arabic",
+    "Hebrew",
     "Hindi",
     "Greek",
     "Swedish",

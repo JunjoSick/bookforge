@@ -73,9 +73,12 @@ const App = {
   audioVoicesLoading: false,
   audioEstimateTimer: null,
   audioEstimateRequest: 0,
+  estimateRequest: 0,
+  estimateAbort: null,
   runtimeSettings: null,
   runtimeJob: null,
   runtimeRefreshPending: false,
+  reviewDrafts: {},
 };
 
 function freshWizard() {
@@ -102,15 +105,37 @@ function applyTheme() {
 }
 function bfTheme() { App.theme = App.theme === "dark" ? "light" : "dark"; localStorage.setItem("bf-theme", App.theme); applyTheme(); }
 
-function bfGo(screen, opts) { Object.assign(App, opts || {}); App.screen = screen; if (screen !== "progress") closeStream(); render(); }
-function bfStartNew() { App.wizard = freshWizard(); App.screen = "wizard"; closeStream(); render(); }
-function bfStartAudiobook() { App.audioWizard = freshAudioWizard(); App.audioSelected = null; localStorage.removeItem("bf-audiobook-id"); App.screen = "audiobook"; closeStream(); render(); }
+function confirmLeaveDirtyReview(nextScreen, opts) {
+  if (App.screen !== "review" || !App.review) return true;
+  const switchingJob = !!(opts && Object.prototype.hasOwnProperty.call(opts, "selected") && opts.selected !== App.selected);
+  if (nextScreen === "review" && !switchingJob) return true;
+  const dirty = dirtyReviewDraftCount();
+  if (!dirty) return true;
+  if (typeof window !== "undefined" && typeof window.confirm === "function") {
+    const ok = window.confirm(`You have ${dirty} unsaved review draft${dirty === 1 ? "" : "s"}. Leave Review and discard unsaved edits?`);
+    if (!ok) return false;
+  }
+  if (App.selected && App.reviewDrafts) App.reviewDrafts[App.selected] = {};
+  if (App.review) App.review.drafts = {};
+  return true;
+}
+function bfGo(screen, opts) { if (!confirmLeaveDirtyReview(screen, opts)) return; Object.assign(App, opts || {}); App.screen = screen; if (screen !== "progress") closeStream(); render(); }
+function bfStartNew() { if (!confirmLeaveDirtyReview("wizard")) return; invalidateWizardEstimate(); App.wizard = freshWizard(); App.screen = "wizard"; closeStream(); render(); }
+function bfStartAudiobook() { if (!confirmLeaveDirtyReview("audiobook")) return; App.audioWizard = freshAudioWizard(); App.audioSelected = null; localStorage.removeItem("bf-audiobook-id"); App.screen = "audiobook"; closeStream(); render(); }
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("beforeunload", e => {
+    if (App.screen === "review" && dirtyReviewDraftCount() > 0) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+}
 
 const NAV = [["library","Library"],["audiobook","Audiobooks"],["progress","Progress"],["review","Review"],["validation","Validation"],["glossary","Glossary"],["styles","Styles"],["entities","Entities"]];
 function renderNav() {
   const active = App.screen === "wizard" ? "library" : App.screen;
   $("#nav").innerHTML = NAV.map(([id,label]) =>
-    `<div class="tab ${id===active?"active":""}" onclick="bfGo('${id}')">${label}</div>`).join("");
+    `<button type="button" class="tab ${id===active?"active":""}" ${id===active?'aria-current="page"':""} onclick="bfGo('${id}')">${label}</button>`).join("");
 }
 
 function render() {
@@ -158,15 +183,19 @@ async function loadLibraryJobs() {
     const done = jobDone(st);
     const action = done ? "Review →" : (st === "failed" || st === "error") ? "Inspect →" : (p > 0 ? "View progress →" : "Open →");
     const title = titleFromPath(j.input_path);
+    const dlBtn = j.output_exists && j.download_url
+      ? `<a class="narrate-action" href="${esc(j.download_url)}" download="${esc(j.download_filename || "book.epub")}" onclick="event.stopPropagation()">${j.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
+      : "";
     return `<div class="book-card" onclick="bfOpenJob('${esc(j.id)}','${st}')">
       <div class="cover">${esc(title.charAt(0))}</div>
       <div class="book-main">
         <div class="book-title">${esc(title)}</div>
         <div class="book-sub">${esc(j.provider)} / ${esc(j.model)}</div>
         <div class="book-meta"><span class="badge ${st}">${esc(j.status)}</span><span class="mono">${j.done}/${j.total_segments} · ${esc(j.target_lang)}</span></div>
+        ${j.output_path ? `<div class="book-sub" style="font-size:11px;opacity:.8">${esc(j.output_path)}</div>` : ""}
         <div class="bar-track" ${p?"":'style="opacity:0"'}><div class="bar-fill" style="width:${p}%;${done?"background:var(--good)":""}"></div></div>
       </div>
-      <div class="book-actions"><span class="book-action">${esc(action)}</span>${done?`<button class="narrate-action" onclick="event.stopPropagation();bfNarrateJob('${esc(j.id)}')">Narrate this book</button>`:""}</div></div>`;
+      <div class="book-actions"><span class="book-action">${esc(action)}</span>${dlBtn}${done?`<button class="narrate-action" onclick="event.stopPropagation();bfNarrateJob('${esc(j.id)}')">Narrate this book</button>`:""}</div></div>`;
   }).join("");
   const audiobookCards = audiobooks.map(a => {
     const warnings = audioWarnings(a);
@@ -238,8 +267,8 @@ function renderWizard(stage) {
   const meta = WIZ_META[w.step];
   const rail = WIZ_STEPS.map((st,i) => {
     const cls = i < w.step ? "done" : i === w.step ? "current" : "";
-    return `<div class="step ${cls}" onclick="bfWizGo(${i})"><span class="dot">${i<w.step?"✓":i+1}</span>
-      <div style="flex:1"><div class="lbl">${st.label}</div><div class="hint">${st.hint}</div></div></div>`;
+    return `<button type="button" class="step ${cls}" ${i===w.step?'aria-current="step"':""} onclick="bfWizGo(${i})"><span class="dot">${i<w.step?"✓":i+1}</span>
+      <div style="flex:1"><div class="lbl">${st.label}</div><div class="hint">${st.hint}</div></div></button>`;
   }).join("");
   stage.innerHTML = `<div class="wiz">
     <div class="rail"><div class="kicker">New translation</div><div class="steps">${rail}</div>
@@ -262,36 +291,58 @@ function bfWizBack() { syncWizInputs(); if (App.wizard.step > 0) { App.wizard.st
 function renderWizBody() {
   const w = App.wizard, body = $("#wizbody"); if (!body) return;
   if (w.step === 0) {
-    body.innerHTML = `<div class="drop ${w.file?"has":""}" onclick="$('#fileinput').click()"
+    body.innerHTML = `<button type="button" class="drop ${w.file?"has":""}" id="epub-dropzone" onclick="$('#fileinput').click()"
         ondragover="bfDragOver(event)" ondragenter="bfDragOver(event)" ondragleave="bfDragLeave(event)" ondrop="bfDropFile(event)">
       ${w.file ? `<div class="fname">${esc(w.fileName)}</div><div style="color:var(--muted);font-size:12px;margin-top:6px">Click to choose a different file</div>`
                : `<div>Drop an <b>EPUB</b> here or click to browse.</div>`}
-      </div><input type="file" id="fileinput" accept=".epub" hidden onchange="bfPickFile(this)">`;
+      </button><input type="file" id="fileinput" accept=".epub" hidden onchange="bfPickFile(this)">`;
   } else if (w.step === 1) {
     const chips = ["Italian","Spanish","French","German","Japanese","Korean","Portuguese","Chinese (Simplified)"];
     body.innerHTML = `<div class="lang-row">
-        <div class="col"><div class="field-label">Translate from</div>
+        <div class="col"><label class="field-label" for="w_from" style="display:block">Translate from</label>
           <input class="inp" id="w_from" list="langs" placeholder="Auto-detect" value="${esc(w.from)}"></div>
-        <div class="swap" onclick="bfSwapLangs()">⇄</div>
-        <div class="col"><div class="field-label">Into</div>
+        <button type="button" class="swap" aria-label="Swap languages" onclick="bfSwapLangs()">⇄</button>
+        <div class="col"><label class="field-label" for="w_to" style="display:block">Into</label>
           <input class="inp" id="w_to" list="langs" placeholder="Type a language…" value="${esc(w.to)}"></div>
       </div>
       <datalist id="langs">${(App.options.languages||[]).map(l=>`<option value="${esc(l)}">`).join("")}</datalist>
       <div class="field-label">Quick pick</div>
-      <div class="chips">${chips.map(n=>`<div class="chip ${w.to===n?"on":""}" onclick="bfPickTo('${esc(n)}')">${esc(n)}</div>`).join("")}</div>`;
+      <div class="chips">${chips.map(n=>`<button type="button" class="chip ${w.to===n?"on":""}" aria-pressed="${w.to===n?"true":"false"}" onclick="bfPickTo('${esc(n)}')">${esc(n)}</button>`).join("")}</div>`;
   } else if (w.step === 2) {
     body.innerHTML = `<div class="tiers">${QUALITY.map(q=>`
-      <div class="tier ${w.quality===q.id?"on":""} ${q.rec?"rec":""}" onclick="bfPickTier('${q.id}')">
+      <button type="button" class="tier ${w.quality===q.id?"on":""} ${q.rec?"rec":""}" aria-pressed="${w.quality===q.id?"true":"false"}" onclick="bfPickTier('${q.id}')">
         <div class="tbadge">${w.quality===q.id?"Selected":q.rec?"Recommended":""}</div>
         <div class="tn">${q.name}</div><div class="td">${q.desc}</div>
-        <div class="tm">${esc(q.provider)} · ${esc(q.model)}</div></div>`).join("")}</div>
+        <div class="tm">${esc(q.provider)} · ${esc(q.model)}</div></button>`).join("")}</div>
       <p style="font:400 12.5px var(--sans);color:var(--muted)">You can override the provider and exact model under <b>Advanced</b> on the next step — including the offline <b>mock</b> provider for a dry run.</p>`;
   } else {
     renderReviewStep(body);
   }
 }
+function wizardEstimateKey(w) {
+  if (!w) return "";
+  return [
+    w.fileName || "",
+    w.from || "",
+    w.to || "",
+    w.profile || "",
+    w.provider || "",
+    w.model || "",
+    w.qa || "",
+    String(w.context ?? ""),
+  ].join("\u001f");
+}
+function invalidateWizardEstimate() {
+  App.estimateRequest += 1;
+  if (App.estimateAbort) {
+    try { App.estimateAbort.abort(); } catch (e) {}
+    App.estimateAbort = null;
+  }
+  if (App.wizard) App.wizard.estimate = null;
+}
 function syncWizInputs() {
   const w = App.wizard; if (!w) return;
+  const before = wizardEstimateKey(w);
   const from = $("#w_from"); if (from) w.from = from.value.trim();
   const to = $("#w_to"); if (to) w.to = to.value.trim();
   if (w.to.toLowerCase() === "toki pona" && w.qa === "suspicious") w.qa = "off";
@@ -299,11 +350,12 @@ function syncWizInputs() {
   const base = $("#w_base"); if (base) w.baseUrl = base.value.trim();
   const conc = $("#w_conc"); if (conc) w.concurrency = Math.max(1, Math.min(16, parseInt(conc.value,10) || 1));
   const mid = $("#w_modelid"); if (mid && mid.value.trim()) w.model = mid.value.trim();
+  if (wizardEstimateKey(w) !== before) invalidateWizardEstimate();
 }
 function bfPickFile(input) {
   const f = input.files && input.files[0];
   if (!f) return;
-  App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.estimate = null;
+  App.wizard.file = f; App.wizard.fileName = f.name; invalidateWizardEstimate();
   renderWizard($("#stage"));
 }
 /* Drag-and-drop onto a .drop zone. dragover/dragenter must preventDefault or the
@@ -321,19 +373,55 @@ function bfDroppedEpub(e) {
 function bfDropFile(e) {
   const f = bfDroppedEpub(e);
   if (!f) { toastWiz("drop an EPUB (.epub) file"); return; }
-  App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.estimate = null;
+  App.wizard.file = f; App.wizard.fileName = f.name; invalidateWizardEstimate();
   renderWizard($("#stage"));
 }
-function bfSwapLangs() { syncWizInputs(); const w = App.wizard; const t = w.from; w.from = w.to; w.to = t; renderWizBody(); }
+function bfSwapLangs() { syncWizInputs(); const w = App.wizard; const t = w.from; w.from = w.to; w.to = t; invalidateWizardEstimate(); renderWizBody(); }
 function bfPickTo(name) {
   syncWizInputs(); App.wizard.to = name;
   if (name.toLowerCase() === "toki pona" && App.wizard.qa === "suspicious") App.wizard.qa = "off";
+  invalidateWizardEstimate();
   renderWizBody();
 }
 function bfPickTier(id) {
   const q = QUALITY.find(q => q.id === id); if (!q) return;
   const w = App.wizard; w.quality = id; w.profile = q.profile; w.provider = q.provider; w.model = q.model;
-  w.estimate = null; renderWizBody();
+  invalidateWizardEstimate(); renderWizBody();
+}
+
+function fmtEstimatePrice(v) {
+  if (v == null) return "Unavailable";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "Unavailable";
+  if (n > 0 && n < 0.01) return "$" + n.toFixed(4);
+  return "$" + n.toFixed(2);
+}
+
+function renderEstimateSummaryHtml(est, w) {
+  if (!est) {
+    const label = w.file ? "…" : "add a file";
+    return `<div><div class="ck">Primary translation estimate</div><div class="cv" id="costv">${label}</div></div>
+      <div class="cm"><span id="esttokens">—</span> tokens<br>${w.file ? "calculating from rendered prompts…" : "parses your EPUB"}</div>`;
+  }
+  const primaryLabel = est.cost_usd == null ? "Unavailable (unpriced)" : fmtEstimatePrice(est.cost_usd);
+  const totalTokens = (est.input_tokens || 0) + (est.output_tokens || 0);
+  const passEntries = Object.entries(est.est_cost_usd_passes || {});
+  const passSummary = passEntries.length
+    ? passEntries.map(([name, usd]) => `${esc(name)}: ${usd == null ? "unavailable" : "+" + fmtEstimatePrice(usd)}`).join(" · ")
+    : "none";
+  const totalLabel = est.est_cost_usd_total == null
+    ? "Unavailable"
+    : fmtEstimatePrice(est.est_cost_usd_total);
+  const overhead = est.prompt_overhead_tokens != null ? ` (${num(est.source_tokens || 0)} source + ${num(est.prompt_overhead_tokens)} prompt/context)` : "";
+  const catalog = est.pricing_updated_at
+    ? `${esc(est.pricing_source || "catalog")} · updated ${esc(est.pricing_updated_at)}`
+    : "priced from catalog";
+  return `<div>
+      <div class="ck">Primary translation estimate</div>
+      <div class="cv" id="costv">${primaryLabel}</div>
+      <div class="cm" id="estpasses" style="margin-top:4px">Optional passes (${esc(est.qa || w.qa)} QA): ${passSummary} · <b>Total incl. passes: ${totalLabel}</b></div>
+    </div>
+    <div class="cm"><span id="esttokens">${num(totalTokens)}</span> rendered tokens${overhead}<br>${num(est.segments || 0)} segments · ${esc(est.profile || w.profile)} · ctx ${esc(String(est.context_window ?? w.context))}<br>${catalog}</div>`;
 }
 
 function renderReviewStep(body) {
@@ -348,17 +436,14 @@ function renderReviewStep(body) {
     { k:"Profile", v:esc(w.profile) },
   ];
   const est = w.estimate;
-  const costLabel = est ? fmtCost(est.cost_usd) : (w.file ? "…" : "add a file");
-  const tokens = est ? num(est.input_tokens + est.output_tokens) : "—";
   const providerChips = (App.options.providers||[]).map(p =>
-    `<div class="chip ${w.provider===p.id?"on":""}" onclick="bfPickProvider('${p.id}')">${esc(p.label||p.id)}</div>`).join("");
+    `<button type="button" class="chip ${w.provider===p.id?"on":""}" aria-pressed="${w.provider===p.id?"true":"false"}" onclick="bfPickProvider('${p.id}')">${esc(p.label||p.id)}</button>`).join("");
   const models = (opt.models||[]).map(m =>
-    `<div class="modelcard ${w.model===m?"on":""}" onclick="bfPickModel('${esc(m)}')"><div style="min-width:0"><div class="ml">${esc(m)}</div></div></div>`).join("");
+    `<button type="button" class="modelcard ${w.model===m?"on":""}" aria-pressed="${w.model===m?"true":"false"}" onclick="bfPickModel('${esc(m)}')"><div style="min-width:0"><div class="ml">${esc(m)}</div></div></button>`).join("");
   body.innerHTML = `
     <div class="facts">${facts.map(f=>`<div class="fact"><div class="k">${f.k}</div><div class="v ${f.mono?"mono":""}">${f.v}</div></div>`).join("")}</div>
-    <div class="costbox"><div><div class="ck">Estimated cost</div><div class="cv" id="costv">${costLabel}</div></div>
-      <div class="cm"><span id="esttokens">${tokens}</span> tokens<br>${est?"priced from catalog":"parses your EPUB"}</div></div>
-    <div class="advtoggle" onclick="bfToggleAdvanced()"><span><span style="color:var(--accent)">⚙</span> Advanced — provider, model, concurrency, QA, context, validation</span><span>${w.advancedOpen?"▾":"▸"}</span></div>
+    <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
+    <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen?"true":"false"}" onclick="bfToggleAdvanced()"><span><span style="color:var(--accent)">⚙</span> Advanced — provider, model, concurrency, QA, context, validation</span><span>${w.advancedOpen?"▾":"▸"}</span></button>
     <div class="advbody" ${w.advancedOpen?"":"hidden"}>
       <div class="field-label">Provider</div>
       <div class="chips" style="margin-bottom:15px">${providerChips}</div>
@@ -368,7 +453,7 @@ function renderReviewStep(body) {
       <div class="modelcards">${models||`<div style="color:var(--faint);font-size:12px;padding:8px">No preset models</div>`}</div>
       <div style="display:flex;align-items:center;gap:8px;margin:2px 0 6px">
         <span style="font:400 11px var(--sans);color:var(--faint);white-space:nowrap">Or type any ID</span>
-        <input class="inp" id="w_modelid" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();App.wizard.estimate=null" onchange="requestEstimate()"></div>
+        <input class="inp" id="w_modelid" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();invalidateWizardEstimate()" onchange="requestEstimate()"></div>
       <div class="adv-grid" style="margin-top:6px">
         <div class="adv-cell"><span>Concurrency</span><div class="stepper">
           <div class="stepbtn" onclick="bfConc(-1)">−</div>
@@ -382,29 +467,53 @@ function renderReviewStep(body) {
   if (w.file && !w.estimate) requestEstimate();
 }
 function bfToggleAdvanced() { syncWizInputs(); App.wizard.advancedOpen = !App.wizard.advancedOpen; renderReviewStep($("#wizbody")); }
-function bfPickProvider(id) { syncWizInputs(); const w = App.wizard; w.provider = id; const opt = providerOption(id); w.model = opt.default_model || (opt.models||[])[0] || w.model; w.estimate = null; renderReviewStep($("#wizbody")); }
-function bfPickModel(m) { syncWizInputs(); App.wizard.model = m; App.wizard.estimate = null; renderReviewStep($("#wizbody")); }
+function bfPickProvider(id) { syncWizInputs(); const w = App.wizard; w.provider = id; const opt = providerOption(id); w.model = opt.default_model || (opt.models||[])[0] || w.model; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
+function bfPickModel(m) { syncWizInputs(); App.wizard.model = m; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
 function bfConc(d) { const el = $("#w_conc"); if (!el) return; let v = (parseInt(el.value,10)||1) + d; v = Math.max(1, Math.min(16, v)); el.value = v; App.wizard.concurrency = v; }
-function bfCycleQa() { syncWizInputs(); const w = App.wizard; w.qa = w.qa === "off" ? "suspicious" : w.qa === "suspicious" ? "all" : "off"; renderReviewStep($("#wizbody")); }
-function bfCycleContext() { syncWizInputs(); const w = App.wizard; w.context = w.context >= 6 ? 0 : w.context + 1; renderReviewStep($("#wizbody")); }
+function bfCycleQa() { syncWizInputs(); const w = App.wizard; w.qa = w.qa === "off" ? "suspicious" : w.qa === "suspicious" ? "all" : "off"; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
+function bfCycleContext() { syncWizInputs(); const w = App.wizard; w.context = w.context >= 6 ? 0 : w.context + 1; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
 function bfToggleValidate() { syncWizInputs(); App.wizard.validate = !App.wizard.validate; renderReviewStep($("#wizbody")); }
 
 async function requestEstimate() {
-  const w = App.wizard; if (!w.file) return;
+  const w = App.wizard; if (!w || !w.file) return;
+  if (App.estimateAbort) {
+    try { App.estimateAbort.abort(); } catch (e) {}
+    App.estimateAbort = null;
+  }
+  const reqId = ++App.estimateRequest;
+  const requestKey = wizardEstimateKey(w);
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  App.estimateAbort = controller;
   const fd = new FormData();
-  fd.append("file", w.file); fd.append("provider", w.provider);
+  fd.append("file", w.file);
+  fd.append("provider", w.provider);
   if (w.model) fd.append("model", w.model);
+  if (w.from) fd.append("source", w.from);
   if (w.to) fd.append("target", w.to);
+  if (w.profile) fd.append("profile", w.profile);
+  if (w.qa) fd.append("qa", w.qa);
+  fd.append("context_window", String(w.context ?? 3));
   try {
-    const r = await bfFetch("/api/estimate", { method: "POST", body: fd });
+    const fetchOpts = { method: "POST", body: fd };
+    if (controller) fetchOpts.signal = controller.signal;
+    const r = await bfFetch("/api/estimate", fetchOpts);
     const j = await r.json();
     if (!r.ok) return;
-    if (App.screen === "wizard" && App.wizard === w) {
+    if (
+      reqId === App.estimateRequest &&
+      App.screen === "wizard" &&
+      App.wizard === w &&
+      wizardEstimateKey(w) === requestKey
+    ) {
       w.estimate = j;
-      const cv = $("#costv"); if (cv) cv.textContent = fmtCost(j.cost_usd);
-      const et = $("#esttokens"); if (et) et.textContent = num(j.input_tokens + j.output_tokens);
+      const box = $("#costbox");
+      if (box) box.innerHTML = renderEstimateSummaryHtml(j, w);
     }
-  } catch (e) {}
+  } catch (e) {} finally {
+    if (controller && App.estimateAbort === controller) {
+      App.estimateAbort = null;
+    }
+  }
 }
 
 async function bfWizNext() {
@@ -444,18 +553,31 @@ async function launchTranslation() {
     const r = await bfFetch("/api/translate", { method: "POST", body: fd });
     const j = await r.json();
     if (!r.ok) { reenable(); toastWiz(j.error || "launch failed"); return; }
-    toastWiz("started — locating job…");
     await loadProviderStatus();
-    trySelectPending(j.input_path, 0);
+    if (j.job_id) {
+      toastWiz(j.completed_with_failures ? "finished with review items — opening review…" : "started — opening job…");
+      bfGo(j.completed_with_failures ? "review" : "progress", { selected: j.job_id });
+      return;
+    }
+    toastWiz("started — locating job…");
+    trySelectPending(j.input_path, 0, reenable);
   } catch (e) { reenable(); toastWiz("launch failed"); }
 }
-async function trySelectPending(inputPath, attempt) {
-  if (attempt > 25) return;
+async function trySelectPending(inputPath, attempt, reenable) {
+  if (attempt > 25) {
+    if (typeof reenable === "function") reenable();
+    const el = $("#launchstatus");
+    if (el) {
+      el.innerHTML = `Still locating job — <button class="btn btn-ghost" type="button" style="padding:2px 8px;font-size:12px" onclick="bfGo('library')">Open Library</button>`;
+    }
+    if (App.wizard) App.wizard.status = "Still locating job — open the Library to view it.";
+    return;
+  }
   let jobs = [];
   try { jobs = await (await bfFetch("/api/jobs")).json(); } catch (e) {}
   const match = jobs.find(j => j.input_path === inputPath);
-  if (match) { bfGo("progress", { selected: match.id }); return; }
-  setTimeout(() => trySelectPending(inputPath, attempt + 1), 900);
+  if (match) { bfGo(match.status === "needs_review" && match.output_exists ? "review" : "progress", { selected: match.id }); return; }
+  setTimeout(() => trySelectPending(inputPath, attempt + 1, reenable), 900);
 }
 
 /* ---------------- Audiobooks ---------------- */
@@ -617,11 +739,11 @@ function renderAudiobook(stage) {
       <button class="btn btn-ghost" onclick="bfGo('library')">Back to library</button></div>
     <div class="wizpanel" style="max-width:920px;margin:0 auto">
       <div class="kicker">Source EPUB</div>
-      <div class="drop ${audioHasSource(w)?"has":""}" onclick="$('#audio-file').click()"
+      <button type="button" class="drop ${audioHasSource(w)?"has":""}" id="audio-dropzone" onclick="$('#audio-file').click()"
           ondragover="bfDragOver(event)" ondragenter="bfDragOver(event)" ondragleave="bfDragLeave(event)" ondrop="bfAudioDropFile(event)">
         ${w.sourceJobId ? `<div class="fname">${esc(w.sourcePath)}</div><div style="color:var(--muted);font-size:12px;margin-top:6px">Translated EPUB from the Library · click to choose another EPUB</div>`
           : w.file ? `<div class="fname">${esc(w.fileName)}</div><div style="color:var(--muted);font-size:12px;margin-top:6px">Click to choose another EPUB</div>` : `<div>Drop an <b>EPUB</b> here or click to browse.</div>`}
-      </div><input type="file" id="audio-file" accept=".epub" hidden onchange="bfAudioPickFile(this)">
+      </button><input type="file" id="audio-file" accept=".epub" hidden onchange="bfAudioPickFile(this)">
       <div class="field-label" style="margin-top:20px">Speech provider</div><div class="chips">${providerChips}</div>
       <div class="adv-grid" style="margin-top:18px">
         <div><div class="field-label">Model</div>${modelField}</div>
@@ -893,10 +1015,15 @@ async function renderProgress(stage) {
   App.runtimeSettings = runtime;
   App.runtimeJob = id;
   const title = titleFromPath(d.input_path);
+  const dlLink = d.output_exists && d.download_url && d.status !== "running"
+    ? `<a class="btn btn-primary" id="download-epub-btn" href="${esc(d.download_url)}" download="${esc(d.download_filename || "book.epub")}">${d.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
+    : "";
+  const exportLine = d.output_path ? `<div class="m" id="prog-output-path">Output: ${esc(d.output_path)}</div>` : "";
   stage.innerHTML = `<div class="wrap">
     <div class="prog-hero"><div class="prog-cover">${esc(title.charAt(0))}</div>
       <div class="h"><div class="t">${esc(d.id)}</div>
-        <div class="m">${esc(d.provider)} / ${esc(d.model)} · ${esc(d.source_lang||"auto")} → ${esc(d.target_lang)}</div></div>
+        <div class="m">${esc(d.provider)} / ${esc(d.model)} · ${esc(d.source_lang||"auto")} → ${esc(d.target_lang)}</div>${exportLine}</div>
+      <span id="prog-download-slot">${dlLink}</span>
       <span class="badge ${badgeClass(d.status)}" id="progpill">${esc(d.status)}</span></div>
     <div class="prog-card">
       <div class="prog-top"><div class="prog-pct"><span id="pctv">0</span><small>%</small></div>
@@ -1113,10 +1240,29 @@ function handleSseFrame(state, frame) {
     try { updateState(JSON.parse(payload)); } catch (_) {}
   } else if (event === "done") {
     state.live = false;
+    state.finished = true;
     setLive(false, "finished");
     if (App.es instanceof AbortController) App.es.abort();
     App.es = null;
+    refreshProgressHero(state.id, 0);
+    refreshRuntimeSettings();
   }
+}
+async function refreshProgressHero(id, attempt) {
+  if (App.screen !== "progress" || App.selected !== id) return;
+  try {
+    const r = await bfFetch("/api/jobs/" + encodeURIComponent(id));
+    if (!r.ok || App.screen !== "progress" || App.selected !== id) return;
+    const d = await r.json();
+    if (d.status) setProgressStatus(d.status);
+    const slot = $("#prog-download-slot");
+    if (slot && d.output_exists && d.download_url && d.status !== "running") {
+      slot.innerHTML = `<a class="btn btn-primary" id="download-epub-btn" href="${esc(d.download_url)}" download="${esc(d.download_filename || "book.epub")}">${d.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`;
+    }
+    if ((d.status === "running" || !d.output_exists) && attempt < 20) {
+      setTimeout(() => refreshProgressHero(id, attempt + 1), 300);
+    }
+  } catch (_) {}
 }
 function closeStream() {
   if (App.es) {
@@ -1126,11 +1272,26 @@ function closeStream() {
 }
 async function bfRetry(id) {
   const btn = $("#retrybtn"), toast = $("#toast");
-  if (btn) btn.disabled = true; if (toast) toast.textContent = "submitting…";
+  if (btn) btn.disabled = true; if (toast) toast.textContent = "queuing retries…";
   try {
     const r = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/retry", { method: "POST" });
     const j = await r.json();
-    if (toast) toast.textContent = r.ok ? `marked ${j.retried} segment(s) — run: bookforge resume ${id}` : (j.error || "retry failed");
+    if (!r.ok) {
+      if (toast) toast.textContent = j.error || "retry failed";
+    } else {
+      const retried = Number(j.retried || 0);
+      const queued = j.retry_pending != null ? Number(j.retry_pending) : retried;
+      const unresolved = j.unresolved != null ? Number(j.unresolved) : queued;
+      if (toast) {
+        if (retried > 0 || queued > 0) {
+          toast.innerHTML = `Queued ${retried} segment${retried === 1 ? "" : "s"} for retry (${unresolved} unresolved · ${queued} queued). <button class="btn btn-primary" id="retry-resume-now" type="button" style="margin-left:8px" onclick="bfJobControl('${esc(id)}','resume')">Resume now</button>`;
+        } else {
+          toast.textContent = unresolved > 0
+            ? `No new segments queued (${unresolved} unresolved).`
+            : "No failed or needs-review segments to retry.";
+        }
+      }
+    }
   } catch (e) { if (toast) toast.textContent = "retry failed"; }
   if (btn) btn.disabled = false;
 }
@@ -1171,7 +1332,10 @@ async function bfJobControl(id, command, apiKey) {
     const j = await r.json();
     if (r.ok) {
       if (command === "pause") setProgressStatus("paused");
-      if (command === "resume") setProgressStatus("running");
+      if (command === "resume") {
+        setProgressStatus("running");
+        if (App.validation) delete App.validation[id];
+      }
       if (command === "stop") setProgressStatus("stopped");
       let message = `${command} requested`;
       if (command === "resume" && j.mode === "signaled") message = "Resume signaled to the live worker.";
@@ -1195,9 +1359,131 @@ function placeholder(stage, title, note) {
   stage.innerHTML = `<div class="wrap"><div class="pagehead"><div><h1>${title}</h1><p>${note}</p></div></div>
     <div class="empty">${App.selected ? "Loading…" : "Open a job from the library first."}</div></div>`;
 }
-function segTag(seg, flagged) {
+function reviewDraftsFor(jobId) {
+  App.reviewDrafts = App.reviewDrafts || {};
+  if (!App.reviewDrafts[jobId]) App.reviewDrafts[jobId] = {};
+  return App.reviewDrafts[jobId];
+}
+function reviewBlockValue(R, seg, block) {
+  const segDraft = R && R.drafts && seg && R.drafts[seg.segment_id];
+  if (segDraft && Object.prototype.hasOwnProperty.call(segDraft, block.block_id)) {
+    return segDraft[block.block_id];
+  }
+  return block.target_text || "";
+}
+function syncSegmentDraftState(R, seg) {
+  if (!R || !R.drafts || !seg) return;
+  const segDraft = R.drafts[seg.segment_id];
+  if (!segDraft) return;
+  const blocks = seg.blocks || [];
+  let dirty = false;
+  for (const block of blocks) {
+    if (Object.prototype.hasOwnProperty.call(segDraft, block.block_id)) {
+      if (segDraft[block.block_id] !== (block.target_text || "")) dirty = true;
+      else delete segDraft[block.block_id];
+    }
+  }
+  if (!dirty || !Object.keys(segDraft).length) delete R.drafts[seg.segment_id];
+}
+function segmentHasDraft(R, seg) {
+  return !!(R && R.drafts && seg && R.drafts[seg.segment_id] && Object.keys(R.drafts[seg.segment_id]).length);
+}
+function captureActiveReviewDraft() {
+  const R = App.review;
+  if (App.screen !== "review" || !R || !R.doc) return;
+  const seg = (R.doc.segments || [])[R.idx];
+  if (!seg) return;
+  const edits = Array.from(document.querySelectorAll(".rev-edit") || []);
+  if (!edits.length) return;
+  R.drafts[seg.segment_id] = R.drafts[seg.segment_id] || {};
+  for (const el of edits) {
+    const blockId = el.dataset && el.dataset.blockId;
+    if (blockId) R.drafts[seg.segment_id][blockId] = el.value;
+  }
+  syncSegmentDraftState(R, seg);
+}
+function dirtyReviewDraftCount() {
+  if (App.screen === "review") captureActiveReviewDraft();
+  const R = App.review;
+  if (!R || !R.drafts) return 0;
+  return Object.keys(R.drafts).filter(segId => R.drafts[segId] && Object.keys(R.drafts[segId]).length > 0).length;
+}
+function extractFormatMarkers(text) {
+  return String(text || "").match(/<\/?[mer]\d+\s*\/?>/g) || [];
+}
+function missingFormatMarkers(sourceText, draftText) {
+  const required = extractFormatMarkers(sourceText);
+  if (!required.length) return [];
+  const presentCounts = {};
+  for (const tok of extractFormatMarkers(draftText)) {
+    presentCounts[tok] = (presentCounts[tok] || 0) + 1;
+  }
+  const missing = [];
+  for (const tok of required) {
+    if (presentCounts[tok] > 0) presentCounts[tok]--;
+    else missing.push(tok);
+  }
+  return missing;
+}
+function renderMarkerGuardHtml(segmentId, block, currentValue) {
+  const required = extractFormatMarkers(block.source_text || "");
+  if (!required.length) return "";
+  const missing = missingFormatMarkers(block.source_text || "", currentValue);
+  if (missing.length) {
+    return `<div class="rev-markers missing" id="rev-markers-${esc(block.block_id)}" role="alert">
+      <span>Missing formatting markers:</span>
+      ${missing.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}
+      <button type="button" class="btn btn-ghost" style="padding:2px 8px;font-size:11px;margin-left:auto" onclick="bfReviewRestoreMarkers('${esc(segmentId)}','${esc(block.block_id)}')">Restore missing</button>
+    </div>`;
+  }
+  return `<div class="rev-markers" id="rev-markers-${esc(block.block_id)}">
+    <span>Protected formatting markers intact:</span>
+    ${required.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}
+  </div>`;
+}
+function bfReviewRestoreMarkers(segmentId, blockId) {
+  const R = App.review; if (!R || !R.doc) return;
+  const seg = (R.doc.segments || []).find(s => s.segment_id === segmentId);
+  const block = seg && (seg.blocks || []).find(b => b.block_id === blockId);
+  if (!block) return;
+  const current = reviewBlockValue(R, seg, block);
+  const missing = missingFormatMarkers(block.source_text || "", current);
+  if (!missing.length) return;
+  const restored = (current ? current + " " : "") + missing.join(" ");
+  bfReviewDraftInput(segmentId, blockId, restored);
+  const el = $(`#rev-edit-${blockId}`);
+  if (el) el.value = restored;
+}
+function bfReviewDraftInput(segmentId, blockId, value) {
+  const R = App.review; if (!R || !R.doc) return;
+  const seg = (R.doc.segments || []).find(s => s.segment_id === segmentId);
+  R.drafts = R.drafts || {};
+  R.drafts[segmentId] = R.drafts[segmentId] || {};
+  R.drafts[segmentId][blockId] = value;
+  if (seg) syncSegmentDraftState(R, seg);
+  const badge = $("#rev-draft-badge");
+  if (badge) {
+    const hasDraft = seg ? segmentHasDraft(R, seg) : true;
+    badge.textContent = hasDraft ? " · unsaved draft" : "";
+  }
+  if (seg) {
+    const block = (seg.blocks || []).find(b => b.block_id === blockId);
+    const guard = block && $(`#rev-markers-${blockId}`);
+    if (guard && block) {
+      const missing = missingFormatMarkers(block.source_text || "", value);
+      guard.className = missing.length ? "rev-markers missing" : "rev-markers";
+      const required = extractFormatMarkers(block.source_text || "");
+      guard.innerHTML = missing.length
+        ? `<span>Missing formatting markers:</span>${missing.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}<button type="button" class="btn btn-ghost" style="padding:2px 8px;font-size:11px;margin-left:auto" onclick="bfReviewRestoreMarkers('${esc(segmentId)}','${esc(blockId)}')">Restore missing</button>`
+        : `<span>Protected formatting markers intact:</span>${required.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}`;
+    }
+  }
+}
+function segTag(seg, flagged, hasDraft) {
+  if (hasDraft) return { label:"draft", cls:"warn" };
   if (flagged) return { label:"Flagged", cls:"bad" };
   if (seg.human_corrected) return { label:"corrected", cls:"" };
+  if (seg.status === "retry_pending") return { label:"queued", cls:"warn" };
   if (seg.status === "failed") return { label:"failed", cls:"bad" };
   if (seg.status === "needs_review") return { label:"review", cls:"warn" };
   if ((seg.soft_warnings || []).length) return { label:"check", cls:"warn" };
@@ -1207,19 +1493,46 @@ async function renderReview(stage) {
   const id = App.selected;
   if (!id) { placeholder(stage, "Review", "Side-by-side source and translation."); return; }
   stage.innerHTML = `<div class="review"><div class="rev-empty">Loading review…</div></div>`;
-  let doc;
+  let doc, jobMeta = null;
   try {
-    const r = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review");
+    const [r, jr] = await Promise.all([
+      bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review"),
+      bfFetch("/api/jobs/" + encodeURIComponent(id)).catch(() => null),
+    ]);
     doc = await r.json();
     if (!r.ok) { stage.innerHTML = `<div class="wrap"><div class="empty">${esc(doc.error || "Review is not available for this job.")}</div></div>`; return; }
+    if (jr && jr.ok) jobMeta = await jr.json();
   } catch (e) { stage.innerHTML = `<div class="wrap"><div class="empty">Could not load review.</div></div>`; return; }
-  App.review = { doc, idx: 0, filter: "all", hintOpen: false, hintText: "", notice: "" };
+  App.review = { jobId: id, doc, jobMeta, idx: 0, filter: "all", hintOpen: false, hintText: "", notice: "", canResume: false, resumeKeyPrompt: null, drafts: reviewDraftsFor(id) };
   drawReview();
+  if (jobMeta && jobMeta.status === "running") {
+    refreshReviewWhileRunning(id, 0);
+  }
 }
-function bfReviewPick(i) { App.review.idx = i; App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; drawReview(); }
-function bfReviewNav(d) { const n = (App.review.doc.segments || []).length; App.review.idx = Math.max(0, Math.min(n - 1, App.review.idx + d)); App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; drawReview(); }
-function bfReviewFilter(f) { App.review.filter = f; drawReview(); }
+async function refreshReviewWhileRunning(id, attempt) {
+  if (attempt >= 25 || App.screen !== "review" || App.selected !== id) return;
+  setTimeout(async () => {
+    if (App.screen !== "review" || App.selected !== id || !App.review || App.review.jobId !== id) return;
+    try {
+      const [r, jr] = await Promise.all([
+        bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review"),
+        bfFetch("/api/jobs/" + encodeURIComponent(id)).catch(() => null),
+      ]);
+      if (App.screen !== "review" || App.selected !== id || !App.review || App.review.jobId !== id) return;
+      if (r.ok) App.review.doc = await r.json();
+      if (jr && jr.ok) App.review.jobMeta = await jr.json();
+      drawReview();
+      if (App.review.jobMeta && App.review.jobMeta.status === "running") {
+        refreshReviewWhileRunning(id, attempt + 1);
+      }
+    } catch (_) {}
+  }, 300);
+}
+function bfReviewPick(i) { captureActiveReviewDraft(); App.review.idx = i; App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; App.review.canResume=false; drawReview(); }
+function bfReviewNav(d) { captureActiveReviewDraft(); const n = (App.review.doc.segments || []).length; App.review.idx = Math.max(0, Math.min(n - 1, App.review.idx + d)); App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; App.review.canResume=false; drawReview(); }
+function bfReviewFilter(f) { captureActiveReviewDraft(); App.review.filter = f; drawReview(); }
 async function bfReviewFlag() {
+  captureActiveReviewDraft();
   const R = App.review, seg = R.doc.segments[R.idx]; if (!seg) return;
   const next = !seg.flagged;
   try {
@@ -1231,10 +1544,24 @@ async function bfReviewFlag() {
   } catch (e) { window.alert(e.message || "flag update failed"); }
 }
 async function bfReviewSave() {
+  captureActiveReviewDraft();
   const R = App.review, seg = R && R.doc.segments[R.idx]; if (!seg) return;
   const status = $("#rev-save-status"), button = $("#rev-save");
-  const blocks = Array.from(document.querySelectorAll(".rev-edit")).map(el => ({ block_id: el.dataset.blockId, text: el.value }));
-  if (blocks.some(block => !block.text.trim())) { if (status) status.textContent = "every block needs translation text"; return; }
+  const domEdits = Array.from(document.querySelectorAll(".rev-edit") || []);
+  const blocks = domEdits.length
+    ? domEdits.map(el => ({ block_id: el.dataset.blockId, text: el.value }))
+    : (seg.blocks || []).map(block => ({ block_id: block.block_id, text: reviewBlockValue(R, seg, block) }));
+  if (blocks.some(block => !String(block.text || "").trim())) { if (status) status.textContent = "every block needs translation text"; return; }
+  for (const edited of blocks) {
+    const srcBlock = (seg.blocks || []).find(b => b.block_id === edited.block_id);
+    if (srcBlock && srcBlock.source_text) {
+      const missing = missingFormatMarkers(srcBlock.source_text, edited.text);
+      if (missing.length) {
+        if (status) status.textContent = `keep required formatting markers (${missing.join(", ")}) before saving`;
+        return;
+      }
+    }
+  }
   if (button) button.disabled = true; if (status) status.textContent = "saving and rebuilding…";
   try {
     const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/segments/${encodeURIComponent(seg.segment_id)}/translation`, {
@@ -1242,13 +1569,30 @@ async function bfReviewSave() {
     });
     const body = await r.json();
     if (!r.ok) throw new Error(body.error || "correction failed");
-    if (status) status.textContent = `saved · ${body.job_status}`;
+    if (R.drafts) delete R.drafts[seg.segment_id];
+    if (App.validation) delete App.validation[App.selected];
+    if (body.output_path || body.output_sha256 || body.download_url) {
+      R.jobMeta = Object.assign({}, R.jobMeta || {}, {
+        status: body.job_status || (R.jobMeta && R.jobMeta.status),
+        output_path: body.output_path || (R.jobMeta && R.jobMeta.output_path),
+        output_exists: body.output_exists != null ? body.output_exists : (R.jobMeta && R.jobMeta.output_exists),
+        output_is_draft: body.output_is_draft != null ? body.output_is_draft : (R.jobMeta && R.jobMeta.output_is_draft),
+        download_url: body.download_url != null ? body.download_url : (R.jobMeta && R.jobMeta.download_url),
+        download_filename: body.download_filename || (R.jobMeta && R.jobMeta.download_filename),
+        output_sha256: body.output_sha256 || (R.jobMeta && R.jobMeta.output_sha256),
+      });
+    }
+    R.notice = `saved · ${body.job_status}`;
+    R.canResume = false;
+    if (status) status.textContent = R.notice;
     const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(App.selected) + "/review");
-    R.doc = await refreshed.json(); drawReview();
+    if (refreshed.ok) R.doc = await refreshed.json();
+    drawReview();
   } catch (e) { if (status) status.textContent = e.message || "correction failed"; }
   finally { if (button) button.disabled = false; }
 }
 function bfReviewRetry() {
+  captureActiveReviewDraft();
   const R = App.review, seg = R && R.doc.segments[R.idx]; if (!seg || seg.human_corrected) return;
   R.hintOpen = true;
   const panel = $("#rev-hint-panel"), input = $("#rev-hint-text");
@@ -1269,8 +1613,9 @@ async function bfReviewStopForRetry() {
   } catch (e) { if (status) status.textContent = e.message || "stop failed"; }
 }
 async function bfReviewRetrySubmit() {
+  captureActiveReviewDraft();
   const R = App.review, seg = R && R.doc.segments[R.idx]; if (!seg) return;
-  const input = $("#rev-hint-text"), guidance = input ? input.value.trim() : "";
+  const input = $("#rev-hint-text"), guidance = input ? input.value.trim() : (R.hintText || "").trim();
   R.hintText = guidance;
   const status = $("#rev-save-status"); if (status) status.textContent = "queuing segment retry…";
   try {
@@ -1278,12 +1623,79 @@ async function bfReviewRetrySubmit() {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({guidance})
     });
     const body = await r.json(); if (!r.ok) throw new Error(body.error || "retry request failed");
-    seg.status = "retry_pending"; R.hintOpen=false; R.hintText=""; R.notice=`Retry queued. Resume ${App.selected}.`; drawReview();
+    seg.status = "retry_pending";
+    const segs = R.doc.segments || [];
+    const queued = body.queued_count != null ? Number(body.queued_count) : segs.filter(s => s.status === "retry_pending").length;
+    const unresolved = body.unresolved != null ? Number(body.unresolved) : segs.filter(s => s.status === "failed" || s.status === "needs_review" || s.status === "retry_pending").length;
+    R.hintOpen = false; R.hintText = ""; R.canResume = true; R.resumeKeyPrompt = null;
+    R.notice = `Retry queued (${unresolved} unresolved · ${queued} queued).`;
+    drawReview();
   } catch (e) { if (status) status.textContent = e.message || "retry request failed"; }
+}
+async function bfReviewRetryAll() {
+  captureActiveReviewDraft();
+  const R = App.review, id = App.selected; if (!R || !id) return;
+  const status = $("#rev-save-status"); if (status) status.textContent = "queuing unresolved segments…";
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
+    const body = await r.json(); if (!r.ok) throw new Error(body.error || "retry failed");
+    const retried = Number(body.retried || 0);
+    const queued = body.retry_pending != null ? Number(body.retry_pending) : retried;
+    const unresolved = body.unresolved != null ? Number(body.unresolved) : queued;
+    const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review");
+    if (refreshed.ok) R.doc = await refreshed.json();
+    R.canResume = retried > 0 || queued > 0;
+    R.resumeKeyPrompt = null;
+    R.notice = retried > 0 || queued > 0
+      ? `Queued ${retried} segment${retried === 1 ? "" : "s"} for retry (${unresolved} unresolved · ${queued} queued).`
+      : (unresolved > 0 ? `No new segments queued (${unresolved} unresolved).` : "No failed or needs-review segments to retry.");
+    drawReview();
+  } catch (e) { if (status) status.textContent = e.message || "retry failed"; }
+}
+async function bfReviewResumeNow(apiKey) {
+  captureActiveReviewDraft();
+  const R = App.review, id = App.selected; if (!R || !id) return;
+  const status = $("#rev-save-status"); if (status) status.textContent = "resuming job…";
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(apiKey ? { api_key: apiKey } : {}),
+    });
+    const j = await r.json();
+    if (r.ok) {
+      if (App.validation) delete App.validation[id];
+      if (R.jobMeta) R.jobMeta.status = "running";
+      R.resumeKeyPrompt = null;
+      R.canResume = false;
+      if (j.mode === "signaled") R.notice = "Resume signaled to the live worker.";
+      else if (j.mode === "spawned") R.notice = `Resume worker started${j.pid ? " (PID " + j.pid + ")" : ""}.`;
+      else if (j.mode === "launching") R.notice = "A resume worker is already starting.";
+      else R.notice = "Resume requested.";
+      drawReview();
+    } else if (j.requires_api_key) {
+      R.resumeKeyPrompt = j;
+      R.notice = `API key required for ${j.provider || "provider"}${j.api_key_env ? " (" + j.api_key_env + ")" : ""}.`;
+      drawReview();
+    } else {
+      if (status) status.textContent = j.error || "resume failed";
+    }
+  } catch (e) { if (status) status.textContent = "resume failed"; }
+}
+function bfReviewResumeWithKey() {
+  const input = $("#rev-resume-key"), status = $("#rev-save-status");
+  const apiKey = input ? input.value.trim() : "";
+  if (!apiKey) { if (status) status.textContent = "Paste the provider API key to resume."; return; }
+  if (input) input.value = "";
+  bfReviewResumeNow(apiKey);
 }
 function drawReview() {
   const R = App.review, doc = R.doc, segs = doc.segments || [];
   const flaggedCount = segs.filter(seg => seg.flagged).length;
+  const failedCount = segs.filter(seg => seg.status === "failed").length;
+  const reviewCount = segs.filter(seg => seg.status === "needs_review").length;
+  const retryQueuedCount = segs.filter(seg => seg.status === "retry_pending").length;
+  const unresolvedCount = failedCount + reviewCount + retryQueuedCount;
   const visible = segs.map((s, i) => ({ s, i })).filter(({ s }) => {
     if (R.filter === "flagged") return !!s.flagged;
     if (R.filter === "warnings") return (s.soft_warnings || []).length || (s.status !== "succeeded" && s.status !== "skipped_cached");
@@ -1292,38 +1704,64 @@ function drawReview() {
   const filters = [["all", `All ${segs.length}`], ["warnings", "To check"], ["flagged", `Flagged ${flaggedCount}`]];
   const rows = visible.map(({ s, i }) => {
     const flagged = !!s.flagged;
-    const tag = segTag(s, flagged);
+    const hasDraft = segmentHasDraft(R, s);
+    const tag = segTag(s, flagged, hasDraft);
     const ref = `${s.chapter_title || s.chapter_id} ¶${s.ordinal}`;
-    return `<div class="rev-row ${i === R.idx ? "on" : ""}" onclick="bfReviewPick(${i})">
+    return `<button type="button" class="rev-row ${i === R.idx ? "on" : ""}" ${i === R.idx ? 'aria-current="true"' : ""} onclick="bfReviewPick(${i})">
       <div class="r"><span class="ref">${esc(shorten(ref, 24))}</span><span class="rev-tag ${tag.cls}">${tag.label}</span></div>
-      <div class="prev">${esc(shorten(s.target_text || "—", 150))}</div></div>`;
+      <div class="prev">${esc(shorten(s.target_text || "—", 150))}</div></button>`;
   }).join("") || `<div style="padding:18px;color:var(--faint);font-size:12px">Nothing here.</div>`;
   const cur = segs[R.idx];
   const title = doc.source_book_title || titleFromPath(App.selected);
   const langs = `${esc(doc.source_language || "auto")} → ${esc(doc.target_language)}`;
+  const unresolvedParts = [];
+  if (failedCount) unresolvedParts.push(`${failedCount} failed`);
+  if (reviewCount) unresolvedParts.push(`${reviewCount} needs review`);
+  if (retryQueuedCount) unresolvedParts.push(`${retryQueuedCount} queued`);
+  const unresolvedSummary = unresolvedCount > 0
+    ? `<div class="m" id="rev-unresolved-summary" style="margin-top:6px;color:var(--warn)">${unresolvedCount} unresolved (${esc(unresolvedParts.join(" · "))})</div>
+       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+         ${failedCount + reviewCount > 0 ? `<button class="btn btn-ghost" id="rev-retry-all" style="padding:4px 8px;font-size:12px" onclick="bfReviewRetryAll()">Retry all unresolved</button>` : ""}
+         ${retryQueuedCount > 0 || (R.jobMeta && ["paused","stopped","needs_review","failed"].includes(R.jobMeta.status)) ? `<button class="btn btn-primary" id="rev-resume-now" style="padding:4px 8px;font-size:12px" onclick="bfReviewResumeNow()">Resume now</button>` : ""}
+       </div>`
+    : "";
   let main;
   if (!cur) {
     main = `<div class="rev-empty">No translated segments yet.</div>`;
   } else {
     const flagged = !!cur.flagged;
+    const hasDraft = segmentHasDraft(R, cur);
     const ref = `${cur.chapter_title || cur.chapter_id} ¶${cur.ordinal}`;
     const notes = (cur.soft_warnings || []).map(w =>
       `<div class="rev-note"><b>⚑ ${esc((w.kind || "note").replace(/_/g, " "))}</b> — ${esc(w.message || "")}</div>`).join("");
-    const blockEditors = (cur.blocks || []).map(block => `<div class="rev-block"><div class="rev-block-id">${esc(block.block_id)}</div><textarea class="rev-edit" data-block-id="${esc(block.block_id)}">${esc(block.target_text || "")}</textarea></div>`).join("");
+    const blockEditors = (cur.blocks || []).map(block => {
+      const val = reviewBlockValue(R, cur, block);
+      const markerGuard = renderMarkerGuardHtml(cur.segment_id, block, val);
+      return `<div class="rev-block"><label class="rev-block-id" for="rev-edit-${esc(block.block_id)}">${esc(block.block_id)}</label>${markerGuard}<textarea class="rev-edit" id="rev-edit-${esc(block.block_id)}" data-block-id="${esc(block.block_id)}" oninput="bfReviewDraftInput('${esc(cur.segment_id)}','${esc(block.block_id)}',this.value)">${esc(val)}</textarea></div>`;
+    }).join("");
     const hintPanel = `<div class="rev-hint" id="rev-hint-panel" ${R.hintOpen ? "" : "hidden"}><label for="rev-hint-text">Guidance for the next translation attempt (optional)</label><textarea id="rev-hint-text" oninput="App.review.hintText=this.value" placeholder="Explain terminology, tone, or a specific correction.">${esc(R.hintText || "")}</textarea><div class="note">Stop the job before queuing a retry. Running and paused jobs reject retry changes.</div><div class="actions"><button class="btn btn-primary" onclick="bfReviewRetrySubmit()">Queue retry</button><button class="btn btn-ghost" onclick="bfReviewRetryCancel()">Cancel</button><button class="btn btn-ghost" onclick="bfReviewStopForRetry()">Stop job</button></div></div>`;
-    main = `<div class="rev-bar"><span class="ref">${esc(ref)} · ${esc(cur.status)}${cur.human_corrected ? " · manual" : ""}</span>
+    const resumeInlineBtn = (R.canResume || retryQueuedCount > 0)
+      ? `<button class="btn btn-primary" id="rev-inline-resume" type="button" onclick="bfReviewResumeNow()">Resume now</button>`
+      : "";
+    const resumeKeyBox = R.resumeKeyPrompt
+      ? `<div class="rev-hint" id="rev-resume-key-panel"><label for="rev-resume-key">API key for ${esc(R.resumeKeyPrompt.provider || "provider")}${R.resumeKeyPrompt.api_key_env ? " (" + esc(R.resumeKeyPrompt.api_key_env) + ")" : ""}</label><input class="inp" id="rev-resume-key" type="password" autocomplete="off" placeholder="Paste API key"><div class="actions"><button class="btn btn-primary" id="rev-resume-key-submit" type="button" onclick="bfReviewResumeWithKey()">Supply key &amp; resume</button></div></div>`
+      : "";
+    main = `<div class="rev-bar"><span class="ref">${esc(ref)} · ${esc(cur.status)}${cur.human_corrected ? " · manual" : ""}<span id="rev-draft-badge">${hasDraft ? " · unsaved draft" : ""}</span></span>
         <div class="rev-nav"><button class="rev-flag ${flagged ? "on" : ""}" onclick="bfReviewFlag()">⚑ ${flagged ? "Flagged" : "Flag"}</button>
           <button class="rev-btn" onclick="bfReviewNav(-1)">←</button><button class="rev-btn" onclick="bfReviewNav(1)">→</button></div></div>
       <div class="rev-cols scr">
         <div class="rev-col"><div class="cl">Source · ${esc(doc.source_language || "auto")}</div><div class="rev-text">${esc(cur.source_text)}</div></div>
-        <div class="rev-col tgt"><div class="cl">Translation · ${esc(doc.target_language)}</div>${blockEditors}<div class="rev-save-row"><button class="btn btn-primary" id="rev-save" onclick="bfReviewSave()">Save & rebuild</button><button class="btn btn-ghost" onclick="bfReviewRetry()" ${cur.human_corrected ? "disabled" : ""}>Re-translate with hint</button><span class="rev-save-status" id="rev-save-status">${R.notice || (cur.human_corrected ? "human correction saved" : "")}</span></div>${hintPanel}${notes}</div>
+        <div class="rev-col tgt"><div class="cl">Translation · ${esc(doc.target_language)}</div>${blockEditors}<div class="rev-save-row"><button class="btn btn-primary" id="rev-save" onclick="bfReviewSave()">Save & rebuild</button><button class="btn btn-ghost" onclick="bfReviewRetry()" ${cur.human_corrected ? "disabled" : ""}>Re-translate with hint</button>${resumeInlineBtn}<span class="rev-save-status" id="rev-save-status">${esc(R.notice || (cur.human_corrected ? "human correction saved" : ""))}</span></div>${resumeKeyBox}${hintPanel}${notes}</div>
       </div>`;
   }
   $("#stage").innerHTML = `<div class="review">
     <div class="rev-list"><div class="lh"><div class="t">${esc(shorten(title, 32))}</div>
         <div class="m">${langs} · ${segs.length} segments</div>
         <div class="m" title="Latest saved checkpoints at primary model rates, including fallback results. Excludes replaced checkpoints and separate QA/double-check calls.">Saved checkpoints: ${fmtCost(doc.totals && doc.totals.estimated_cost_usd)}</div>
-        <div class="rev-filters">${filters.map(([f, l]) => `<div class="rev-filter ${R.filter === f ? "on" : ""}" onclick="bfReviewFilter('${f}')">${esc(l)}</div>`).join("")}</div></div>
+        ${R.jobMeta && R.jobMeta.output_path ? `<div class="m" id="rev-output-path" style="font-size:11px;word-break:break-all">Output: ${esc(R.jobMeta.output_path)}</div>` : ""}
+        ${R.jobMeta && R.jobMeta.output_exists && R.jobMeta.download_url ? `<div style="margin-top:8px"><a class="btn btn-primary" id="rev-download-epub" style="padding:5px 10px;font-size:12px" href="${esc(R.jobMeta.download_url)}" download="${esc(R.jobMeta.download_filename || "book.epub")}">${R.jobMeta.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a></div>` : ""}
+        ${unresolvedSummary}
+        <div class="rev-filters">${filters.map(([f, l]) => `<button type="button" class="rev-filter ${R.filter === f ? "on" : ""}" aria-pressed="${R.filter === f ? "true" : "false"}" onclick="bfReviewFilter('${f}')">${esc(l)}</button>`).join("")}</div></div>
       <div class="rev-rows scr">${rows}</div></div>
     <div class="rev-main">${main}</div></div>`;
 }
@@ -1331,7 +1769,24 @@ async function renderValidation(stage) {
   const id = App.selected;
   if (!id) { placeholder(stage, "Validation", "EPUBCheck and structural validators."); return; }
   App.validation = App.validation || {};
-  if (App.validation[id]) { drawValidation(App.validation[id]); } else { runValidation(); }
+  const cached = App.validation[id];
+  if (!cached || !cached.output_sha256) {
+    return runValidation();
+  }
+  try {
+    const r = await bfFetch("/api/jobs/" + encodeURIComponent(id));
+    if (App.screen !== "validation" || App.selected !== id) return;
+    if (r.ok) {
+      const detail = await r.json();
+      if (App.screen !== "validation" || App.selected !== id) return;
+      if (detail && detail.output_sha256 && detail.output_sha256 === cached.output_sha256) {
+        drawValidation(cached);
+        return;
+      }
+    }
+  } catch (_) {}
+  delete App.validation[id];
+  return runValidation();
 }
 async function runValidation() {
   const id = App.selected;
@@ -1357,6 +1812,11 @@ function drawValidation(rep) {
   const ecUnavailable = ec.status === "unavailable";
   const sub = ec.ran ? `EPUBCheck ${esc(ec.version || "")} · ${esc(ec.status)}. BookForge validators: ${esc(bf.status || "-")}.`
     : `EPUBCheck not run. BookForge validators: ${esc(bf.status || "-")}.`;
+  const validatedAt = rep.validated_at_ms ? ` · Validated ${esc(new Date(rep.validated_at_ms).toLocaleString())}` : "";
+  const outputMeta = rep.output_path ? `<div class="s">Output: ${esc(rep.output_path)}${validatedAt}</div>` : (validatedAt ? `<div class="s">${validatedAt.slice(3)}</div>` : "");
+  const dlBtn = rep.download_url
+    ? `<a class="btn btn-primary" id="val-download-epub" href="${esc(rep.download_url)}" download="${esc(rep.download_filename || "book.epub")}">${rep.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
+    : "";
   const note = ecUnavailable ? `<div class="val-note">EPUBCheck is unavailable — install <b>epubcheck</b> on PATH or set <b>BOOKFORGE_EPUBCHECK</b> to include the reader-compatibility pass. BookForge's own structural validators still ran.</div>` : "";
   const rows = msgs.length ? msgs.map(m => {
     const cls = sevRank(m.severity);
@@ -1366,7 +1826,8 @@ function drawValidation(rep) {
   }).join("") : `<div class="val-item"><span class="val-dot good">✓</span><div class="m"><div class="mt">No issues reported.</div></div></div>`;
   $("#stage").innerHTML = `<div class="wrap">
     <div class="val-hero"><div class="val-icon ${overall}">${overall === "bad" ? "✗" : overall === "warn" ? "!" : "✓"}</div>
-      <div class="h"><div class="t">${title}</div><div class="s">${sub}</div></div>
+      <div class="h"><div class="t">${title}</div><div class="s">${sub}</div>${outputMeta}</div>
+      ${dlBtn}
       <button class="btn btn-ghost" onclick="bfRevalidate()">Re-run check</button></div>
     ${note}
     <div class="val-stats">

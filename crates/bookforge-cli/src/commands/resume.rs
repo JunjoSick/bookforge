@@ -14,19 +14,16 @@ use bookforge_core::{
     config::{DoubleCheckMode, FallbackScope},
     merge_scope_terms,
     progress::now_ms,
-    segment::{
-        BlockTranslation, Segment, SegmentStatus, build_segments, compute_cache_namespace,
-        compute_cache_namespace_v1,
-    },
+    segment::{BlockTranslation, Segment, SegmentStatus, build_segments},
     select_glossary_for_segments,
 };
-use bookforge_epub::{read_epub, rebuild_epub_with_options};
+use bookforge_epub::read_epub;
 use bookforge_llm::{
     ContextRegistry, ContextRunConfig, EntityRunConfig, GlossaryRunConfig, MockProvider,
     OpenAiCompatibleConfig, OpenAiCompatibleProvider, QaSegmentReview, SegmentTranslation,
     StyleRunConfig, TranslationRunConfig, run_double_check,
 };
-use bookforge_store::{JobRecord, JobStore, StoredBlockTranslation};
+use bookforge_store::{JobRecord, JobStatus, JobStore, StoredBlockTranslation};
 use clap::Args;
 
 const PAUSED_RESUME_WAIT: Duration = Duration::from_secs(10);
@@ -34,20 +31,35 @@ const PAUSED_RESUME_POLL: Duration = Duration::from_millis(250);
 
 use crate::{
     QaMode,
-    commands::{reconfigure, validate},
-    performance::performance_summary_from_events,
-    report::{ReportInput, TranslationQaInput, persist_qa_reviews_best_effort, write_report},
+    commands::{
+        reconfigure,
+        workflow::{
+            self, PublicationIncompletePolicy, PublicationMode, PublicationValidation,
+            PublishOutcome, PublishRequest, check_saved_plan, compatible_namespace,
+            load_saved_snapshot as load_resume_snapshot,
+        },
+    },
+    report::persist_qa_reviews_best_effort,
 };
 
+#[cfg(test)]
+use bookforge_core::segment::{compute_cache_namespace, compute_cache_namespace_v1};
+
+#[cfg(test)]
+use super::translate::mark_job_finished;
 use super::translate::{
     CacheContext, CheckpointRunContext, FallbackPassConfig, ProgressRequestProvider,
-    apply_cached_translations, apply_double_check_corrections, job_was_stopped, mark_job_finished,
-    mock_mode, persist_corrected_translations, print_stopped_resume_hint,
+    apply_cached_translations, apply_double_check_corrections, job_was_stopped, mock_mode,
+    persist_corrected_translations, print_stopped_resume_hint,
     qa_reviews_for_mode_with_max_output_tokens, run_checkpointed_translation, run_fallback_pass,
 };
 
 #[derive(Debug, Args)]
 pub struct ResumeArgs {
+    /// Check saved input, extraction rules and all segments without resuming or migrating the job.
+    #[arg(long)]
+    pub check: bool,
+
     pub job_id: String,
 
     #[arg(long)]
@@ -93,7 +105,7 @@ pub struct ResumeArgs {
     #[arg(long, default_value_t = false)]
     pub validate_output: bool,
 
-    /// Treat EPUBCheck warnings as errors. Implies --validate-output.
+    /// Require EPUBCheck and treat its warnings as errors. Implies --validate-output.
     #[arg(long, default_value_t = false)]
     pub strict_epubcheck: bool,
 
@@ -154,6 +166,22 @@ pub struct ResumeArgs {
     #[arg(long, value_enum)]
     pub fallback_only: Option<FallbackScope>,
 
+    /// Override whole-job request budget ceiling (cumulative across resumes).
+    #[arg(long, value_parser = crate::accounting::positive_u64_budget)]
+    pub max_job_requests: Option<u64>,
+
+    /// Override whole-job combined input + output token budget ceiling.
+    #[arg(long, value_parser = crate::accounting::positive_u64_budget)]
+    pub max_job_tokens: Option<u64>,
+
+    /// Override whole-job USD spend ceiling (fails closed on unknown pricing/billing).
+    #[arg(long, value_parser = crate::accounting::positive_usd_budget)]
+    pub max_job_cost_usd: Option<f64>,
+
+    /// Skip cross-job translation cache lookup for remaining pending segments.
+    #[arg(long, alias = "fresh", default_value_t = false)]
+    pub no_cache: bool,
+
     #[arg(
         long,
         default_value_t = false,
@@ -166,6 +194,31 @@ pub async fn run(
     args: ResumeArgs,
     cancel_token: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    if args.check {
+        let store = JobStore::open_read_only(".bookforge/jobs.sqlite")?;
+        let preflight = workflow::preflight_saved_job_readonly(&store, &args.job_id)?;
+        println!(
+            "Compatible input and segment plan for job {}",
+            preflight.job.id
+        );
+        println!(
+            "Producer: {}",
+            preflight
+                .snapshot
+                .finalize
+                .producer
+                .as_deref()
+                .unwrap_or("unknown (legacy job)")
+        );
+        println!("Current build: {}", super::translate::producer());
+        if let Some(pending) = preflight.pending_publication {
+            println!(
+                "Pending publication: interrupted during {} publication ({}); run `bookforge resume {}` to recover.",
+                pending.kind, pending.publication_id, preflight.job.id
+            );
+        }
+        return Ok(());
+    }
     let store = JobStore::open_default()?;
     // Canonical open point: drain warn-on-open storage diagnostics so legacy
     // unknown statuses / skipped hardening are visible at resume start.
@@ -185,11 +238,26 @@ pub async fn run(
     // overrides, paths, and flags BEFORE acquiring the launch claim or
     // touching the job's status/control state. A failed validation leaves the
     // prior status and control file exactly as they were.
-    let mut snapshot = load_resume_snapshot(&store, &args.job_id)?;
+    let _publication = super::output::lock_job(&store, &job.id)?;
+    let job = store
+        .get_job(&args.job_id)?
+        .ok_or_else(|| anyhow::anyhow!("unknown job '{}'", args.job_id))?;
+    let snapshot = check_saved_plan(&store, &job)?;
     let overrides = load_resume_overrides_for_status(&args.job_id, &job.status)?;
-    validate_resume_snapshot(&args.job_id, &snapshot)?;
-    let _validated_input = resolve_job_input(&job, &snapshot)?;
-    let _validated_output = resume_output_path(&args, &snapshot)?;
+    let output = resume_output_path(&args, &snapshot)?;
+    let progress_jsonl = args
+        .progress_jsonl
+        .clone()
+        .or_else(|| snapshot.events_path.clone());
+    super::output::preflight_saved_job(
+        &store,
+        &job,
+        &snapshot,
+        &output,
+        progress_jsonl.as_deref(),
+    )?;
+    let _export =
+        super::output::reserve_export(&store, Some(&job), &output, progress_jsonl.as_deref())?;
     // Flag validation is cheap and IO-free; run it up front so a bad flag
     // combination (e.g. --fallback-provider without --fallback-model) never
     // reaches a mutated job.
@@ -205,16 +273,60 @@ pub async fn run(
     if !args.force {
         ensure_no_live_worker(&args.job_id)?;
     }
+    let recovered = workflow::recover_pending_publication(&store, &job.id)?;
+    if let super::output::PublicationRecovery::RolledForward {
+        target_status,
+        output_path,
+        report_markdown_path,
+        ..
+    } = recovered
+    {
+        let has_explicit_rerun_override = args.output.is_some()
+            || args.progress_jsonl.is_some()
+            || args.qa.is_some()
+            || args.double_check.is_some()
+            || args.fallback_provider.is_some()
+            || args.fallback_model.is_some()
+            || args.fallback_base_url.is_some()
+            || args.fallback_api_key_env.is_some()
+            || args.fallback_only.is_some()
+            || args.validate_output
+            || args.strict_epubcheck;
+        if !has_explicit_rerun_override
+            && target_status != "failed"
+            && store.resumable_segment_ids(&job.id)?.is_empty()
+        {
+            reconfigure::clear_overrides_for_job(&job.id)?;
+            if human_stdout_enabled(args.ui)
+                && let Some(summary) = store.summary(&job.id)?
+            {
+                let report_md = report_markdown_path
+                    .unwrap_or_else(|| crate::report::report_paths(&output_path).markdown);
+                crate::commands::translate::print_run_summary(
+                    &summary,
+                    &job.provider,
+                    &job.model,
+                    &output_path,
+                    &report_md,
+                    &job.id,
+                );
+            }
+            if target_status == "needs_review" {
+                crate::exit_code::request(crate::exit_code::COMPLETED_WITH_FAILURES);
+            }
+            return Ok(());
+        }
+    }
+    let job = store
+        .get_job(&args.job_id)?
+        .ok_or_else(|| anyhow::anyhow!("unknown job '{}'", args.job_id))?;
+    let mut snapshot = load_resume_snapshot(&store, &job.id)?;
     let mut launch_claim = acquire_or_adopt_launch_claim(&args.job_id)?;
     // Check the lease again now that the claim is held: a worker that started
     // between the first check and the claim must not be double-run.
     if !args.force {
         ensure_no_live_worker(&args.job_id)?;
     }
-    let progress_jsonl = args
-        .progress_jsonl
-        .clone()
-        .or_else(|| snapshot.events_path.clone());
     // UI-2: hand the TUI the worker's cancel token so quitting an attached
     // `resume --ui tui` actually cancels the run at the next safe boundary
     // instead of leaving a headless worker spending in the background.
@@ -241,7 +353,7 @@ pub async fn run(
         // Hard failures must not strand the job row in "running" forever
         // (CLI-5); an honest terminal status beats silent limbo.
         if let Ok(Some(record)) = store.get_job(&args.job_id)
-            && matches!(record.status.as_str(), "running" | "queued")
+            && workflow::should_mark_failed_on_hard_error(&record.job_status())
         {
             tracing::warn!(
                 job_id = %args.job_id,
@@ -257,10 +369,7 @@ pub async fn run(
     // so record the interrupted state instead of pretending nothing happened.
     if cancel_token.is_cancelled()
         && let Ok(Some(record)) = store.get_job(&args.job_id)
-        && matches!(
-            record.status.as_str(),
-            "running" | "queued" | "retry_pending" | "interrupted"
-        )
+        && workflow::should_mark_interrupted_on_cancel(&record.job_status())
     {
         let _ = store.mark_job_interrupted(&args.job_id);
         if human_stdout_enabled(args.ui) {
@@ -302,11 +411,10 @@ fn load_resume_overrides_for_status(
     job_id: &str,
     job_status: &str,
 ) -> Result<Option<reconfigure::RunConfigOverrides>> {
-    match job_status {
-        "paused" | "stopped" | "interrupted" | "retry_pending" | "needs_review" | "failed" => {
-            reconfigure::load_overrides_for_job(job_id)
-        }
-        _ => Ok(None),
+    if workflow::job_status_accepts_saved_overrides(&JobStatus::from_db_text(job_status)) {
+        reconfigure::load_overrides_for_job(job_id)
+    } else {
+        Ok(None)
     }
 }
 
@@ -337,48 +445,6 @@ Only use --force if the paused process is gone; otherwise it can double-run the 
     )
 }
 
-fn load_resume_snapshot(store: &JobStore, job_id: &str) -> Result<RunConfigSnapshot> {
-    let Some(snapshot) = store.load_job_config_snapshot(job_id)? else {
-        anyhow::bail!(
-            "job '{}' does not have a run configuration snapshot; it cannot be resumed deterministically",
-            job_id
-        );
-    };
-    Ok(snapshot)
-}
-
-/// Complete-but-compatible snapshot guard: resume requires the fields that
-/// make a deterministic re-run possible. Called before any status/control
-/// mutation so an incomplete snapshot can never leave a half-resumed job.
-fn validate_resume_snapshot(job_id: &str, snapshot: &RunConfigSnapshot) -> Result<()> {
-    let mut missing = Vec::new();
-    if snapshot.target_language.trim().is_empty() {
-        missing.push("target language");
-    }
-    if snapshot.provider.trim().is_empty() {
-        missing.push("provider");
-    }
-    if snapshot.model.trim().is_empty() {
-        missing.push("model");
-    }
-    if snapshot.prompt_version.trim().is_empty() {
-        missing.push("prompt version");
-    }
-    if snapshot.cache_namespace.trim().is_empty() {
-        missing.push("cache namespace");
-    }
-    if !missing.is_empty() {
-        anyhow::bail!(
-            "job '{job_id}' has an incomplete run configuration snapshot; missing: {}",
-            missing.join(", ")
-        );
-    }
-    Ok(())
-}
-
-/// Resolve and sanity-check the output path before any mutation. Creates the
-/// parent directory (idempotent) so a later rebuild cannot fail on a missing
-/// parent after the job was already marked running.
 fn resume_output_path(args: &ResumeArgs, snapshot: &RunConfigSnapshot) -> Result<PathBuf> {
     let output = args
         .output
@@ -386,16 +452,6 @@ fn resume_output_path(args: &ResumeArgs, snapshot: &RunConfigSnapshot) -> Result
         .unwrap_or_else(|| snapshot.output_path.clone());
     if output.is_dir() {
         anyhow::bail!("output path '{}' is a directory", output.display());
-    }
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            anyhow::anyhow!(
-                "cannot create output directory '{}': {error}",
-                parent.display()
-            )
-        })?;
     }
     Ok(output)
 }
@@ -638,47 +694,13 @@ async fn run_pipeline(
         }
     };
     glossary.run_config.guidance_by_segment = store.load_retry_guidance(&job.id)?;
-    let cache_namespace = if legacy_cache_namespace {
-        compute_cache_namespace_v1(
-            settings.segmentation.max_segment_tokens,
-            settings.segmentation.context_tokens,
-            settings.profile.namespace_str(),
-            settings.batch.enabled,
-            prompt_version,
-        )
-    } else {
-        compute_cache_namespace(
-            settings.segmentation.max_segment_tokens,
-            settings.segmentation.context_tokens,
-            settings.profile.namespace_str(),
-            settings.batch.enabled,
-            prompt_version,
-            &glossary.fingerprint,
-            if snapshot.style_rendered_block.is_empty() {
-                ""
-            } else {
-                snapshot.style_fingerprint.as_str()
-            },
-            if snapshot.entities_rendered_block.is_empty() {
-                ""
-            } else {
-                snapshot.entities_fingerprint.as_str()
-            },
-        )
-    };
-    if cache_namespace != snapshot.cache_namespace {
-        anyhow::bail!(
-            "resume cache namespace mismatch for job '{}': snapshot={}, recomputed={}",
-            job.id,
-            snapshot.cache_namespace,
-            cache_namespace
-        );
-    }
+    let cache_namespace =
+        compatible_namespace(&job.id, snapshot, &settings, &glossary.fingerprint)?;
     // The rebuilt contract matches, so this resume now owns the job. Until here
     // nothing was changed: a rejected resume leaves the status, the saved paths
     // and any pending control command exactly as they were.
     clear_preflight_control(&control_path, initial_control_revision)?;
-    if (job.status == "paused" && args.force) || job.status == "stopped" {
+    if workflow::should_mark_running_for_resume(&job.job_status(), args.force) {
         store.mark_job_running_for_resume(&job.id)?;
     }
     if args.output.is_some() {
@@ -688,6 +710,23 @@ async fn run_pipeline(
     if let Some(path) = args.progress_jsonl.clone() {
         store.update_job_event_path(&job.id, &path)?;
         snapshot.events_path = Some(path);
+    }
+    let mut budget_updated = false;
+    if let Some(max_requests) = args.max_job_requests {
+        snapshot.budget.max_requests = Some(max_requests);
+        budget_updated = true;
+    }
+    if let Some(max_tokens) = args.max_job_tokens {
+        snapshot.budget.max_tokens = Some(max_tokens);
+        budget_updated = true;
+    }
+    if let Some(max_cost_usd) = args.max_job_cost_usd {
+        snapshot.budget.max_cost_micros =
+            bookforge_core::JobBudgetSnapshot::usd_to_micros(max_cost_usd);
+        budget_updated = true;
+    }
+    if budget_updated {
+        store.update_job_config_snapshot(&job.id, snapshot)?;
     }
     // Recheck accepted provider output only after the saved input and prompt
     // contract passed preflight, and before it can seed translation context.
@@ -767,20 +806,25 @@ async fn run_pipeline(
         .filter(|segment| !retry_pending_ids.contains(&segment.id.0))
         .cloned()
         .collect::<Vec<_>>();
-    let cached_translations = apply_cached_translations(
-        &segments,
-        &cacheable_pending_segments,
-        CacheContext {
-            store,
-            job_id: &job.id,
-            prompt_version,
-            provider: &snapshot.provider,
-            model: &snapshot.model,
-            source_lang: snapshot.source_language.as_deref(),
-            target_lang: &snapshot.target_language,
-            cache_namespace: &cache_namespace,
-        },
-    )?;
+    let cache_policy = store.load_job_cache_policy(&job.id)?;
+    let cached_translations = if args.no_cache || cache_policy.bypass_cache {
+        Vec::new()
+    } else {
+        apply_cached_translations(
+            &segments,
+            &cacheable_pending_segments,
+            CacheContext {
+                store,
+                job_id: &job.id,
+                prompt_version,
+                provider: &snapshot.provider,
+                model: &snapshot.model,
+                source_lang: snapshot.source_language.as_deref(),
+                target_lang: &snapshot.target_language,
+                cache_namespace: &cache_namespace,
+            },
+        )?
+    };
     let pending_segments =
         select_pending_segments(&segments, &store.resumable_segment_ids(&job.id)?)?;
     progress.emit(ProgressEvent::CacheScanFinished {
@@ -790,12 +834,24 @@ async fn run_pipeline(
     });
     emit_restored_progress(store, &job.id, &pending_segments, progress.as_ref())?;
     store.mark_job_running(&job.id)?;
+    let prior_ledger = store.job_attempt_ledger_summary(&job.id)?;
+    let ledger = crate::accounting::JobLedgerHandle::new_with_budget(
+        store.path().to_path_buf(),
+        job.id.clone(),
+        snapshot.budget.clone(),
+        &prior_ledger,
+        Some(pause_signal.clone()),
+        progress.clone(),
+    );
 
     if !pending_segments.is_empty() {
         match job.provider.as_str() {
             "mock" => {
                 let provider =
-                    MockProvider::new(mock_mode(&snapshot.model), &snapshot.target_language);
+                    MockProvider::new(mock_mode(&snapshot.model), &snapshot.target_language)
+                        .with_attempt_observer(
+                            ledger.observer(bookforge_llm::AttemptPhase::Primary),
+                        );
                 run_checkpointed_translation(
                     provider,
                     &pending_segments,
@@ -818,7 +874,8 @@ async fn run_pipeline(
                 let provider = OpenAiCompatibleProvider::new_with_cancel(
                     provider_config,
                     stop_cancel_token.clone(),
-                )?;
+                )?
+                .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Primary));
                 run_checkpointed_translation(
                     provider,
                     &pending_segments,
@@ -839,12 +896,16 @@ async fn run_pipeline(
             provider => anyhow::bail!("cannot resume unsupported provider '{provider}'"),
         }?;
     }
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(store, &job.id, &reason, print_stdout)?;
+        return Ok(());
+    }
     if job_was_stopped(store, &job.id)? {
         return Ok(());
     }
 
     let mut stored_blocks = store.load_block_translations(&job.id)?;
-    let mut segment_records = store.segment_records(&job.id)?;
+    let segment_records = store.segment_records(&job.id)?;
     let mut translations =
         rebuild_segment_translations(&segments, &stored_blocks, &segment_records);
     let mut control_poller = crate::control::ControlFilePoller::new_with_stop_cancel(
@@ -874,8 +935,13 @@ async fn run_pipeline(
         args.qa_max_output_tokens,
         progress.clone(),
         stop_cancel_token.clone(),
+        &ledger,
     )
     .await?;
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(store, &job.id, &reason, print_stdout)?;
+        return Ok(());
+    }
     if matches!(
         control_poller
             .wait_until_running_or_stopped(&pause_signal)
@@ -900,10 +966,15 @@ async fn run_pipeline(
         &run_config,
         Some(&mut control_poller),
         progress.clone(),
+        Some(&ledger),
         print_stdout,
     )
     .await?;
     translations = fallback_translations;
+    if let Some(reason) = ledger.budget_exceeded_reason() {
+        crate::accounting::finalize_budget_exceeded_stop(store, &job.id, &reason, print_stdout)?;
+        return Ok(());
+    }
     if matches!(
         control_poller
             .wait_until_running_or_stopped(&pause_signal)
@@ -942,15 +1013,36 @@ async fn run_pipeline(
             &double_check_runtime.settings,
             progress.clone(),
             stop_cancel_token.clone(),
+            &ledger,
         )
         .await
         {
             Ok(changed_segment_ids) => changed_segment_ids,
+            Err(_) if ledger.budget_exceeded_reason().is_some() => {
+                if let Some(reason) = ledger.budget_exceeded_reason() {
+                    crate::accounting::finalize_budget_exceeded_stop(
+                        store,
+                        &job.id,
+                        &reason,
+                        print_stdout,
+                    )?;
+                }
+                return Ok(());
+            }
             Err(_) if pause_signal.is_stopped() => {
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
+        if let Some(reason) = ledger.budget_exceeded_reason() {
+            crate::accounting::finalize_budget_exceeded_stop(
+                store,
+                &job.id,
+                &reason,
+                print_stdout,
+            )?;
+            return Ok(());
+        }
         persist_corrected_translations(
             store,
             &job.id,
@@ -970,25 +1062,12 @@ async fn run_pipeline(
             return Ok(());
         }
     }
+    // The performance report reads the JSONL log while the reporter is still running.
+    progress.flush().await?;
     let block_translations = rebuild_block_translations(&segments, &stored_blocks, &translations);
     let rebuild_options = super::translate::rebuild_options_from_snapshot(snapshot);
-    rebuild_epub_with_options(&book, &block_translations, &output, &rebuild_options)?;
     let validation_runtime = job_runtime_settings.borrow().clone();
-    if validation_runtime.validate_output {
-        let validation_path = validate::default_report_path(&output);
-        let validation = validate::validate_and_write(&output, &validation_path, strict_epubcheck)?;
-        if print_stdout {
-            println!("Validation report: {}", validation_path.display());
-        }
-        if validation.failed {
-            store.mark_job_failed(&job.id)?;
-            anyhow::bail!(
-                "rebuilt EPUB failed validation; see {}",
-                validation_path.display()
-            );
-        }
-    }
-    loop {
+    let (job, summary, artifact, report) = loop {
         if matches!(
             control_poller
                 .wait_until_running_or_stopped(&pause_signal)
@@ -997,61 +1076,55 @@ async fn run_pipeline(
         ) {
             return Ok(());
         }
-        if mark_job_finished(store, &job.id, &translations)? {
-            break;
-        }
-        if job_was_stopped(store, &job.id)? {
-            return Ok(());
-        }
-    }
-    segment_records = store.segment_records(&job.id)?;
-
-    let job = store
-        .get_job(&job.id)?
-        .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after resume", job.id))?;
-    let summary = store
-        .summary(&job.id)?
-        .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after resume", job.id))?;
-    let qa_inputs = translations
-        .iter()
-        .map(|translation| {
-            TranslationQaInput::new(
-                translation.segment_id.0.clone(),
-                matches!(
-                    translation.status,
-                    SegmentStatus::Succeeded | SegmentStatus::SkippedCached
-                ),
-                translation.joined_text(),
-            )
+        let validation = if validation_runtime.validate_output {
+            PublicationValidation::OutputValidator {
+                strict_epubcheck,
+                print_stdout,
+                preserve_draft_dir_on_failure: true,
+            }
+        } else {
+            PublicationValidation::None
+        };
+        let events_path = snapshot.events_path.clone();
+        let publish_outcome = workflow::publish_job(PublishRequest {
+            store,
+            job,
+            book: &book,
+            segments: &segments,
+            block_translations: &block_translations,
+            output_path: &output,
+            events_path: events_path.as_deref(),
+            rebuild_options: &rebuild_options,
+            validation,
+            incomplete_policy: PublicationIncompletePolicy::KeepDraftAndRecordReports,
+            mode: PublicationMode::Resume {
+                translations: &translations,
+                qa_reviews: &qa_reviews,
+                snapshot,
+            },
         })
-        .collect::<Vec<_>>();
-    let corrected_segments = store
-        .load_terminal_segment_translations(&job.id)?
-        .iter()
-        .filter(|translation| translation.human_corrected)
-        .count();
-    let report = write_report(ReportInput {
-        job: &job,
-        summary: &summary,
-        segments: &segments,
-        segment_records: &segment_records,
-        translations: &qa_inputs,
-        qa_reviews: &qa_reviews,
-        qa_findings: store.segment_qa_findings(&job.id)?,
-        performance: snapshot
-            .events_path
-            .as_ref()
-            .and_then(|path| performance_summary_from_events(path).ok().flatten()),
-        output: &output,
-        corrected_segments,
-    })?;
-    store.update_job_report_paths(&job.id, &report.json, &report.markdown)?;
-    snapshot.report_json_path = Some(report.json.clone());
-    snapshot.report_markdown_path = Some(report.markdown.clone());
-    store.update_job_config_snapshot(&job.id, snapshot)?;
+        .inspect_err(|_| {
+            let _ = store.mark_job_failed(&job.id);
+        })?;
+        match publish_outcome {
+            PublishOutcome::Published(published) => {
+                break (
+                    published.job,
+                    published.summary,
+                    published.artifact_path,
+                    published.reports,
+                );
+            }
+            PublishOutcome::AbortedByControl => {
+                if job_was_stopped(store, &job.id)? {
+                    return Ok(());
+                }
+            }
+        }
+    };
     reconfigure::clear_overrides_for_job(&job.id)?;
     progress.emit(ProgressEvent::ArtifactWritten {
-        path: output.display().to_string(),
+        path: artifact.display().to_string(),
         timestamp_ms: now_ms(),
     });
     progress.emit(ProgressEvent::TranslationFinished {
@@ -1070,7 +1143,7 @@ async fn run_pipeline(
             &summary,
             &job.provider,
             &job.model,
-            &output,
+            &artifact,
             &report.markdown,
             &job.id,
         );
@@ -1342,6 +1415,7 @@ async fn qa_after_resume(
     qa_max_output_tokens: Option<u32>,
     progress: Arc<dyn ProgressSink>,
     stop_cancel_token: tokio_util::sync::CancellationToken,
+    ledger: &crate::accounting::JobLedgerHandle,
 ) -> Result<Vec<QaSegmentReview>> {
     let qa_config = &settings.qa;
     let provider_name = qa_config.provider.as_deref().unwrap_or(&snapshot.provider);
@@ -1360,7 +1434,8 @@ async fn qa_after_resume(
 
     match provider_name {
         "mock" => {
-            let provider = MockProvider::new(mock_mode(model), &job.target_lang);
+            let provider = MockProvider::new(mock_mode(model), &job.target_lang)
+                .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Qa));
             Ok(qa_reviews_for_mode_with_max_output_tokens(
                 ProgressRequestProvider::new(provider, progress),
                 segments,
@@ -1382,7 +1457,8 @@ async fn qa_after_resume(
                 settings,
             )?;
             let provider =
-                OpenAiCompatibleProvider::new_with_cancel(provider_config, stop_cancel_token)?;
+                OpenAiCompatibleProvider::new_with_cancel(provider_config, stop_cancel_token)?
+                    .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Qa));
             Ok(qa_reviews_for_mode_with_max_output_tokens(
                 ProgressRequestProvider::new(provider, progress),
                 segments,
@@ -1408,6 +1484,7 @@ async fn double_check_after_resume(
     settings: &ResolvedRunSettings,
     progress: Arc<dyn ProgressSink>,
     stop_cancel_token: tokio_util::sync::CancellationToken,
+    ledger: &crate::accounting::JobLedgerHandle,
 ) -> Result<Vec<String>> {
     // Nothing reviewable (e.g. every segment is human-accepted): construct no
     // provider and spend nothing.
@@ -1435,7 +1512,8 @@ async fn double_check_after_resume(
 
     let corrections = match provider_name {
         "mock" => {
-            let provider = MockProvider::new(mock_mode(model), &job.target_lang);
+            let provider = MockProvider::new(mock_mode(model), &job.target_lang)
+                .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck));
             run_double_check(
                 ProgressRequestProvider::new(provider, progress),
                 segments,
@@ -1455,7 +1533,10 @@ async fn double_check_after_resume(
                 settings,
             )?;
             let provider =
-                OpenAiCompatibleProvider::new_with_cancel(provider_config, stop_cancel_token)?;
+                OpenAiCompatibleProvider::new_with_cancel(provider_config, stop_cancel_token)?
+                    .with_attempt_observer(
+                        ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck),
+                    );
             run_double_check(
                 ProgressRequestProvider::new(provider, progress),
                 segments,
@@ -3267,6 +3348,7 @@ mod tests {
             bilingual_css: None,
             fallback: None,
             finalize: bookforge_core::run_snapshot::FinalizeCheckpointSnapshot::default(),
+            budget: bookforge_core::JobBudgetSnapshot::default(),
             qa_mode: "off".to_string(),
             validate_output: false,
             settings: bookforge_core::ResolvedRunSettingsSnapshot::from_settings(&settings),
@@ -3329,6 +3411,7 @@ mod tests {
 
     fn resume_args(job_id: &str) -> ResumeArgs {
         ResumeArgs {
+            check: false,
             job_id: job_id.to_string(),
             concurrency: None,
             max_attempts: None,
@@ -3361,6 +3444,10 @@ mod tests {
             fallback_base_url: None,
             fallback_api_key_env: None,
             fallback_only: None,
+            max_job_requests: None,
+            max_job_tokens: None,
+            max_job_cost_usd: None,
+            no_cache: false,
             force: false,
         }
     }

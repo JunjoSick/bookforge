@@ -11,6 +11,13 @@ use clap::Args;
 
 use crate::{LanguageArgs, ProviderArgs as CliProviderArgs, QaMode, progress::UiMode};
 
+fn positive_limit(value: &str) -> Result<usize, String> {
+    value
+        .parse::<std::num::NonZeroUsize>()
+        .map(std::num::NonZeroUsize::get)
+        .map_err(|_| "expected a positive integer".into())
+}
+
 #[derive(Debug, Args)]
 pub struct TranslateArgs {
     pub input: PathBuf,
@@ -28,16 +35,17 @@ pub struct TranslateArgs {
     #[arg(long, value_enum, default_value_t = TranslationProfile::V1Fast)]
     pub profile: TranslationProfile,
 
-    #[arg(long)]
+    #[arg(long, value_parser = positive_limit)]
     pub max_segment_tokens: Option<usize>,
 
+    /// Context token budget per segment. Set to 0 to disable this context.
     #[arg(long)]
     pub context_tokens: Option<usize>,
 
-    #[arg(long)]
+    #[arg(long, value_parser = positive_limit)]
     pub batch_target_tokens: Option<usize>,
 
-    #[arg(long)]
+    #[arg(long, value_parser = positive_limit)]
     pub batch_max_items: Option<usize>,
 
     /// Emit compact prompts (fewer boilerplate tokens). Bare flag means
@@ -58,16 +66,16 @@ pub struct TranslateArgs {
     #[arg(long)]
     pub turbo_text_only: bool,
 
-    #[arg(long)]
+    #[arg(long, value_parser = positive_limit)]
     pub concurrency: Option<usize>,
 
-    #[arg(long)]
+    #[arg(long, value_parser = positive_limit)]
     pub max_attempts: Option<usize>,
 
-    #[arg(long)]
+    #[arg(long, value_parser = positive_limit)]
     pub provider_max_attempts: Option<usize>,
 
-    #[arg(long)]
+    #[arg(long, value_parser = positive_limit)]
     pub validation_max_attempts: Option<usize>,
 
     #[arg(long)]
@@ -93,7 +101,7 @@ pub struct TranslateArgs {
     #[arg(long, default_value_t = false)]
     pub validate_output: bool,
 
-    /// Treat EPUBCheck warnings as errors. Implies --validate-output.
+    /// Require EPUBCheck and treat its warnings as errors. Implies --validate-output.
     #[arg(long, default_value_t = false)]
     pub strict_epubcheck: bool,
 
@@ -152,10 +160,10 @@ pub struct TranslateArgs {
     #[arg(long, value_enum, default_value_t = QaMode::Off)]
     pub qa: QaMode,
 
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 8, value_parser = positive_limit)]
     pub qa_concurrency: usize,
 
-    #[arg(long)]
+    #[arg(long, value_parser = positive_limit)]
     pub qa_batch_target_tokens: Option<usize>,
 
     #[arg(
@@ -192,10 +200,10 @@ pub struct TranslateArgs {
     #[arg(long)]
     pub double_check_api_key_env: Option<String>,
 
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 4, value_parser = positive_limit)]
     pub double_check_concurrency: usize,
 
-    #[arg(long)]
+    #[arg(long, value_parser = positive_limit)]
     pub double_check_batch_target_tokens: Option<usize>,
 
     #[arg(long, default_value_t = false)]
@@ -224,14 +232,37 @@ pub struct TranslateArgs {
     #[arg(long, default_value_t = false)]
     pub no_thinking: bool,
 
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub model_context_tokens: Option<u32>,
 
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_output_tokens: Option<u32>,
 
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub batch_max_output_tokens: Option<u32>,
+
+    /// Whole-job ceiling on actual provider wire sends (retries, splits,
+    /// repairs, fallback, QA, double-check, and resumes combined).
+    #[arg(long, value_parser = crate::accounting::positive_u64_budget)]
+    pub max_job_requests: Option<u64>,
+
+    /// Whole-job ceiling on total input + output tokens across wire sends.
+    #[arg(long, value_parser = crate::accounting::positive_u64_budget)]
+    pub max_job_tokens: Option<u64>,
+
+    /// Whole-job USD spend ceiling (fails closed if model pricing or prior
+    /// attempt billing is unknown).
+    #[arg(long, value_parser = crate::accounting::positive_usd_budget)]
+    pub max_job_cost_usd: Option<f64>,
+
+    /// Skip cross-job translation cache reuse and translate all segments fresh.
+    #[arg(long, alias = "fresh", default_value_t = false)]
+    pub no_cache: bool,
+
+    /// Optional provider/model revision or deployment identifier pinned in
+    /// the cache identity fingerprint so model updates never reuse old cache rows.
+    #[arg(long, value_parser = non_blank_revision)]
+    pub model_revision: Option<String>,
 
     #[arg(long, value_enum, default_value_t = JsonMode::Auto)]
     pub json_mode: JsonMode,
@@ -244,4 +275,12 @@ pub struct TranslateArgs {
 
     #[arg(long, value_enum)]
     pub provider_preset: Option<ProviderPreset>,
+}
+
+fn non_blank_revision(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("model revision must not be blank".to_string());
+    }
+    Ok(trimmed.to_string())
 }

@@ -91,8 +91,16 @@ pub(crate) fn persist_snapshot(
         bilingual_css,
         fallback: fallback_snapshot(cli_args, model),
         finalize: FinalizeCheckpointSnapshot {
+            producer: Some(super::producer()),
             applied_plan: applied_plan.cloned(),
             ..FinalizeCheckpointSnapshot::default()
+        },
+        budget: bookforge_core::JobBudgetSnapshot {
+            max_requests: cli_args.max_job_requests,
+            max_tokens: cli_args.max_job_tokens,
+            max_cost_micros: cli_args
+                .max_job_cost_usd
+                .and_then(bookforge_core::JobBudgetSnapshot::usd_to_micros),
         },
         qa_mode: cli_args.qa.as_str().to_string(),
         validate_output: cli_args.validate_output,
@@ -107,6 +115,8 @@ pub(crate) fn persist_snapshot(
         &job.id,
         &CachePolicySnapshot {
             strict_context: Some(context_run_config_from_args(cli_args).strict),
+            model_revision: cli_args.model_revision.clone(),
+            bypass_cache: cli_args.no_cache,
         },
     )?;
     store.update_job_event_path(&job.id, &events_path)?;

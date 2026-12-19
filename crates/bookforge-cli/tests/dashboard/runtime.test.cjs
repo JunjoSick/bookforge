@@ -12,7 +12,7 @@ async function dashboard() {
   const calls = [], redirects = [];
   let respond = () => ({ ok: true, json: async () => [] });
   const context = vm.createContext({
-    console, URL, URLSearchParams, FormData, encodeURIComponent, AbortController, TextDecoder,
+    console, URL, URLSearchParams, FormData, Blob, encodeURIComponent, AbortController, TextDecoder,
     document: { querySelector: id => nodes.get(id) || null, querySelectorAll: () => [], documentElement: node(), createElement: node, body: { appendChild(n) { nodes.set('#' + n.id, n); } } },
     localStorage: { getItem() { return null; }, setItem() {} },
     location: { replace: url => redirects.push(url) },
@@ -97,4 +97,394 @@ test('unauthorized metadata shows a single signed-out notice', async () => {
   assert.match(notice.textContent, /session expired or signed out/);
   await d.context.loadProviderStatus();
   assert.equal(d.nodes.get('#auth-notice'), notice);
+});
+
+test('wizard estimate sends resolved profile, qa, and context_window and separates primary vs pass costs', async () => {
+  const d = await dashboard();
+  const costbox = { innerHTML: '', textContent: '' };
+  d.nodes.set('#costbox', costbox);
+  d.nodes.set('#wizbody', { innerHTML: '', textContent: '' });
+  d.run(`
+    App.screen = "wizard";
+    App.options.providers = [
+      { id: "deepseek", label: "DeepSeek", default_model: "deepseek-v4-flash", models: ["deepseek-v4-flash"] },
+      { id: "openrouter", label: "OpenRouter", default_model: "openai/gpt-5.1", models: ["openai/gpt-5.1"] },
+    ];
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.file = new Blob(["epub"], { type: "application/epub+zip" });
+    App.wizard.fileName = "book.epub";
+    App.wizard.from = "English";
+  `);
+  d.respond((url, opts) => {
+    assert.equal(url, '/api/estimate');
+    assert.equal(opts.body.get('profile'), 'balanced');
+    assert.equal(opts.body.get('qa'), 'suspicious');
+    assert.equal(opts.body.get('context_window'), '3');
+    assert.equal(opts.body.get('source'), 'English');
+    assert.equal(opts.body.get('target'), 'Italian');
+    assert.equal(opts.body.get('provider'), 'deepseek');
+    assert.equal(opts.body.get('model'), 'deepseek-v4-flash');
+    assert.ok(opts.signal instanceof AbortSignal);
+    return {
+      ok: true,
+      json: async () => ({
+        segments: 1171,
+        source_tokens: 100000,
+        prompt_overhead_tokens: 48000,
+        input_tokens: 148000,
+        output_tokens: 115000,
+        profile: 'balanced',
+        context_window: 3,
+        qa: 'suspicious',
+        provider: 'deepseek',
+        model: 'deepseek-v4-flash',
+        pricing_source: 'bundled pricing/providers.json',
+        pricing_updated_at: '2026-06-20',
+        cost_usd: 0.42,
+        est_cost_usd_passes: { 'qa review': 0.11, 'repair share': 0.02 },
+        est_cost_usd_total: 0.55,
+      }),
+    };
+  });
+  await d.context.requestEstimate();
+  assert.equal(d.run('App.wizard.estimate.profile'), 'balanced');
+  assert.ok(costbox.innerHTML.includes('Primary translation estimate'));
+  assert.ok(costbox.innerHTML.includes('$0.42'));
+  assert.ok(costbox.innerHTML.includes('Optional passes (suspicious QA)'));
+  assert.ok(costbox.innerHTML.includes('Total incl. passes: $0.55'));
+  assert.ok(costbox.innerHTML.includes('updated 2026-06-20'));
+  assert.ok(costbox.innerHTML.includes('prompt/context'));
+
+  // Unpriced model must render Unavailable, never $0.00.
+  d.respond(() => ({
+    ok: true,
+    json: async () => ({
+      segments: 10,
+      source_tokens: 500,
+      prompt_overhead_tokens: 300,
+      input_tokens: 800,
+      output_tokens: 575,
+      profile: 'balanced',
+      context_window: 3,
+      qa: 'suspicious',
+      provider: 'openai-compatible',
+      model: 'custom-unpriced',
+      pricing_source: 'bundled pricing/providers.json',
+      pricing_updated_at: '2026-06-20',
+      cost_usd: null,
+      est_cost_usd_passes: { 'qa review': null },
+      est_cost_usd_total: null,
+    }),
+  }));
+  await d.context.requestEstimate();
+  assert.ok(costbox.innerHTML.includes('Unavailable (unpriced)'));
+  assert.ok(!costbox.innerHTML.includes('$0.00'));
+});
+
+test('rapid provider/model switches abort obsolete requests and ignore delayed out-of-order replies', async () => {
+  const d = await dashboard();
+  const costbox = { innerHTML: '', textContent: '' };
+  d.nodes.set('#costbox', costbox);
+  d.nodes.set('#wizbody', { innerHTML: '', textContent: '' });
+  d.run(`
+    App.screen = "wizard";
+    App.options.providers = [
+      { id: "deepseek", label: "DeepSeek", default_model: "deepseek-v4-flash", models: ["deepseek-v4-flash"] },
+      { id: "openrouter", label: "OpenRouter", default_model: "anthropic/claude-opus-5", models: ["anthropic/claude-opus-5"] },
+    ];
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.file = new Blob(["epub"], { type: "application/epub+zip" });
+    App.wizard.fileName = "book.epub";
+  `);
+
+  const pending = [];
+  d.respond((url, opts) => new Promise(resolve => {
+    pending.push({ model: opts.body.get('model'), qa: opts.body.get('qa'), ctx: opts.body.get('context_window'), signal: opts.signal, resolve });
+  }));
+
+  // 1. Trigger initial estimate for deepseek-v4-flash (held in-flight).
+  const firstPromise = d.context.requestEstimate();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].model, 'deepseek-v4-flash');
+  assert.equal(pending[0].signal.aborted, false);
+
+  // 2. Rapidly switch provider -> openrouter (aborts request #1 and starts request #2).
+  d.context.bfPickProvider('openrouter');
+  assert.equal(pending[0].signal.aborted, true, 'superseded estimate request must be aborted');
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].model, 'anthropic/claude-opus-5');
+  assert.equal(pending[1].signal.aborted, false);
+
+  // 3. Resolve request #2 FIRST, then resolve the delayed request #1 AFTERWARD.
+  pending[1].resolve({
+    ok: true,
+    json: async () => ({
+      segments: 100, input_tokens: 2000, output_tokens: 1500, source_tokens: 1200,
+      prompt_overhead_tokens: 800, profile: 'balanced', context_window: 3, qa: 'suspicious',
+      provider: 'openrouter', model: 'anthropic/claude-opus-5',
+      pricing_source: 'bundled pricing/providers.json', pricing_updated_at: '2026-06-20',
+      cost_usd: 1.25, est_cost_usd_passes: { 'qa review': 0.25 }, est_cost_usd_total: 1.50,
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(d.run('App.wizard.estimate.model'), 'anthropic/claude-opus-5');
+  assert.equal(d.run('App.wizard.estimate.cost_usd'), 1.25);
+
+  // Delayed reply from earlier deepseek request arrives now (even without rejecting on abort).
+  pending[0].resolve({
+    ok: true,
+    json: async () => ({
+      segments: 100, input_tokens: 2000, output_tokens: 1500, source_tokens: 1200,
+      prompt_overhead_tokens: 800, profile: 'balanced', context_window: 3, qa: 'suspicious',
+      provider: 'deepseek', model: 'deepseek-v4-flash',
+      pricing_source: 'bundled pricing/providers.json', pricing_updated_at: '2026-06-20',
+      cost_usd: 0.05, est_cost_usd_passes: { 'qa review': 0.01 }, est_cost_usd_total: 0.06,
+    }),
+  });
+  await firstPromise;
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(
+    d.run('App.wizard.estimate.model'),
+    'anthropic/claude-opus-5',
+    'delayed stale estimate reply must never overwrite the newer selected model'
+  );
+  assert.equal(d.run('App.wizard.estimate.cost_usd'), 1.25);
+
+  // 4. Cycling QA or context window invalidates the quote and sends the updated values.
+  d.context.bfCycleQa();
+  assert.equal(pending.length, 3);
+  assert.equal(pending[2].qa, 'all');
+  d.context.bfCycleContext();
+  assert.equal(pending[2].signal.aborted, true);
+  assert.equal(pending.length, 4);
+  assert.equal(pending[3].ctx, '4');
+});
+
+test('library, progress, and validation render authenticated EPUB download links and fast exit-3 launches open review', async () => {
+  const d = await dashboard();
+  d.respond(url => ({
+    ok: true,
+    json: async () => url === '/api/jobs'
+      ? [{
+          id: 'job_dl',
+          provider: 'mock',
+          model: 'mock-prefix-target',
+          status: 'succeeded',
+          target_lang: 'Italian',
+          input_path: '.bookforge/serve-uploads/1765999999000-1-novel.epub',
+          output_path: '.bookforge/serve-uploads/1765999999000-1-novel.Italian.epub',
+          output_exists: true,
+          output_is_draft: false,
+          download_url: '/api/jobs/job_dl/epub',
+          download_filename: 'novel.Italian.epub',
+          done: 4,
+          total_segments: 4,
+        }]
+      : [],
+  }));
+  await d.context.loadLibraryJobs();
+  const gridHtml = d.nodes.get('#grid').innerHTML;
+  assert.ok(gridHtml.includes('/api/jobs/job_dl/epub'), 'library card must link to EPUB download route');
+  assert.ok(gridHtml.includes('Download EPUB'));
+  assert.ok(gridHtml.includes('novel.Italian.epub'));
+
+  // Fast exit-3 launch returning a durable job_id navigates straight to review without polling.
+  const launchstatus = { innerHTML: '', textContent: '' };
+  const wiznext = { disabled: false, style: {}, textContent: 'Start translation' };
+  d.nodes.set('#launchstatus', launchstatus);
+  d.nodes.set('#wiznext', wiznext);
+  d.run(`
+    App.screen = "wizard";
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.provider = "mock";
+    App.wizard.model = "mock-malformed-json";
+    App.wizard.file = new Blob(["epub"], { type: "application/epub+zip" });
+    App.wizard.fileName = "novel.epub";
+  `);
+  d.respond(url => {
+    if (url === '/api/translate') {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          job_id: 'job_fast_review',
+          input_path: '.bookforge/serve-uploads/1-novel.epub',
+          completed_immediately: true,
+          completed_with_failures: true,
+        }),
+      };
+    }
+    if (url.endsWith('/review')) {
+      return { ok: true, json: async () => ({ segments: [], source_language: 'English', target_language: 'Italian', totals: {} }) };
+    }
+    return { ok: true, json: async () => ({ id: 'job_fast_review', status: 'needs_review', output_exists: true, output_is_draft: true, download_url: '/api/jobs/job_fast_review/epub', download_filename: 'novel.Italian.draft.epub', output_path: 'out.epub' }) };
+  });
+  await d.context.launchTranslation();
+  assert.equal(d.run('App.screen'), 'review');
+  assert.equal(d.run('App.selected'), 'job_fast_review');
+
+  // Timeout on trySelectPending re-enables form and links to Library.
+  let reenabled = false;
+  await d.context.trySelectPending('missing.epub', 26, () => { reenabled = true; });
+  assert.equal(reenabled, true);
+  assert.ok(launchstatus.innerHTML.includes('Open Library'));
+});
+
+function reviewDoc(overrides) {
+  return Object.assign({
+    source_language: 'English',
+    target_language: 'Italian',
+    totals: {},
+    segments: [
+      { segment_id: 'seg_a', chapter_id: 'c1', ordinal: 1, status: 'needs_review', flagged: false, source_text: 'Hello', target_text: 'Ciao', blocks: [{ block_id: 'b1', target_text: 'Ciao' }] },
+      { segment_id: 'seg_b', chapter_id: 'c1', ordinal: 2, status: 'failed', flagged: false, source_text: 'World', target_text: 'Mondo', blocks: [{ block_id: 'b2', target_text: 'Mondo' }] },
+    ],
+  }, overrides || {});
+}
+
+test('flagging and navigating keep unsaved review drafts verbatim, keyed by segment', async () => {
+  const d = await dashboard();
+  d.run('App.selected = "job_r"; App.screen = "review"');
+  d.respond(url => ({
+    ok: true,
+    json: async () => url.endsWith('/review') ? reviewDoc() : (url.endsWith('/flag') ? { flagged: true } : { id: 'job_r', status: 'needs_review' }),
+  }));
+  await d.context.renderReview(d.nodes.get('#stage'));
+  d.context.bfReviewDraftInput('seg_a', 'b1', 'Ciao <draft> & "quoted"');
+  await d.context.bfReviewFlag();
+  assert.equal(d.run('App.review.doc.segments[0].flagged'), true);
+  assert.equal(d.run('App.review.drafts.seg_a.b1'), 'Ciao <draft> & "quoted"');
+  let html = d.nodes.get('#stage').innerHTML;
+  assert.ok(html.includes('Ciao &lt;draft&gt; &amp; &quot;quoted&quot;</textarea>'), 'flag must not replace unsaved text');
+  assert.ok(html.includes('unsaved draft'));
+
+  d.context.bfReviewNav(1);
+  d.context.bfReviewFilter('warnings');
+  d.context.bfReviewPick(0);
+  html = d.nodes.get('#stage').innerHTML;
+  assert.ok(html.includes('Ciao &lt;draft&gt; &amp; &quot;quoted&quot;</textarea>'), 'navigation must keep drafts');
+
+  // Leaving Review with a dirty draft asks first; declining keeps the user on Review.
+  const prompts = [];
+  d.context.window = { confirm: msg => { prompts.push(msg); return false; }, alert() {} };
+  d.context.bfGo('library');
+  assert.equal(d.run('App.screen'), 'review');
+  assert.match(prompts[0], /1 unsaved review draft/);
+});
+
+test('saving a correction invalidates validation and a changed digest forces a fresh validate', async () => {
+  const d = await dashboard();
+  d.run('App.selected = "job_v"; App.screen = "review"');
+  let digest = 'a'.repeat(64);
+  d.respond((url, opts) => {
+    if (url.endsWith('/review')) return { ok: true, json: async () => reviewDoc() };
+    if (url.endsWith('/translation')) {
+      digest = 'b'.repeat(64);
+      return { ok: true, json: async () => ({ job_status: 'needs_review', output_sha256: digest, output_path: 'out.epub', output_exists: true, download_url: '/api/jobs/job_v/epub' }) };
+    }
+    if (url.endsWith('/validate')) return { ok: true, json: async () => ({ output_sha256: digest, validated_at_ms: 1, epubcheck: {}, bookforge_validators: { status: 'passed', messages: [] } }) };
+    return { ok: true, json: async () => ({ id: 'job_v', status: 'needs_review', output_sha256: digest }) };
+  });
+
+  // Validate once at digest A.
+  d.run('App.screen = "validation"');
+  await d.context.renderValidation(d.nodes.get('#stage'));
+  assert.equal(d.calls.filter(c => c[0].endsWith('/validate')).length, 1);
+  // Revisit with unchanged digest: cached result, zero new validations.
+  await d.context.renderValidation(d.nodes.get('#stage'));
+  assert.equal(d.calls.filter(c => c[0].endsWith('/validate')).length, 1);
+
+  // Save a correction: cache dropped, digest now B.
+  d.run('App.screen = "review"');
+  await d.context.renderReview(d.nodes.get('#stage'));
+  d.context.bfReviewDraftInput('seg_a', 'b1', 'Ciao corretto');
+  await d.context.bfReviewSave();
+  const save = d.calls.find(c => c[0].endsWith('/translation'));
+  assert.deepEqual(JSON.parse(save[1].body), { blocks: [{ block_id: 'b1', text: 'Ciao corretto' }] });
+  assert.equal(d.run('App.validation.job_v'), undefined);
+  assert.equal(d.run('App.review.drafts.seg_a'), undefined);
+  assert.equal(d.run('App.review.jobMeta.output_sha256'), 'b'.repeat(64));
+
+  d.run('App.screen = "validation"');
+  await d.context.renderValidation(d.nodes.get('#stage'));
+  assert.equal(d.calls.filter(c => c[0].endsWith('/validate')).length, 2, 'revisit after save must re-validate');
+
+  // Even if the cache survived (e.g. edit from another tab), a digest mismatch re-validates.
+  d.run(`App.validation.job_v.output_sha256 = "${'c'.repeat(64)}"`);
+  await d.context.renderValidation(d.nodes.get('#stage'));
+  assert.equal(d.calls.filter(c => c[0].endsWith('/validate')).length, 3);
+});
+
+test('queueing retries shows unresolved counts and resumes directly from the browser', async () => {
+  const d = await dashboard();
+  d.run('App.selected = "job_q"; App.screen = "review"');
+  d.respond((url, opts) => {
+    if (url.endsWith('/review')) return { ok: true, json: async () => reviewDoc() };
+    if (url.endsWith('/segments/seg_a/retry')) return { ok: true, json: async () => ({ retry_pending: true, queued_count: 1, unresolved: 2 }) };
+    if (url.endsWith('/resume')) return { ok: true, json: async () => ({ mode: 'spawned', pid: 42 }) };
+    if (url.endsWith('/retry')) return { ok: true, json: async () => ({ retried: 2, unresolved: 2, retry_pending: 2 }) };
+    return { ok: true, json: async () => ({ id: 'job_q', status: 'stopped' }) };
+  });
+  await d.context.renderReview(d.nodes.get('#stage'));
+  await d.context.bfReviewRetrySubmit();
+  let html = d.nodes.get('#stage').innerHTML;
+  assert.ok(html.includes('2 unresolved'), html);
+  assert.ok(html.includes('1 queued'));
+  assert.ok(html.includes('bfReviewResumeNow()'), 'review must offer a direct Resume now control');
+  assert.ok(!/bookforge resume/.test(html), 'review must not tell the reader to run a CLI command');
+
+  await d.context.bfReviewResumeNow();
+  const resume = d.calls.find(c => c[0] === '/api/jobs/job_q/resume');
+  assert.ok(resume, 'Resume now must POST /api/jobs/{id}/resume');
+  assert.equal(resume[1].method, 'POST');
+  assert.match(d.nodes.get('#stage').innerHTML, /Resume worker started \(PID 42\)/);
+
+  // Progress screen retry: counts + Resume now button, no CLI instruction.
+  const toast = d.nodes.get('#toast');
+  await d.context.bfRetry('job_q');
+  assert.ok(toast.innerHTML.includes('Queued 2 segments for retry (2 unresolved'), toast.innerHTML);
+  assert.ok(toast.innerHTML.includes(`bfJobControl('job_q','resume')`));
+  assert.ok(!/bookforge resume/.test(toast.innerHTML + toast.textContent));
+});
+
+test('navigation and upload use native buttons and review protects inline formatting markers', async () => {
+  const d = await dashboard();
+  d.context.renderNav();
+  const navHtml = d.nodes.get('#nav').innerHTML;
+  assert.ok(navHtml.includes('<button type="button" class="tab active" aria-current="page"'), navHtml);
+  assert.ok(!navHtml.includes('<div class="tab'), navHtml);
+
+  // Review formatting marker protection: deleting <m1> blocks save until restored.
+  d.run('App.selected = "job_m"; App.screen = "review"');
+  const statusEl = { textContent: '' };
+  d.nodes.set('#rev-save-status', statusEl);
+  const doc = {
+    source_language: 'English',
+    target_language: 'Italian',
+    totals: {},
+    segments: [{
+      segment_id: 'seg_m',
+      chapter_id: 'ch1',
+      ordinal: 1,
+      status: 'succeeded',
+      flagged: false,
+      source_text: 'Hello <m1>world</m1>.',
+      target_text: 'Ciao <m1>mondo</m1>.',
+      blocks: [{ block_id: 'b_m1', source_text: 'Hello <m1>world</m1>.', target_text: 'Ciao <m1>mondo</m1>.' }],
+    }],
+  };
+  d.respond(url => ({ ok: true, json: async () => url.endsWith('/review') ? doc : { id: 'job_m', status: 'succeeded' } }));
+  await d.context.renderReview(d.nodes.get('#stage'));
+  assert.ok(d.nodes.get('#stage').innerHTML.includes('Protected formatting markers intact'));
+  d.context.bfReviewDraftInput('seg_m', 'b_m1', 'Ciao mondo.');
+  d.calls.length = 0;
+  await d.context.bfReviewSave();
+  assert.equal(d.calls.length, 0, 'save must be blocked while required formatting markers are missing');
+  assert.match(statusEl.textContent, /keep required formatting markers/);
+  d.context.bfReviewRestoreMarkers('seg_m', 'b_m1');
+  assert.equal(d.context.missingFormatMarkers('Hello <m1>world</m1>.', d.run('App.review.drafts.seg_m.b_m1')).length, 0);
 });
