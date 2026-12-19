@@ -1540,6 +1540,7 @@ struct CacheIdentityContext {
     target_lang: String,
     snapshot: Option<RunConfigSnapshot>,
     strict_context: Option<bool>,
+    model_revision: Option<String>,
     /// Per-segment selected glossary terms (keyed by segment id) when a
     /// snapshot exists; the selection is the ACTUAL content the prompt renders
     /// for each segment, so two segments that select different terms can never
@@ -1570,19 +1571,22 @@ fn load_cache_identity_context(
             ))
         },
     )?;
+    let policy = parse_cache_policy_json(policy_json.as_deref())?;
     let Some(config_json) = config_json.filter(|json| !json.trim().is_empty()) else {
         return Ok(CacheIdentityContext {
             base_url,
             source_lang,
             target_lang,
             snapshot: None,
-            strict_context: None,
+            strict_context: policy.strict_context,
+            model_revision: policy.model_revision,
             glossary_entries: None,
         });
     };
     let snapshot = serde_json::from_str::<RunConfigSnapshot>(&config_json)
         .map_err(|error| StoreError::Serialization(error.to_string()))?;
-    let strict_context = parse_cache_policy_json(policy_json.as_deref())?.strict_context;
+    let strict_context = policy.strict_context;
+    let model_revision = policy.model_revision;
     let glossary_entries = if segments.is_empty() {
         None
     } else {
@@ -1599,6 +1603,7 @@ fn load_cache_identity_context(
         target_lang,
         snapshot: Some(snapshot),
         strict_context,
+        model_revision,
         glossary_entries,
     })
 }
@@ -1631,6 +1636,7 @@ fn cache_identity_fingerprint_for(
         });
         identity.endpoint_fingerprint =
             CacheIdentity::endpoint_digest(ctx.base_url.as_deref(), None);
+        identity.model_revision = ctx.model_revision.clone();
         return identity.fingerprint();
     };
     let glossary_rendered = ctx
@@ -1649,6 +1655,7 @@ fn cache_identity_fingerprint_for(
             segment,
             provider,
             model,
+            model_revision: ctx.model_revision.as_deref(),
             prompt_version,
             cache_namespace,
             strict_context: ctx.strict_context,

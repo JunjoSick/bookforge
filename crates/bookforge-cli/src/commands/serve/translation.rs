@@ -60,6 +60,59 @@ async fn launch_translate(
         None
     };
 
+    let profile = match field_value(&fields, "profile") {
+        Some(raw) => match parse_dashboard_profile(&raw) {
+            Some(_) => Some(raw),
+            None => return Ok(bad_request("unsupported profile")),
+        },
+        None => None,
+    };
+    let concurrency = match field_value(&fields, "concurrency") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if (1..=64).contains(&value) => Some(value),
+            _ => {
+                return Ok(bad_request(
+                    "concurrency must be an integer between 1 and 64",
+                ));
+            }
+        },
+        None => None,
+    };
+    let context_window = match field_value(&fields, "context_window") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if value <= 16 => Some(value),
+            _ => {
+                return Ok(bad_request(
+                    "context_window must be an integer between 0 and 16",
+                ));
+            }
+        },
+        None => None,
+    };
+    let qa = match field_value(&fields, "qa") {
+        Some(raw) => match parse_dashboard_qa(&raw) {
+            Some(_) => Some(raw),
+            None => return Ok(bad_request("unsupported qa mode")),
+        },
+        None => None,
+    };
+    let double_check = match field_value(&fields, "double_check") {
+        Some(raw) => match parse_dashboard_double_check(&raw) {
+            Some(_) => Some(raw),
+            None => return Ok(bad_request("unsupported double_check mode")),
+        },
+        None => None,
+    };
+    let no_cache = match field_value(&fields, "no_cache") {
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" => true,
+            "false" | "0" | "off" => false,
+            _ => return Ok(bad_request("invalid no_cache value")),
+        },
+        None => false,
+    };
+    let model_revision = field_value(&fields, "model_revision");
+
     let supplied_key = (provider != "mock")
         .then(|| field_value(&fields, "api_key"))
         .flatten();
@@ -119,7 +172,7 @@ async fn launch_translate(
     if let Some(model) = model {
         command.arg("--model").arg(model);
     }
-    if let Some(profile) = field_value(&fields, "profile") {
+    if let Some(profile) = profile {
         command.arg("--profile").arg(profile);
     }
     if provider == "deepseek" {
@@ -127,22 +180,23 @@ async fn launch_translate(
     }
     // Advanced tuning from the wizard, each validated before forwarding so the
     // child never receives arbitrary argv from the browser.
-    if let Some(concurrency) = field_value(&fields, "concurrency")
-        .and_then(|value| value.parse::<usize>().ok())
-        .map(|value| value.clamp(1, 16))
-    {
+    if let Some(concurrency) = concurrency {
         command.arg("--concurrency").arg(concurrency.to_string());
     }
-    if let Some(context) = field_value(&fields, "context_window")
-        .and_then(|value| value.parse::<usize>().ok())
-        .map(|value| value.min(16))
-    {
+    if let Some(context) = context_window {
         command.arg("--context-window").arg(context.to_string());
     }
-    if let Some(qa) = field_value(&fields, "qa")
-        .filter(|value| matches!(value.as_str(), "off" | "suspicious" | "all"))
-    {
+    if let Some(qa) = qa {
         command.arg("--qa").arg(qa);
+    }
+    if let Some(double_check) = double_check {
+        command.arg("--double-check").arg(double_check);
+    }
+    if no_cache {
+        command.arg("--no-cache");
+    }
+    if let Some(revision) = model_revision {
+        command.arg("--model-revision").arg(revision);
     }
     if field_value(&fields, "validate_output")
         .is_some_and(|value| matches!(value.as_str(), "true" | "on" | "1"))
@@ -289,7 +343,14 @@ async fn estimate_translate(
     }
     let model = field_value(&fields, "model");
     let source = field_value(&fields, "source");
-    let target = field_value(&fields, "target").unwrap_or_else(|| "Italian".to_string());
+    let target = if fields.contains_key("target") {
+        let Some(target) = field_value(&fields, "target") else {
+            return Ok(bad_request("target language is required"));
+        };
+        target
+    } else {
+        "Italian".to_string()
+    };
     let profile = match field_value(&fields, "profile") {
         Some(raw) => match parse_dashboard_profile(&raw) {
             Some(profile) => profile,
@@ -299,8 +360,12 @@ async fn estimate_translate(
     };
     let context_window = match field_value(&fields, "context_window") {
         Some(raw) => match raw.parse::<usize>() {
-            Ok(value) => value.min(16),
-            Err(_) => return Ok(bad_request("invalid context_window")),
+            Ok(value) if value <= 16 => value,
+            _ => {
+                return Ok(bad_request(
+                    "context_window must be an integer between 0 and 16",
+                ));
+            }
         },
         None => 3,
     };

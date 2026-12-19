@@ -542,20 +542,24 @@ where
         pause_signal: Some(pause_signal.clone()),
         runtime_settings: Some(control_watcher.runtime_settings()),
     };
-    let mut translations = apply_cached_translations(
-        &segments,
-        &segments,
-        CacheContext {
-            store: &store,
-            job_id: &job.id,
-            prompt_version: provider_run.prompt_version,
-            provider: &config.provider,
-            model: &provider_run.model,
-            source_lang: config.source_language.as_deref(),
-            target_lang: &config.target_language,
-            cache_namespace: &cache_namespace,
-        },
-    )?;
+    let mut translations = if cli_args.no_cache {
+        Vec::new()
+    } else {
+        apply_cached_translations(
+            &segments,
+            &segments,
+            CacheContext {
+                store: &store,
+                job_id: &job.id,
+                prompt_version: provider_run.prompt_version,
+                provider: &config.provider,
+                model: &provider_run.model,
+                source_lang: config.source_language.as_deref(),
+                target_lang: &config.target_language,
+                cache_namespace: &cache_namespace,
+            },
+        )?
+    };
     let pending_segments = pending_segments_for_job(&store, &job.id, &segments)?;
     progress.emit(bookforge_core::ProgressEvent::CacheScanFinished {
         hits: translations.len(),

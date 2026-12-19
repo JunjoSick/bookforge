@@ -255,6 +255,15 @@ pub struct TranslateArgs {
     #[arg(long, value_parser = crate::accounting::positive_usd_budget)]
     pub max_job_cost_usd: Option<f64>,
 
+    /// Skip cross-job translation cache reuse and translate all segments fresh.
+    #[arg(long, alias = "fresh", default_value_t = false)]
+    pub no_cache: bool,
+
+    /// Optional provider/model revision or deployment identifier pinned in
+    /// the cache identity fingerprint so model updates never reuse old cache rows.
+    #[arg(long, value_parser = non_blank_revision)]
+    pub model_revision: Option<String>,
+
     #[arg(long, value_enum, default_value_t = JsonMode::Auto)]
     pub json_mode: JsonMode,
 
@@ -266,4 +275,12 @@ pub struct TranslateArgs {
 
     #[arg(long, value_enum)]
     pub provider_preset: Option<ProviderPreset>,
+}
+
+fn non_blank_revision(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("model revision must not be blank".to_string());
+    }
+    Ok(trimmed.to_string())
 }

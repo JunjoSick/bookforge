@@ -1337,6 +1337,8 @@ fn translate_args_with_preset(
         max_job_requests: None,
         max_job_tokens: None,
         max_job_cost_usd: None,
+        no_cache: false,
+        model_revision: None,
         json_mode: bookforge_core::JsonMode::Auto,
         ui: crate::progress::UiMode::Quiet,
         progress_jsonl: None,

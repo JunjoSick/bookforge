@@ -145,6 +145,15 @@ pub struct CachePolicySnapshot {
     /// a run that pins strictness (and vice versa).
     #[serde(default)]
     pub strict_context: Option<bool>,
+    /// Optional provider/model revision or deployment identifier pinned via
+    /// `--model-revision`. Included in [`CacheIdentity::fingerprint`] when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision: Option<String>,
+    /// When true (`--no-cache` / `--fresh`), cross-job cache reuse is skipped
+    /// on both initial execution and resume while keeping the job's own
+    /// already-checkpointed segments intact.
+    #[serde(default)]
+    pub bypass_cache: bool,
 }
 
 impl CachePolicySnapshot {
@@ -154,6 +163,8 @@ impl CachePolicySnapshot {
     pub fn conservative() -> Self {
         Self {
             strict_context: None,
+            model_revision: None,
+            bypass_cache: false,
         }
     }
 }
@@ -170,6 +181,7 @@ impl RunConfigSnapshot {
             segment,
             provider,
             model,
+            model_revision,
             prompt_version,
             cache_namespace,
             strict_context,
@@ -186,6 +198,10 @@ impl RunConfigSnapshot {
             ),
             provider: provider.to_string(),
             model: model.to_string(),
+            model_revision: model_revision
+                .map(str::trim)
+                .filter(|rev| !rev.is_empty())
+                .map(str::to_string),
             source_lang: self.source_language.clone(),
             target_lang: self.target_language.clone(),
             prompt_version: prompt_version.to_string(),
@@ -232,6 +248,7 @@ pub struct CacheIdentityRequest<'a> {
     pub segment: &'a Segment,
     pub provider: &'a str,
     pub model: &'a str,
+    pub model_revision: Option<&'a str>,
     pub prompt_version: &'a str,
     pub cache_namespace: &'a str,
     pub strict_context: Option<bool>,
@@ -672,6 +689,7 @@ mod tests {
             segment: &segment,
             provider: "openrouter",
             model: "google/gemini-2.5-flash",
+            model_revision: None,
             prompt_version: "batch_v3",
             cache_namespace: "legacy_namespace",
             strict_context,
@@ -709,6 +727,25 @@ mod tests {
             snapshot.cache_identity(request(Some(false))),
             loose,
             "identity construction is deterministic"
+        );
+        let rev_a = snapshot.cache_identity(CacheIdentityRequest {
+            model_revision: Some("2026-12-r1"),
+            ..request(Some(false))
+        });
+        let rev_b = snapshot.cache_identity(CacheIdentityRequest {
+            model_revision: Some("2026-12-r2"),
+            ..request(Some(false))
+        });
+        assert_ne!(rev_a.fingerprint(), loose.fingerprint());
+        assert_ne!(rev_a.fingerprint(), rev_b.fingerprint());
+        assert_eq!(
+            snapshot
+                .cache_identity(CacheIdentityRequest {
+                    model_revision: Some("  "),
+                    ..request(Some(false))
+                })
+                .fingerprint(),
+            loose.fingerprint()
         );
     }
 
@@ -797,6 +834,7 @@ mod tests {
                 segment,
                 provider: "openrouter",
                 model: "google/gemini-2.5-flash",
+                model_revision: None,
                 prompt_version: "batch_v3",
                 cache_namespace: "legacy_namespace",
                 strict_context: Some(false),

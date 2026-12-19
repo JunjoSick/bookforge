@@ -115,6 +115,8 @@ pub(crate) fn persist_snapshot(
         &job.id,
         &CachePolicySnapshot {
             strict_context: Some(context_run_config_from_args(cli_args).strict),
+            model_revision: cli_args.model_revision.clone(),
+            bypass_cache: cli_args.no_cache,
         },
     )?;
     store.update_job_event_path(&job.id, &events_path)?;

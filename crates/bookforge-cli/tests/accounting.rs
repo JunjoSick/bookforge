@@ -1094,3 +1094,125 @@ fn max_job_tokens_and_cost_usd_enforce_caps_and_fail_closed_on_unpriced() {
         "succeeded"
     );
 }
+
+#[test]
+fn no_cache_and_model_revision_control_cross_job_cache_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("book.epub");
+    build_multi_segment_epub(&input);
+
+    let server = LoopbackServer::start(false, 100, 40);
+    let base_url = server.base_url();
+
+    let run = |out_name: &str, events_name: &str, extra: &[&str]| {
+        let out = dir.path().join(out_name);
+        let events = dir.path().join(events_name);
+        let mut args = vec![
+            "translate",
+            input.to_str().unwrap(),
+            "--source",
+            "en",
+            "--target",
+            "it",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            base_url.as_str(),
+            "--model",
+            "shared-model",
+            "--api-key-env",
+            "BOOKFORGE_TEST_API_KEY",
+            "--profile",
+            "balanced",
+            "--context-window",
+            "0",
+            "--qa",
+            "off",
+            "--ui",
+            "quiet",
+            "--out",
+            out.to_str().unwrap(),
+            "--progress-jsonl",
+            events.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        command(dir.path())
+            .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+            .args(&args)
+            .assert()
+            .success();
+        job_id_from_events(&events)
+    };
+
+    // 1. Baseline run with revision "rev-1" populates cache.
+    let job_r1 = run("r1.epub", "r1.jsonl", &["--model-revision", "rev-1"]);
+    let after_r1 = server.calls().len();
+    assert!(after_r1 >= 1, "first run must call provider");
+
+    // 2. Identical revision "rev-1" reuses cache with zero new provider calls.
+    let job_r1_cached = run(
+        "r1_cached.epub",
+        "r1_cached.jsonl",
+        &["--model-revision", "rev-1"],
+    );
+    assert_eq!(
+        server.calls().len(),
+        after_r1,
+        "matching model_revision must hit cache without calling provider"
+    );
+    let store = JobStore::open(dir.path().join(".bookforge/jobs.sqlite")).unwrap();
+    assert!(store.summary(&job_r1_cached).unwrap().unwrap().cached >= 1);
+    assert_eq!(
+        store
+            .job_attempt_ledger_summary(&job_r1_cached)
+            .unwrap()
+            .actual_sends,
+        0
+    );
+
+    // 3. Explicit --fresh / --no-cache with same revision bypasses cache and calls provider.
+    let job_fresh = run(
+        "r1_fresh.epub",
+        "r1_fresh.jsonl",
+        &["--model-revision", "rev-1", "--fresh"],
+    );
+    let after_fresh = server.calls().len();
+    assert!(
+        after_fresh > after_r1,
+        "--fresh must bypass cache and contact the provider"
+    );
+    assert_eq!(store.summary(&job_fresh).unwrap().unwrap().cached, 0);
+    assert!(
+        store
+            .job_attempt_ledger_summary(&job_fresh)
+            .unwrap()
+            .actual_sends
+            >= 1
+    );
+
+    // 4. Different revision "rev-2" on the exact same endpoint + model misses cache.
+    let job_r2 = run("r2.epub", "r2.jsonl", &["--model-revision", "rev-2"]);
+    let after_r2 = server.calls().len();
+    assert!(
+        after_r2 > after_fresh,
+        "different --model-revision must not reuse rev-1 cache rows"
+    );
+    assert_eq!(store.summary(&job_r2).unwrap().unwrap().cached, 0);
+    assert_ne!(job_r1, job_r2);
+
+    // 5. Blank --model-revision is rejected by preflight before any provider call.
+    command(dir.path())
+        .env("BOOKFORGE_TEST_API_KEY", "dummy-local-key")
+        .args([
+            "translate",
+            input.to_str().unwrap(),
+            "--target",
+            "it",
+            "--provider",
+            "mock",
+            "--model-revision",
+            "   ",
+        ])
+        .assert()
+        .failure();
+}

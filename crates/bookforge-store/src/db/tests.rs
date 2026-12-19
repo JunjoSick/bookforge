@@ -5239,6 +5239,7 @@ fn seed_job_with_policy(
             &job.id,
             &CachePolicySnapshot {
                 strict_context: Some(strict),
+                ..CachePolicySnapshot::default()
             },
         )
         .expect("policy should persist");
@@ -5586,6 +5587,7 @@ fn cache_policy_mutation_apis_return_not_found_for_missing_rows() {
 
     let policy = CachePolicySnapshot {
         strict_context: Some(true),
+        ..CachePolicySnapshot::default()
     };
     let update_missing_job = store.update_job_cache_policy("job_missing", &policy);
     assert!(

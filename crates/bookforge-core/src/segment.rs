@@ -195,6 +195,9 @@ pub struct CacheIdentity {
     pub endpoint_fingerprint: Option<String>,
     /// Effective model that produced the output.
     pub model: String,
+    /// Optional caller-pinned provider/model revision or deployment tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision: Option<String>,
     pub source_lang: Option<String>,
     pub target_lang: String,
     /// Prompt template/schema version tag (`PromptVersion::as_str`).
@@ -280,6 +283,7 @@ impl CacheIdentity {
             provider: args.provider.to_string(),
             endpoint_fingerprint: None,
             model: args.model.to_string(),
+            model_revision: None,
             source_lang: args.source_lang.map(str::to_string),
             target_lang: args.target_lang.to_string(),
             prompt_version: args.prompt_version.to_string(),
@@ -355,6 +359,14 @@ impl CacheIdentity {
                 .as_bytes(),
         );
         feed(&mut hasher, "model", self.model.as_bytes());
+        if let Some(revision) = self
+            .model_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|rev| !rev.is_empty())
+        {
+            feed(&mut hasher, "model_revision", revision.as_bytes());
+        }
         feed(
             &mut hasher,
             "source_lang",

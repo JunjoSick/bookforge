@@ -172,6 +172,10 @@ pub struct ResumeArgs {
     #[arg(long, value_parser = crate::accounting::positive_usd_budget)]
     pub max_job_cost_usd: Option<f64>,
 
+    /// Skip cross-job translation cache lookup for remaining pending segments.
+    #[arg(long, alias = "fresh", default_value_t = false)]
+    pub no_cache: bool,
+
     #[arg(
         long,
         default_value_t = false,
@@ -933,20 +937,25 @@ async fn run_pipeline(
         .filter(|segment| !retry_pending_ids.contains(&segment.id.0))
         .cloned()
         .collect::<Vec<_>>();
-    let cached_translations = apply_cached_translations(
-        &segments,
-        &cacheable_pending_segments,
-        CacheContext {
-            store,
-            job_id: &job.id,
-            prompt_version,
-            provider: &snapshot.provider,
-            model: &snapshot.model,
-            source_lang: snapshot.source_language.as_deref(),
-            target_lang: &snapshot.target_language,
-            cache_namespace: &cache_namespace,
-        },
-    )?;
+    let cache_policy = store.load_job_cache_policy(&job.id)?;
+    let cached_translations = if args.no_cache || cache_policy.bypass_cache {
+        Vec::new()
+    } else {
+        apply_cached_translations(
+            &segments,
+            &cacheable_pending_segments,
+            CacheContext {
+                store,
+                job_id: &job.id,
+                prompt_version,
+                provider: &snapshot.provider,
+                model: &snapshot.model,
+                source_lang: snapshot.source_language.as_deref(),
+                target_lang: &snapshot.target_language,
+                cache_namespace: &cache_namespace,
+            },
+        )?
+    };
     let pending_segments =
         select_pending_segments(&segments, &store.resumable_segment_ids(&job.id)?)?;
     progress.emit(ProgressEvent::CacheScanFinished {
@@ -3660,6 +3669,7 @@ mod tests {
             max_job_requests: None,
             max_job_tokens: None,
             max_job_cost_usd: None,
+            no_cache: false,
             force: false,
         }
     }

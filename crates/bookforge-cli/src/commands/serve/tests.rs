@@ -5394,3 +5394,113 @@ async fn job_epub_download_serves_authenticated_epub_and_enforces_safety() {
         Some(job.id)
     );
 }
+
+#[tokio::test]
+async fn translate_and_estimate_reject_invalid_preflight_settings_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let epub_path = temp.path().join("book.epub");
+    build_fixture_epub(&epub_path);
+    let epub_bytes = std::fs::read(&epub_path).unwrap();
+    let state = test_state_with_upload_dir("token-123", temp.path().join("uploads"));
+    let router = dashboard_router(state);
+
+    let send_multipart = |uri: &'static str, fields: &[(&str, &str)]| {
+        let boundary = "----bf-preflight-test";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"book.epub\"\r\nContent-Type: application/epub+zip\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&epub_bytes);
+        body.extend_from_slice(b"\r\n");
+        for (k, v) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let router = router.clone();
+        async move {
+            use axum::{body::Body, http::Request};
+            use tower::ServiceExt;
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("host", TEST_HOST)
+                        .header("cookie", session_cookie_value("token-123"))
+                        .header(
+                            "content-type",
+                            format!("multipart/form-data; boundary={boundary}"),
+                        )
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    for bad_case in [
+        vec![("target", "   "), ("provider", "mock")],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("concurrency", "0"),
+        ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("concurrency", "999"),
+        ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("profile", "unknown"),
+        ],
+        vec![("target", "Italian"), ("provider", "mock"), ("qa", "bogus")],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("context_window", "99"),
+        ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("double_check", "bogus"),
+        ],
+    ] {
+        let resp = send_multipart("/api/translate", &bad_case).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for /api/translate {bad_case:?}"
+        );
+    }
+
+    // Uploads directory must not even have been populated on rejected preflight.
+    assert!(!temp.path().join("uploads").exists());
+
+    // /api/estimate also rejects explicitly blank target and out-of-range context_window.
+    for bad_est in [
+        vec![("target", "   "), ("provider", "mock")],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("context_window", "99"),
+        ],
+    ] {
+        let resp = send_multipart("/api/estimate", &bad_est).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for /api/estimate {bad_est:?}"
+        );
+    }
+}
