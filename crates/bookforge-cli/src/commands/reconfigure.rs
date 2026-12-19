@@ -295,13 +295,11 @@ pub async fn run(args: ReconfigureArgs) -> Result<()> {
     let Some(job) = store.get_job(&args.job_id)? else {
         anyhow::bail!("job '{}' was not found", args.job_id);
     };
-    if !matches!(job.status.as_str(), "running" | "paused" | "stopped") {
-        anyhow::bail!(
-            "job '{}' is '{}'; reconfigure applies only to running, paused, or stopped jobs with remaining work",
-            args.job_id,
-            job.status
-        );
-    }
+    super::workflow::ensure_transition(
+        &args.job_id,
+        &job.job_status(),
+        super::workflow::JobAction::RuntimeReconfigure,
+    )?;
     if store.load_job_config_snapshot(&args.job_id)?.is_none() {
         anyhow::bail!(
             "job '{}' does not have a run configuration snapshot; it cannot be reconfigured safely",

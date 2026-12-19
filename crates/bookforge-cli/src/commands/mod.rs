@@ -25,6 +25,7 @@ pub mod translate;
 pub mod validate;
 #[cfg(feature = "tui")]
 pub mod watch;
+pub(crate) mod workflow;
 
 /// Lowest accepted dashboard refresh interval in milliseconds. `watch` and
 /// `serve` previously enforced different floors (20 vs 50); both now share

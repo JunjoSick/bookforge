@@ -14,19 +14,16 @@ use bookforge_core::{
     config::{DoubleCheckMode, FallbackScope},
     merge_scope_terms,
     progress::now_ms,
-    segment::{
-        BlockTranslation, Segment, SegmentStatus, build_segments, compute_cache_namespace,
-        compute_cache_namespace_v1,
-    },
+    segment::{BlockTranslation, Segment, SegmentStatus, build_segments},
     select_glossary_for_segments,
 };
-use bookforge_epub::{read_epub, rebuild_epub_with_report};
+use bookforge_epub::read_epub;
 use bookforge_llm::{
     ContextRegistry, ContextRunConfig, EntityRunConfig, GlossaryRunConfig, MockProvider,
     OpenAiCompatibleConfig, OpenAiCompatibleProvider, QaSegmentReview, SegmentTranslation,
     StyleRunConfig, TranslationRunConfig, run_double_check,
 };
-use bookforge_store::{JobRecord, JobStore, StoredBlockTranslation};
+use bookforge_store::{JobRecord, JobStatus, JobStore, StoredBlockTranslation};
 use clap::Args;
 
 const PAUSED_RESUME_WAIT: Duration = Duration::from_secs(10);
@@ -34,17 +31,26 @@ const PAUSED_RESUME_POLL: Duration = Duration::from_millis(250);
 
 use crate::{
     QaMode,
-    commands::{reconfigure, validate},
-    performance::performance_summary_from_events,
-    report::{ReportInput, TranslationQaInput, persist_qa_reviews_best_effort},
+    commands::{
+        reconfigure,
+        workflow::{
+            self, PublicationIncompletePolicy, PublicationMode, PublicationValidation,
+            PublishOutcome, PublishRequest, check_saved_plan, compatible_namespace,
+            load_saved_snapshot as load_resume_snapshot,
+        },
+    },
+    report::persist_qa_reviews_best_effort,
 };
+
+#[cfg(test)]
+use bookforge_core::segment::{compute_cache_namespace, compute_cache_namespace_v1};
 
 #[cfg(test)]
 use super::translate::mark_job_finished;
 use super::translate::{
     CacheContext, CheckpointRunContext, FallbackPassConfig, ProgressRequestProvider,
-    apply_cached_translations, apply_double_check_corrections, compute_finished_job_status,
-    job_was_stopped, mock_mode, persist_corrected_translations, print_stopped_resume_hint,
+    apply_cached_translations, apply_double_check_corrections, job_was_stopped, mock_mode,
+    persist_corrected_translations, print_stopped_resume_hint,
     qa_reviews_for_mode_with_max_output_tokens, run_checkpointed_translation, run_fallback_pass,
 };
 
@@ -190,24 +196,25 @@ pub async fn run(
 ) -> Result<()> {
     if args.check {
         let store = JobStore::open_read_only(".bookforge/jobs.sqlite")?;
-        let job = store
-            .get_job(&args.job_id)?
-            .ok_or_else(|| anyhow::anyhow!("job '{}' was not found", args.job_id))?;
-        let snapshot = check_saved_plan(&store, &job)?;
-        println!("Compatible input and segment plan for job {}", job.id);
+        let preflight = workflow::preflight_saved_job_readonly(&store, &args.job_id)?;
+        println!(
+            "Compatible input and segment plan for job {}",
+            preflight.job.id
+        );
         println!(
             "Producer: {}",
-            snapshot
+            preflight
+                .snapshot
                 .finalize
                 .producer
                 .as_deref()
                 .unwrap_or("unknown (legacy job)")
         );
         println!("Current build: {}", super::translate::producer());
-        if let Some(pending) = store.get_pending_publication(&job.id)? {
+        if let Some(pending) = preflight.pending_publication {
             println!(
                 "Pending publication: interrupted during {} publication ({}); run `bookforge resume {}` to recover.",
-                pending.kind, pending.publication_id, job.id
+                pending.kind, pending.publication_id, preflight.job.id
             );
         }
         return Ok(());
@@ -266,7 +273,7 @@ pub async fn run(
     if !args.force {
         ensure_no_live_worker(&args.job_id)?;
     }
-    let recovered = super::output::recover_pending_publication(&store, &job.id)?;
+    let recovered = workflow::recover_pending_publication(&store, &job.id)?;
     if let super::output::PublicationRecovery::RolledForward {
         target_status,
         output_path,
@@ -346,7 +353,7 @@ pub async fn run(
         // Hard failures must not strand the job row in "running" forever
         // (CLI-5); an honest terminal status beats silent limbo.
         if let Ok(Some(record)) = store.get_job(&args.job_id)
-            && matches!(record.status.as_str(), "running" | "queued")
+            && workflow::should_mark_failed_on_hard_error(&record.job_status())
         {
             tracing::warn!(
                 job_id = %args.job_id,
@@ -362,10 +369,7 @@ pub async fn run(
     // so record the interrupted state instead of pretending nothing happened.
     if cancel_token.is_cancelled()
         && let Ok(Some(record)) = store.get_job(&args.job_id)
-        && matches!(
-            record.status.as_str(),
-            "running" | "queued" | "retry_pending" | "interrupted"
-        )
+        && workflow::should_mark_interrupted_on_cancel(&record.job_status())
     {
         let _ = store.mark_job_interrupted(&args.job_id);
         if human_stdout_enabled(args.ui) {
@@ -407,11 +411,10 @@ fn load_resume_overrides_for_status(
     job_id: &str,
     job_status: &str,
 ) -> Result<Option<reconfigure::RunConfigOverrides>> {
-    match job_status {
-        "paused" | "stopped" | "interrupted" | "retry_pending" | "needs_review" | "failed" => {
-            reconfigure::load_overrides_for_job(job_id)
-        }
-        _ => Ok(None),
+    if workflow::job_status_accepts_saved_overrides(&JobStatus::from_db_text(job_status)) {
+        reconfigure::load_overrides_for_job(job_id)
+    } else {
+        Ok(None)
     }
 }
 
@@ -440,140 +443,6 @@ fn dead_paused_resume_hint(job_id: &str) -> String {
 If the paused process is gone, run: bookforge resume {job_id} --force. \
 Only use --force if the paused process is gone; otherwise it can double-run the job."
     )
-}
-
-fn load_resume_snapshot(store: &JobStore, job_id: &str) -> Result<RunConfigSnapshot> {
-    let Some(snapshot) = store.load_job_config_snapshot(job_id)? else {
-        anyhow::bail!(
-            "job '{}' does not have a run configuration snapshot; it cannot be resumed deterministically",
-            job_id
-        );
-    };
-    Ok(snapshot)
-}
-
-/// Complete-but-compatible snapshot guard: resume requires the fields that
-/// make a deterministic re-run possible. Called before any status/control
-/// mutation so an incomplete snapshot can never leave a half-resumed job.
-fn validate_resume_snapshot(job_id: &str, snapshot: &RunConfigSnapshot) -> Result<()> {
-    let mut missing = Vec::new();
-    if snapshot.target_language.trim().is_empty() {
-        missing.push("target language");
-    }
-    if snapshot.provider.trim().is_empty() {
-        missing.push("provider");
-    }
-    if snapshot.model.trim().is_empty() {
-        missing.push("model");
-    }
-    if snapshot.prompt_version.trim().is_empty() {
-        missing.push("prompt version");
-    }
-    if snapshot.cache_namespace.trim().is_empty() {
-        missing.push("cache namespace");
-    }
-    if !missing.is_empty() {
-        anyhow::bail!(
-            "job '{job_id}' has an incomplete run configuration snapshot; missing: {}",
-            missing.join(", ")
-        );
-    }
-    Ok(())
-}
-
-fn compatible_namespace(
-    job_id: &str,
-    snapshot: &RunConfigSnapshot,
-    settings: &ResolvedRunSettings,
-    fingerprint: &str,
-) -> Result<String> {
-    let prompt_version = snapshot.prompt_version.as_str();
-    let cache_namespace = if snapshot.glossary_fingerprint.is_empty() {
-        compute_cache_namespace_v1(
-            settings.segmentation.max_segment_tokens,
-            settings.segmentation.context_tokens,
-            settings.profile.namespace_str(),
-            settings.batch.enabled,
-            prompt_version,
-        )
-    } else {
-        compute_cache_namespace(
-            settings.segmentation.max_segment_tokens,
-            settings.segmentation.context_tokens,
-            settings.profile.namespace_str(),
-            settings.batch.enabled,
-            prompt_version,
-            fingerprint,
-            if snapshot.style_rendered_block.is_empty() {
-                ""
-            } else {
-                snapshot.style_fingerprint.as_str()
-            },
-            if snapshot.entities_rendered_block.is_empty() {
-                ""
-            } else {
-                snapshot.entities_fingerprint.as_str()
-            },
-        )
-    };
-    if cache_namespace != snapshot.cache_namespace {
-        anyhow::bail!(
-            "resume cache namespace mismatch for job '{job_id}': snapshot={}, recomputed={}. The segment rules or configuration changed. Finish on an isolated copy using the producing build ({}) or start a separate job from a verified original. Keep existing edits.",
-            snapshot.cache_namespace,
-            cache_namespace,
-            snapshot
-                .finalize
-                .producer
-                .as_deref()
-                .unwrap_or("unknown legacy build")
-        );
-    }
-    Ok(cache_namespace)
-}
-
-fn check_snapshot_namespace(job_id: &str, snapshot: &RunConfigSnapshot) -> Result<()> {
-    let fingerprint = super::translate::glossary_fingerprint(
-        snapshot.glossary_format,
-        snapshot.glossary_budget_tokens,
-        snapshot.prompt_extra.as_deref(),
-        &merge_scope_terms(&snapshot.glossary_terms),
-    );
-    compatible_namespace(
-        job_id,
-        snapshot,
-        &snapshot.settings.to_settings(),
-        &fingerprint,
-    )?;
-    Ok(())
-}
-
-fn check_segment_plan(store: &JobStore, job_id: &str, segments: &[Segment]) -> Result<()> {
-    if !store.matches_segment_plan(job_id, segments)? {
-        anyhow::bail!(
-            "job '{job_id}' has a different saved segment plan. Use a copy with the producing build or start a separate job from a verified original."
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn check_loaded_plan(
-    store: &JobStore,
-    job_id: &str,
-    snapshot: &RunConfigSnapshot,
-    segments: &[Segment],
-) -> Result<()> {
-    validate_resume_snapshot(job_id, snapshot)?;
-    check_snapshot_namespace(job_id, snapshot)?;
-    check_segment_plan(store, job_id, segments)
-}
-
-pub(super) fn check_saved_plan(store: &JobStore, job: &JobRecord) -> Result<RunConfigSnapshot> {
-    let snapshot = load_resume_snapshot(store, &job.id)?;
-    let input = resolve_job_input(job, &snapshot)?;
-    let book = read_epub(&input)?;
-    let segments = build_segments(&book, &snapshot.settings.to_settings().segmentation)?;
-    check_loaded_plan(store, &job.id, &snapshot, &segments)?;
-    Ok(snapshot)
 }
 
 fn resume_output_path(args: &ResumeArgs, snapshot: &RunConfigSnapshot) -> Result<PathBuf> {
@@ -831,7 +700,7 @@ async fn run_pipeline(
     // nothing was changed: a rejected resume leaves the status, the saved paths
     // and any pending control command exactly as they were.
     clear_preflight_control(&control_path, initial_control_revision)?;
-    if (job.status == "paused" && args.force) || job.status == "stopped" {
+    if workflow::should_mark_running_for_resume(&job.job_status(), args.force) {
         store.mark_job_running_for_resume(&job.id)?;
     }
     if args.output.is_some() {
@@ -1036,7 +905,7 @@ async fn run_pipeline(
     }
 
     let mut stored_blocks = store.load_block_translations(&job.id)?;
-    let mut segment_records = store.segment_records(&job.id)?;
+    let segment_records = store.segment_records(&job.id)?;
     let mut translations =
         rebuild_segment_translations(&segments, &stored_blocks, &segment_records);
     let mut control_poller = crate::control::ControlFilePoller::new_with_stop_cancel(
@@ -1207,142 +1076,50 @@ async fn run_pipeline(
         ) {
             return Ok(());
         }
-        let publication = super::output::Publication::new(&output)?;
-        let rebuild_coverage = rebuild_epub_with_report(
-            &book,
-            &block_translations,
-            &publication.staged,
-            &rebuild_options,
-        )?;
-        if validation_runtime.validate_output {
-            let validation_path = validate::default_report_path(&output);
-            let failed = publication.validate(strict_epubcheck)?;
-            if print_stdout {
-                println!("Validation report: {}", validation_path.display());
+        let validation = if validation_runtime.validate_output {
+            PublicationValidation::OutputValidator {
+                strict_epubcheck,
+                print_stdout,
+                preserve_draft_dir_on_failure: true,
             }
-            if failed {
-                store.mark_job_failed(&job.id)?;
-                let recovery = publication.keep_failed();
-                anyhow::bail!(
-                    "rebuilt EPUB failed validation. Inspect the draft and report in {}",
-                    recovery.display()
-                );
-            }
-        }
-        let target_status = compute_finished_job_status(store, &job.id, &translations)?;
-        segment_records = store.segment_records(&job.id)?;
-        let current_job = store
-            .get_job(&job.id)?
-            .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after resume", job.id))?;
-        let mut summary = store
-            .summary(&job.id)?
-            .ok_or_else(|| anyhow::anyhow!("job '{}' was not found after resume", job.id))?;
-        summary.status = target_status.as_db_text().to_owned();
-        let qa_inputs = translations
-            .iter()
-            .map(|translation| {
-                TranslationQaInput::new(
-                    translation.segment_id.0.clone(),
-                    matches!(
-                        translation.status,
-                        SegmentStatus::Succeeded | SegmentStatus::SkippedCached
-                    ),
-                    translation.joined_text(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let corrected_segments = store
-            .load_terminal_segment_translations(&job.id)?
-            .iter()
-            .filter(|translation| translation.human_corrected)
-            .count();
-        // A repeat resume may still have unresolved work. Keep the existing
-        // export intact and make the draft and its reports discoverable.
-        let draft = (summary.failed > 0 || summary.needs_review > 0) && output.try_exists()?;
-        let artifact = if draft {
-            publication.staged.clone()
         } else {
-            output.clone()
+            PublicationValidation::None
         };
-        let publish_result = (|| -> Result<Option<crate::report::ReportFiles>> {
-            crate::report::write_report_at(
-                ReportInput {
-                    job: &current_job,
-                    summary: &summary,
-                    segments: &segments,
-                    segment_records: &segment_records,
-                    translations: &qa_inputs,
-                    qa_reviews: &qa_reviews,
-                    qa_findings: store.segment_qa_findings(&job.id)?,
-                    performance: snapshot
-                        .events_path
-                        .as_ref()
-                        .and_then(|path| performance_summary_from_events(path).ok().flatten()),
-                    attempt_ledger: Some(store.job_attempt_ledger_summary(&job.id)?),
-                    rebuild_coverage: Some(rebuild_coverage.clone()),
-                    output: &artifact,
-                    corrected_segments,
-                },
-                &publication.staged,
-            )?;
-            if draft {
-                let folder = publication.keep_failed();
-                let report = crate::report::report_paths(&artifact);
-                let mut next_snapshot = snapshot.clone();
-                next_snapshot.report_json_path = Some(report.json.clone());
-                next_snapshot.report_markdown_path = Some(report.markdown.clone());
-                let config_json = serde_json::to_string(&next_snapshot)?;
-                if !store.finalize_draft_publication(
-                    &job.id,
-                    target_status,
-                    &report.json,
-                    &report.markdown,
-                    Some(&config_json),
-                )? {
-                    let _ = std::fs::remove_dir_all(&folder);
-                    return Ok(None);
-                }
-                *snapshot = next_snapshot;
-                eprintln!(
-                    "Previous export preserved. Draft and reports in {}",
-                    folder.display()
-                );
-                Ok(Some(report))
-            } else {
-                let target_reports = crate::report::report_paths(&output);
-                let mut next_snapshot = snapshot.clone();
-                next_snapshot.report_json_path = Some(target_reports.json);
-                next_snapshot.report_markdown_path = Some(target_reports.markdown);
-                let config_json = serde_json::to_string(&next_snapshot)?;
-                match publication.publish_durable(super::output::DurablePublishPlan {
-                    store,
-                    job_id: &job.id,
-                    prepare: super::output::PublishPrepare::TranslateOrResume {
-                        kind: "resume",
-                        reject_if_stopped_or_paused: true,
-                    },
-                    target_status,
-                    include_epub: true,
-                    include_reports: true,
-                    preserve_existing_on_incomplete: false,
-                    updated_config_json: Some(config_json),
-                })? {
-                    super::output::DurablePublishOutcome::Published(report) => {
-                        *snapshot = next_snapshot;
-                        Ok(Some(report))
-                    }
-                    super::output::DurablePublishOutcome::AbortedByControl => Ok(None),
-                }
-            }
-        })()
+        let events_path = snapshot.events_path.clone();
+        let publish_outcome = workflow::publish_job(PublishRequest {
+            store,
+            job,
+            book: &book,
+            segments: &segments,
+            block_translations: &block_translations,
+            output_path: &output,
+            events_path: events_path.as_deref(),
+            rebuild_options: &rebuild_options,
+            validation,
+            incomplete_policy: PublicationIncompletePolicy::KeepDraftAndRecordReports,
+            mode: PublicationMode::Resume {
+                translations: &translations,
+                qa_reviews: &qa_reviews,
+                snapshot,
+            },
+        })
         .inspect_err(|_| {
             let _ = store.mark_job_failed(&job.id);
         })?;
-        if let Some(report) = publish_result {
-            break (current_job, summary, artifact, report);
-        }
-        if job_was_stopped(store, &job.id)? {
-            return Ok(());
+        match publish_outcome {
+            PublishOutcome::Published(published) => {
+                break (
+                    published.job,
+                    published.summary,
+                    published.artifact_path,
+                    published.reports,
+                );
+            }
+            PublishOutcome::AbortedByControl => {
+                if job_was_stopped(store, &job.id)? {
+                    return Ok(());
+                }
+            }
         }
     };
     reconfigure::clear_overrides_for_job(&job.id)?;

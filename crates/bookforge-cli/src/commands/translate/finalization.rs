@@ -801,36 +801,13 @@ pub(super) fn mark_unfinished_segments_failed(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn compute_finished_job_status(
     store: &JobStore,
     job_id: &str,
     translations: &[SegmentTranslation],
 ) -> Result<bookforge_store::JobStatus> {
-    let Some(summary) = store.summary(job_id)? else {
-        anyhow::bail!("job '{job_id}' was not found");
-    };
-    let terminal_segments =
-        summary.succeeded + summary.cached + summary.failed + summary.needs_review;
-    // The DB summary is authoritative: segments can hold a Failed or
-    // NeedsReview row WITHOUT any stored translation blocks (e.g. they failed
-    // again during a resume pass), so scanning only in-memory translations
-    // would green-light a book whose output still contains raw source text
-    // (H-4 / CLI-1).
-    if terminal_segments < summary.total_segments
-        || summary.retry_pending > 0
-        || summary.failed > 0
-        || summary.needs_review > 0
-        || translations.iter().any(|translation| {
-            matches!(
-                translation.status,
-                SegmentStatus::Failed | SegmentStatus::NeedsReview
-            )
-        })
-    {
-        Ok(bookforge_store::JobStatus::NeedsReview)
-    } else {
-        Ok(bookforge_store::JobStatus::Succeeded)
-    }
+    crate::commands::workflow::compute_finished_job_status(store, job_id, translations, false)
 }
 
 #[cfg(test)]

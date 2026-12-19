@@ -668,6 +668,7 @@ pub(crate) fn preflight_paths<'a>(
     output: &Path,
     log: Option<&Path>,
 ) -> Result<()> {
+    super::workflow::check_write_set_readonly(sources, db, output, log)?;
     let reports = crate::report::report_paths(output);
     // Runtime controls can enable validation while the worker is running.
     let validation = super::validate::default_report_path(output);
@@ -680,33 +681,8 @@ pub(crate) fn preflight_paths<'a>(
     if let Some(log) = log {
         writes.push(("progress log", log));
     }
-    let mut protected = vec![db.to_owned()];
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut path = db.as_os_str().to_owned();
-        path.push(suffix);
-        protected.push(PathBuf::from(path));
-    }
-    for source in sources {
-        for &(name, path) in &writes {
-            ensure_distinct_paths(&format!("input/{name}"), source, path)?;
-        }
-        for database in &protected {
-            ensure_distinct_paths("input/database", source, database)?;
-        }
-    }
-    for (i, &(name, path)) in writes.iter().enumerate() {
-        for database in &protected {
-            ensure_distinct_paths(&format!("database/{name}"), database, path)?;
-        }
-        for &(other, previous) in &writes[..i] {
-            ensure_distinct_paths(&format!("{other}/{name}"), previous, path)?;
-        }
-        if path.file_name().is_none() {
-            bail!("invalid {name} path '{}'", path.display());
-        }
-    }
-    // Probe only after all comparisons. Never open an existing book or
-    // report for writing. The reporter appends or truncates the log itself.
+    // Probe only after all read-only comparisons pass. Never open an existing
+    // book or report for writing. The reporter appends or truncates the log itself.
     for &(name, path) in &writes {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
@@ -714,18 +690,11 @@ pub(crate) fn preflight_paths<'a>(
         }
     }
     for &(name, path) in &writes {
-        if path.try_exists()? {
-            if !path.is_file() {
-                bail!("{name} path '{}' is not a regular file", path.display());
-            }
-            if Some(path) == log {
-                OpenOptions::new()
-                    .append(true)
-                    .open(path)
-                    .with_context(|| format!("checking {name} {}", path.display()))?;
-            }
-        } else if path.is_symlink() {
-            bail!("{name} path '{}' is a dangling symlink", path.display());
+        if path.try_exists()? && Some(path) == log {
+            OpenOptions::new()
+                .append(true)
+                .open(path)
+                .with_context(|| format!("checking {name} {}", path.display()))?;
         }
         let (probe, file) = create_sibling_file(path, "preflight")
             .with_context(|| format!("checking {name} destination {}", path.display()))?;

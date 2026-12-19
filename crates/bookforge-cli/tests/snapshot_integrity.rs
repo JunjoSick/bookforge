@@ -1123,3 +1123,94 @@ fn nested_crash_during_recovery_and_damaged_stage_rollback_both_recover() {
             .is_none()
     );
 }
+
+#[test]
+fn cli_workflow_parity_enforces_transition_table_across_control_retry_correct_and_reconfigure() {
+    let f = Fixture::new();
+    let seg0 = f.store.segment_records(&f.job_id).unwrap()[0].id.clone();
+
+    // Terminal (`succeeded`) job rejects pause, stop, and reconfigure.
+    assert_eq!(
+        f.store.get_job(&f.job_id).unwrap().unwrap().status,
+        "succeeded"
+    );
+    for args in [
+        vec!["pause", &f.job_id],
+        vec!["stop", &f.job_id],
+        vec!["reconfigure", &f.job_id, "--concurrency", "2"],
+    ] {
+        f.command().args(args).assert().failure();
+    }
+
+    // Active (`paused`) job rejects `retry` and `correct` identically.
+    f.store
+        .mark_segment_failed(&f.job_id, &seg0, "keep failed")
+        .unwrap();
+    f.store.mark_job_paused(&f.job_id).unwrap();
+    f.command()
+        .args(["retry", &f.job_id, "--only", "failed"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "stop it before requesting a retry",
+        ));
+    f.command()
+        .args([
+            "correct",
+            &f.job_id,
+            "--segment",
+            &seg0,
+            "--text",
+            "Blocked",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "stop it before applying a manual correction",
+        ));
+    assert_eq!(
+        f.store.get_job(&f.job_id).unwrap().unwrap().status,
+        "paused"
+    );
+
+    // Stopped job accepts `resume --check`, `reconfigure`, and draft `correct`
+    // while keeping status `stopped` and leaving the existing EPUB untouched.
+    let original_epub = fs::read(&f.output).unwrap();
+    f.store.mark_job_stopped(&f.job_id).unwrap();
+    f.command()
+        .args(["resume", &f.job_id, "--check"])
+        .assert()
+        .success();
+    f.command()
+        .args(["reconfigure", &f.job_id, "--concurrency", "2"])
+        .assert()
+        .success();
+    f.command()
+        .args([
+            "correct",
+            &f.job_id,
+            "--segment",
+            &seg0,
+            "--text",
+            "Stopped Draft Title",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Draft correction saved"));
+    assert_eq!(
+        f.store.get_job(&f.job_id).unwrap().unwrap().status,
+        "stopped"
+    );
+    assert_eq!(fs::read(&f.output).unwrap(), original_epub);
+
+    // Resuming publishes the surviving draft correction cleanly.
+    f.command()
+        .args(["resume", &f.job_id, "--ui", "quiet"])
+        .assert()
+        .success();
+    assert_eq!(
+        f.store.get_job(&f.job_id).unwrap().unwrap().status,
+        "succeeded"
+    );
+    assert!(read_epub_text(&f.output).contains("Stopped Draft Title"));
+}

@@ -5525,3 +5525,439 @@ async fn translate_and_estimate_reject_invalid_preflight_settings_before_executi
         );
     }
 }
+
+/// Finding 32 parity test: a stopped job must produce identical workflow
+/// decisions across CLI helpers and dashboard HTTP endpoints:
+/// - manual corrections stay durable drafts without publishing a partial EPUB
+///   or flipping status out of `stopped`
+/// - runtime reconfigure is allowed on both CLI and dashboard
+/// - bulk and single-segment retries are allowed and preserve `stopped`
+/// - resume launches cleanly without requiring `--force`
+#[tokio::test]
+async fn stopped_job_workflow_parity_across_cli_and_dashboard() {
+    use crate::commands::workflow::{self, JobAction, TransitionDecision};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = build_mutation_fixture();
+    clean_runtime_files(&fixture.job_id);
+    {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        store
+            .mark_segment_failed(&fixture.job_id, &fixture.segment_b, "transient error")
+            .expect("segment_b marked failed");
+        store
+            .mark_job_stopped(&fixture.job_id)
+            .expect("job marked stopped");
+    }
+    assert!(
+        !fixture.output_path.exists(),
+        "stopped fixture begins without a published EPUB"
+    );
+
+    let launches = Arc::new(AtomicUsize::new(0));
+    let mut state = test_state_with_store(&fixture.session, fixture.store_path.clone());
+    state.resume_launches = Some(launches.clone());
+    let router = dashboard_router(state);
+
+    // 1. Read-only preflight succeeds without mutating status.
+    {
+        let ro = JobStore::open_read_only(&fixture.store_path).expect("read-only store opens");
+        let preflight = workflow::preflight_saved_job_readonly(&ro, &fixture.job_id)
+            .expect("read-only preflight passes on stopped job");
+        assert_eq!(preflight.job.status, "stopped");
+    }
+
+    // 2. Runtime reconfigure is allowed on both CLI transition table and dashboard API.
+    assert_eq!(
+        workflow::evaluate_transition(
+            &fixture.job_id,
+            &bookforge_store::JobStatus::Stopped,
+            JobAction::RuntimeReconfigure
+        ),
+        TransitionDecision::Allow
+    );
+    let reconf_uri = format!("/api/jobs/{}/reconfigure", fixture.job_id);
+    let reconf_view =
+        response_json(get_route_with_token(&router, &reconf_uri, Some(&fixture.session)).await)
+            .await;
+    assert_eq!(reconf_view["editable"], json!(true));
+    let reconf_post = post_json(
+        &router,
+        &reconf_uri,
+        Some(&fixture.session),
+        json!({ "concurrency": 2 }),
+    )
+    .await;
+    assert_eq!(reconf_post.status(), StatusCode::OK);
+
+    // 3. Manual correction on CLI (`correct_job_segment`) AND dashboard
+    //    (`POST /segments/{id}/translation`) both save a durable draft without
+    //    publishing a partial EPUB or leaving `stopped`.
+    let seg_a_blocks = {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        let preflight = workflow::preflight_saved_job_readonly(&store, &fixture.job_id).unwrap();
+        let seg = preflight
+            .segments
+            .iter()
+            .find(|s| s.id.0 == fixture.segment_a)
+            .expect("segment_a exists");
+        seg.source
+            .blocks
+            .iter()
+            .map(|b| b.block_id.0.clone())
+            .collect::<Vec<_>>()
+    };
+    {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        let cli_outcome = crate::commands::correct::correct_job_segment(
+            &store,
+            &fixture.job_id,
+            &fixture.segment_a,
+            crate::commands::correct::CorrectionPayload::Blocks(
+                seg_a_blocks
+                    .iter()
+                    .map(|id| crate::commands::correct::CorrectionBlock {
+                        block_id: id.clone(),
+                        text: "CLI stopped draft edit.".to_string(),
+                    })
+                    .collect(),
+            ),
+        )
+        .expect("CLI correction saves draft on stopped job");
+        assert!(!cli_outcome.published);
+        assert_eq!(cli_outcome.job_status, "stopped");
+    }
+    assert!(
+        !fixture.output_path.exists(),
+        "CLI draft correction on stopped job must not publish a partial EPUB"
+    );
+
+    let dash_corr = post_json(
+        &router,
+        &format!(
+            "/api/jobs/{}/segments/{}/translation",
+            fixture.job_id, fixture.segment_a
+        ),
+        Some(&fixture.session),
+        json!({
+            "blocks": seg_a_blocks.iter().map(|id| json!({
+                "block_id": id,
+                "text": "Dashboard stopped draft edit."
+            })).collect::<Vec<_>>()
+        }),
+    )
+    .await;
+    assert_eq!(dash_corr.status(), StatusCode::OK);
+    let dash_corr = response_json(dash_corr).await;
+    assert_eq!(dash_corr["published"], json!(false));
+    assert_eq!(dash_corr["job_status"], json!("stopped"));
+    assert!(
+        !fixture.output_path.exists(),
+        "dashboard draft correction on stopped job must not publish a partial EPUB"
+    );
+
+    // 4. Bulk retry (`POST /api/jobs/{id}/retry`) succeeds and keeps `stopped`.
+    let bulk_retry = post_json(
+        &router,
+        &format!("/api/jobs/{}/retry", fixture.job_id),
+        Some(&fixture.session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(bulk_retry.status(), StatusCode::OK);
+    let bulk_retry = response_json(bulk_retry).await;
+    assert_eq!(bulk_retry["retried"], json!(1));
+    assert_eq!(bulk_retry["job_status"], json!("stopped"));
+
+    // 5. Resume spawns a worker without `--force`.
+    let resume = post_json(
+        &router,
+        &format!("/api/jobs/{}/resume", fixture.job_id),
+        Some(&fixture.session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resume.status(), StatusCode::OK);
+    let resume = response_json(resume).await;
+    assert_eq!(resume["mode"], json!("spawned"));
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+    clean_runtime_files(&fixture.job_id);
+}
+
+/// Finding 32 parity test: active (`running` and `paused`) jobs must reject
+/// manual corrections and both bulk + per-segment retries identically across
+/// CLI and dashboard without mutating stored segments or job status.
+#[tokio::test]
+async fn active_jobs_reject_correction_and_retry_identically_across_cli_and_dashboard() {
+    use crate::commands::workflow::{self, JobAction, TransitionDecision};
+
+    for (status_label, status_enum) in [
+        ("running", bookforge_store::JobStatus::Running),
+        ("paused", bookforge_store::JobStatus::Paused),
+    ] {
+        let fixture = build_mutation_fixture();
+        clean_runtime_files(&fixture.job_id);
+        let seg_a_block_ids = {
+            let store = JobStore::open(&fixture.store_path).expect("store reopens");
+            store
+                .mark_segment_failed(&fixture.job_id, &fixture.segment_b, "active failure")
+                .expect("segment_b marked failed");
+            if status_enum == bookforge_store::JobStatus::Paused {
+                store.mark_job_paused(&fixture.job_id).unwrap();
+            } else {
+                store.mark_job_running_for_resume(&fixture.job_id).unwrap();
+            }
+            let preflight =
+                workflow::preflight_saved_job_readonly(&store, &fixture.job_id).unwrap();
+            preflight
+                .segments
+                .iter()
+                .find(|s| s.id.0 == fixture.segment_a)
+                .unwrap()
+                .source
+                .blocks
+                .iter()
+                .map(|b| b.block_id.0.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let router = dashboard_router(test_state_with_store(
+            &fixture.session,
+            fixture.store_path.clone(),
+        ));
+
+        // Transition table denies both correction and retry.
+        assert!(matches!(
+            workflow::evaluate_transition(
+                &fixture.job_id,
+                &status_enum,
+                JobAction::ManualCorrection
+            ),
+            TransitionDecision::Deny(_)
+        ));
+        assert!(matches!(
+            workflow::evaluate_transition(&fixture.job_id, &status_enum, JobAction::QueueRetry),
+            TransitionDecision::Deny(_)
+        ));
+
+        // CLI correction rejects.
+        {
+            let store = JobStore::open(&fixture.store_path).expect("store reopens");
+            let err = crate::commands::correct::correct_job_segment(
+                &store,
+                &fixture.job_id,
+                &fixture.segment_a,
+                crate::commands::correct::CorrectionPayload::Blocks(
+                    seg_a_block_ids
+                        .iter()
+                        .map(|id| crate::commands::correct::CorrectionBlock {
+                            block_id: id.clone(),
+                            text: "Blocked".to_string(),
+                        })
+                        .collect(),
+                ),
+            )
+            .expect_err("CLI correction must reject active job");
+            assert!(
+                err.to_string()
+                    .contains("stop it before applying a manual correction"),
+                "unexpected CLI error for {status_label}: {err}"
+            );
+        }
+
+        // Dashboard correction rejects with the exact same policy reason.
+        let dash_corr = post_json(
+            &router,
+            &format!(
+                "/api/jobs/{}/segments/{}/translation",
+                fixture.job_id, fixture.segment_a
+            ),
+            Some(&fixture.session),
+            json!({
+                "blocks": seg_a_block_ids
+                    .iter()
+                    .map(|id| json!({ "block_id": id, "text": "Blocked" }))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .await;
+        assert_eq!(dash_corr.status(), StatusCode::BAD_REQUEST);
+        let dash_corr = response_json(dash_corr).await;
+        assert!(
+            dash_corr["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stop it before applying a manual correction"),
+            "unexpected dashboard correction error for {status_label}: {dash_corr}"
+        );
+
+        // Dashboard bulk retry rejects without mutating segment_b or job status.
+        let bulk_retry = post_json(
+            &router,
+            &format!("/api/jobs/{}/retry", fixture.job_id),
+            Some(&fixture.session),
+            json!({}),
+        )
+        .await;
+        assert_eq!(bulk_retry.status(), StatusCode::BAD_REQUEST);
+        let bulk_retry = response_json(bulk_retry).await;
+        assert!(
+            bulk_retry["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stop it before requesting a retry"),
+            "unexpected bulk retry error for {status_label}: {bulk_retry}"
+        );
+
+        // Dashboard per-segment retry rejects with the same policy reason.
+        let seg_retry = post_json(
+            &router,
+            &format!(
+                "/api/jobs/{}/segments/{}/retry",
+                fixture.job_id, fixture.segment_b
+            ),
+            Some(&fixture.session),
+            json!({ "guidance": "try again" }),
+        )
+        .await;
+        assert_eq!(seg_retry.status(), StatusCode::BAD_REQUEST);
+        let seg_retry = response_json(seg_retry).await;
+        assert!(
+            seg_retry["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stop it before requesting a retry"),
+            "unexpected segment retry error for {status_label}: {seg_retry}"
+        );
+
+        // Store remains completely unchanged.
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        assert_eq!(
+            store.get_job(&fixture.job_id).unwrap().unwrap().status,
+            status_label
+        );
+        let seg_b = store
+            .segment_records(&fixture.job_id)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == fixture.segment_b)
+            .unwrap();
+        assert_eq!(seg_b.status, "failed");
+        assert_eq!(seg_b.error.as_deref(), Some("active failure"));
+    }
+}
+
+/// Finding 32 parity test: an incompatible snapshot (mismatched cache namespace)
+/// must be refused read-only across dashboard review, correction, bulk retry,
+/// and per-segment retry — matching CLI `resume --check`, `resume`, `retry`,
+/// `correct`, and `review` with zero mutations.
+#[tokio::test]
+async fn incompatible_snapshot_rejected_without_mutation_across_dashboard_and_cli() {
+    let fixture = build_mutation_fixture();
+    clean_runtime_files(&fixture.job_id);
+    let seg_a_block_id = {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        let preflight =
+            crate::commands::workflow::preflight_saved_job_readonly(&store, &fixture.job_id)
+                .unwrap();
+        let block_id = preflight
+            .segments
+            .iter()
+            .find(|s| s.id.0 == fixture.segment_a)
+            .unwrap()
+            .source
+            .blocks[0]
+            .block_id
+            .0
+            .clone();
+        let mut snapshot = store
+            .load_job_config_snapshot(&fixture.job_id)
+            .unwrap()
+            .unwrap();
+        snapshot.cache_namespace = "incompatible-old-build".to_owned();
+        store
+            .update_job_config_snapshot(&fixture.job_id, &snapshot)
+            .unwrap();
+        store
+            .mark_segment_failed(&fixture.job_id, &fixture.segment_b, "keep diagnostic")
+            .unwrap();
+        store.mark_job_stopped(&fixture.job_id).unwrap();
+        block_id
+    };
+
+    let router = dashboard_router(test_state_with_store(
+        &fixture.session,
+        fixture.store_path.clone(),
+    ));
+
+    // CLI read-only preflight rejects.
+    {
+        let ro = JobStore::open_read_only(&fixture.store_path).unwrap();
+        let err = crate::commands::workflow::preflight_saved_job_readonly(&ro, &fixture.job_id)
+            .err()
+            .expect("read-only preflight must fail on mismatched namespace");
+        assert!(err.to_string().contains("cache namespace mismatch"));
+    }
+
+    // Dashboard review rejects.
+    let review = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}/review", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    assert_eq!(review.status(), StatusCode::NOT_FOUND);
+    let review = response_json(review).await;
+    assert!(
+        review["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cache namespace mismatch")
+    );
+
+    // Dashboard correction, bulk retry, and per-segment retry all reject with 400.
+    for (uri, body) in [
+        (
+            format!(
+                "/api/jobs/{}/segments/{}/translation",
+                fixture.job_id, fixture.segment_a
+            ),
+            json!({ "blocks": [{ "block_id": seg_a_block_id, "text": "Changed" }] }),
+        ),
+        (format!("/api/jobs/{}/retry", fixture.job_id), json!({})),
+        (
+            format!(
+                "/api/jobs/{}/segments/{}/retry",
+                fixture.job_id, fixture.segment_b
+            ),
+            json!({ "guidance": "retry" }),
+        ),
+    ] {
+        let resp = post_json(&router, &uri, Some(&fixture.session), body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        let payload = response_json(resp).await;
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cache namespace mismatch"),
+            "uri={uri} payload={payload}"
+        );
+    }
+
+    // Verify zero database mutation happened across all 4 rejected requests.
+    let store = JobStore::open(&fixture.store_path).unwrap();
+    assert_eq!(
+        store.get_job(&fixture.job_id).unwrap().unwrap().status,
+        "stopped"
+    );
+    let seg_b = store
+        .segment_records(&fixture.job_id)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == fixture.segment_b)
+        .unwrap();
+    assert_eq!(seg_b.status, "failed");
+    assert_eq!(seg_b.error.as_deref(), Some("keep diagnostic"));
+}

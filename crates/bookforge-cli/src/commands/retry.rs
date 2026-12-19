@@ -70,7 +70,12 @@ pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()>
 
     // Refuse permanent input and compatibility failures while the previous
     // statuses, diagnostic details and retry guidance are still intact.
-    let snapshot = super::resume::check_saved_plan(&store, &job)?;
+    let snapshot = super::workflow::check_saved_plan(&store, &job)?;
+    super::workflow::ensure_transition(
+        &args.job_id,
+        &job.job_status(),
+        super::workflow::JobAction::QueueRetry,
+    )?;
     super::output::preflight_saved_job(
         &store,
         &job,
@@ -93,7 +98,7 @@ pub async fn run(args: RetryArgs, cancel_token: CancellationToken) -> Result<()>
         RetryPreflight::Blocked(reason) => anyhow::bail!("{reason}"),
         RetryPreflight::Ready(claim) => Some(claim),
     };
-    super::output::recover_pending_publication(&store, &args.job_id)?;
+    super::workflow::recover_pending_publication(&store, &args.job_id)?;
 
     let mut guided = 0usize;
     if job.target_lang.eq_ignore_ascii_case("Toki Pona")

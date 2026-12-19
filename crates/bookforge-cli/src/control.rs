@@ -1147,7 +1147,7 @@ impl<'a> ControlFilePoller<'a> {
     /// "paused", "stopped", ...) keep the old control semantics.
     fn job_outcome_is_final(&self) -> Result<bool> {
         Ok(self.store.get_job(&self.job_id)?.is_some_and(|job| {
-            matches!(job.status.as_str(), "succeeded" | "needs_review" | "failed")
+            crate::commands::workflow::job_status_is_terminal(&job.job_status())
         }))
     }
 }

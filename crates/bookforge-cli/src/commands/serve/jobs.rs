@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::workflow::{self, JobAction};
 
 /// Shared SERVE-4 guard: reject job ids that cannot legitimately name a store
 /// record or run directory before anything derives a filesystem path from
@@ -135,18 +136,11 @@ async fn update_job_reconfigure(
         let Some(job) = store.get_job(&id)? else {
             anyhow::bail!("no such job");
         };
-        if !matches!(job.status.as_str(), "running" | "paused" | "stopped") {
-            anyhow::bail!(
-                "job '{}' is {}; runtime settings are editable only while running, paused, or stopped",
-                id,
-                job.status
-            );
-        }
+        workflow::ensure_transition(&id, &job.job_status(), JobAction::RuntimeReconfigure)?;
         if store.load_job_config_snapshot(&id)?.is_none() {
             anyhow::bail!("job '{}' has no resumable run snapshot", id);
         }
-        let (_path, written) =
-            super::reconfigure::write_merged_overrides_for_job(&id, incoming)?;
+        let (_path, written) = super::reconfigure::write_merged_overrides_for_job(&id, incoming)?;
         let mut view = runtime_settings_view(&store_path, &id, lease_stale_after)?
             .ok_or_else(|| anyhow::anyhow!("job disappeared after reconfiguration"))?;
         view.revision = written.revision;
@@ -370,6 +364,11 @@ async fn retry_segment_with_guidance(
     let store_path = state.store_path.clone();
     let outcome = tokio::task::spawn_blocking(move || -> Result<(usize, usize, String)> {
         let store = JobStore::open(store_path)?;
+        let Some(job) = store.get_job(&id)? else {
+            anyhow::bail!("job '{id}' was not found");
+        };
+        workflow::ensure_transition(&id, &job.job_status(), JobAction::QueueRetry)?;
+        workflow::preflight_saved_job_readonly(&store, &id)?;
         store.request_segment_retry(&id, &segment_id, request.guidance.as_deref())?;
         let summary = store.summary(&id)?.unwrap_or_default();
         let unresolved = summary.failed + summary.needs_review + summary.retry_pending;
@@ -624,33 +623,39 @@ async fn retry_job(
         return Ok(response);
     }
     let store_path = state.store_path.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        let store = JobStore::open(store_path)?;
-        let retried = store.retry_segments(&id, RetryScope::All)?;
-        let summary = store.summary(&id)?.unwrap_or_default();
-        let unresolved = summary.failed + summary.needs_review + summary.retry_pending;
-        Ok::<_, bookforge_store::StoreError>((
-            retried,
-            unresolved,
-            summary.retry_pending,
-            summary.status,
-        ))
-    })
-    .await?;
+    let outcome =
+        tokio::task::spawn_blocking(move || -> Result<Option<(usize, usize, usize, String)>> {
+            let store = JobStore::open(store_path)?;
+            let Some(job) = store.get_job(&id)? else {
+                return Ok(None);
+            };
+            workflow::ensure_transition(&id, &job.job_status(), JobAction::QueueRetry)?;
+            workflow::preflight_saved_job_readonly(&store, &id)?;
+            let retried = store.retry_segments(&id, RetryScope::All)?;
+            let summary = store.summary(&id)?.unwrap_or_default();
+            let unresolved = summary.failed + summary.needs_review + summary.retry_pending;
+            Ok(Some((
+                retried,
+                unresolved,
+                summary.retry_pending,
+                summary.status,
+            )))
+        })
+        .await?;
     match outcome {
-        Ok((retried, unresolved, retry_pending, job_status)) => Ok(Json(json!({
+        Ok(Some((retried, unresolved, retry_pending, job_status))) => Ok(Json(json!({
             "retried": retried,
             "unresolved": unresolved,
             "retry_pending": retry_pending,
             "job_status": job_status,
         }))
         .into_response()),
-        Err(bookforge_store::StoreError::NotFound(_)) => Ok((
+        Ok(None) => Ok((
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no such job" })),
         )
             .into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(bad_request(&error.to_string())),
     }
 }
 
@@ -690,9 +695,13 @@ async fn resume_job(
             crate::control::runtime_lease_state(&lookup, lease_stale_after),
             crate::control::RuntimeLeaseState::Fresh(_)
         );
-        let resumable = !store.resumable_segment_ids(&lookup)?.is_empty()
-            || (job_status_has_unfinished_pipeline_work(&job.status) && snapshot.is_some());
-        let force = !live && job.status == "paused";
+        let job_status = job.job_status();
+        let resumable = workflow::can_resume_without_live_worker(
+            &job_status,
+            !store.resumable_segment_ids(&lookup)?.is_empty(),
+            snapshot.is_some(),
+        );
+        let force = workflow::requires_forced_resume_when_not_live(&job_status, live);
         Ok(Some(ResumeJobAction {
             job_id: job.id,
             live,
@@ -894,10 +903,6 @@ fn missing_resume_key(provider: &str, api_key_env: Option<&str>) -> Response {
         .into_response()
 }
 
-fn job_status_has_unfinished_pipeline_work(status: &str) -> bool {
-    matches!(status, "running" | "paused" | "stopped")
-}
-
 async fn stop_job(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
@@ -922,9 +927,9 @@ async fn control_job(
     let lease_stale_after = state.runtime_lease_stale_after;
     let outcome = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
         let store = JobStore::open(store_path)?;
-        if store.get_job(&id)?.is_none() {
+        let Some(job) = store.get_job(&id)? else {
             return Ok(None);
-        }
+        };
         if !matches!(
             crate::control::runtime_lease_state(&id, lease_stale_after),
             crate::control::RuntimeLeaseState::Fresh(_)
@@ -934,6 +939,7 @@ async fn control_job(
                 command.as_str()
             );
         }
+        workflow::ensure_transition(&id, &job.job_status(), JobAction::ControlSignal)?;
         let path = crate::control::request_job_control(&id, command)?;
         Ok(Some(path.display().to_string()))
     })
@@ -1218,9 +1224,10 @@ fn runtime_settings_view(
     // Translation is only one part of the resumable pipeline. A stopped,
     // paused, or orphaned-running job may have no pending segments while QA,
     // double-check, rebuild, validation, or reporting still remains.
+    let job_status = job.job_status();
     let resumable_work = !store.resumable_segment_ids(id)?.is_empty()
-        || job_status_has_unfinished_pipeline_work(&job.status);
-    let editable = job_status_has_unfinished_pipeline_work(&job.status) && resumable_work;
+        || workflow::job_status_has_unfinished_pipeline_work(&job_status);
+    let editable = workflow::job_status_has_unfinished_pipeline_work(&job_status) && resumable_work;
     let application_state = if !live {
         "resume_required"
     } else if revision > applied_revision {
