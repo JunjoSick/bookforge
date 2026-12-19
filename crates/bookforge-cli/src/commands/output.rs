@@ -626,9 +626,16 @@ fn file_matches_sha256(path: &Path, expected: &str) -> bool {
 }
 
 fn sync_file(path: &Path) -> Result<()> {
-    File::open(path)
-        .with_context(|| format!("opening {} to sync", path.display()))?
-        .sync_all()
+    // Windows FlushFileBuffers (used by File::sync_all) requires GENERIC_WRITE
+    // on the handle; opening read-only fails with ERROR_ACCESS_DENIED.
+    #[cfg(windows)]
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening {} to sync", path.display()))?;
+    #[cfg(not(windows))]
+    let file = File::open(path).with_context(|| format!("opening {} to sync", path.display()))?;
+    file.sync_all()
         .with_context(|| format!("syncing {}", path.display()))
 }
 

@@ -5382,18 +5382,25 @@ async fn job_epub_download_serves_authenticated_epub_and_enforces_safety() {
     }
 
     // 6. Startup exit classifier treats exit 3 as completed-with-failures, not launch error.
-    let exit_0 = std::process::Command::new("sh")
-        .args(["-c", "exit 0"])
-        .status()
-        .unwrap();
-    let exit_3 = std::process::Command::new("sh")
-        .args(["-c", "exit 3"])
-        .status()
-        .unwrap();
-    let exit_1 = std::process::Command::new("sh")
-        .args(["-c", "exit 1"])
-        .status()
-        .unwrap();
+    let exit_status = |code: i32| -> std::process::ExitStatus {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", &format!("exit /b {code}")])
+                .status()
+                .expect("cmd exit probe should run")
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .status()
+                .expect("sh exit probe should run")
+        }
+    };
+    let exit_0 = exit_status(0);
+    let exit_3 = exit_status(3);
+    let exit_1 = exit_status(1);
     assert_eq!(
         translation::classify_startup_exit(None),
         translation::StartupExitOutcome::StillRunning
