@@ -23,5 +23,7 @@ pub use validate::{
     validate_translated_epub,
 };
 pub use writer::{
-    RebuildOptions, epub_language_tag, is_rtl_language_tag, rebuild_epub, rebuild_epub_with_options,
+    RebuildBlockOutcome, RebuildCoverageReport, RebuildOptions, SectionRebuildCoverage,
+    epub_language_tag, is_rtl_language_tag, rebuild_epub, rebuild_epub_with_options,
+    rebuild_epub_with_report,
 };

@@ -17,6 +17,7 @@ use quick_xml::{
     Reader, Writer,
     events::{BytesEnd, BytesText, Event},
 };
+use serde::{Deserialize, Serialize};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
@@ -71,6 +72,42 @@ impl RebuildOptions {
     }
 }
 
+/// One block whose supplied translation could not be applied to the XHTML DOM
+/// and fell back to the original source content to protect inline structure.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RebuildBlockOutcome {
+    pub block_id: String,
+    pub section_id: String,
+    pub href: String,
+    pub reason: String,
+}
+
+/// Per-section accounting of how each extracted block was handled during EPUB
+/// rebuild: applied, skipped (inline fallback), excluded (e.g. page furniture),
+/// or left untranslated because no translation was available.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SectionRebuildCoverage {
+    pub section_id: String,
+    pub href: String,
+    pub applied_blocks: usize,
+    pub skipped_blocks: usize,
+    pub excluded_blocks: usize,
+    pub untranslated_blocks: usize,
+}
+
+/// Structured block-level rebuild accounting returned by
+/// [`rebuild_epub_with_report`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RebuildCoverageReport {
+    pub total_blocks: usize,
+    pub applied_blocks: usize,
+    pub skipped_blocks: usize,
+    pub excluded_blocks: usize,
+    pub untranslated_blocks: usize,
+    pub sections: Vec<SectionRebuildCoverage>,
+    pub skipped_details: Vec<RebuildBlockOutcome>,
+}
+
 pub fn rebuild_epub(book: &Book, translations: &[BlockTranslation], output: &Path) -> Result<()> {
     rebuild_epub_with_options(book, translations, output, &RebuildOptions::default())
 }
@@ -81,10 +118,19 @@ pub fn rebuild_epub_with_options(
     output: &Path,
     options: &RebuildOptions,
 ) -> Result<()> {
+    rebuild_epub_with_report(book, translations, output, options).map(|_| ())
+}
+
+pub fn rebuild_epub_with_report(
+    book: &Book,
+    translations: &[BlockTranslation],
+    output: &Path,
+    options: &RebuildOptions,
+) -> Result<RebuildCoverageReport> {
     let (staged, staged_file) = create_sibling_work_file(output, "tmp")?;
     let result = write_rebuilt_epub(book, translations, staged_file, options);
-    let skipped = match result {
-        Ok(skipped) => skipped,
+    let coverage = match result {
+        Ok(coverage) => coverage,
         Err(error) => {
             let _ = fs::remove_file(&staged);
             return Err(error);
@@ -95,14 +141,15 @@ pub fn rebuild_epub_with_options(
         return Err(error);
     }
 
-    if skipped > 0 {
+    if coverage.skipped_blocks > 0 {
         tracing::warn!(
-            skipped_blocks = skipped,
-            "rebuild left {skipped} block(s) untranslated to preserve inline structure"
+            skipped_blocks = coverage.skipped_blocks,
+            "rebuild left {} block(s) untranslated to preserve inline structure",
+            coverage.skipped_blocks
         );
     }
 
-    Ok(())
+    Ok(coverage)
 }
 
 fn write_rebuilt_epub(
@@ -110,7 +157,7 @@ fn write_rebuilt_epub(
     translations: &[BlockTranslation],
     output_file: File,
     options: &RebuildOptions,
-) -> Result<usize> {
+) -> Result<RebuildCoverageReport> {
     let source_path = book.source_path.as_deref().ok_or_else(|| {
         BookforgeError::InvalidInput("book IR does not include a source EPUB path".to_string())
     })?;
@@ -145,7 +192,7 @@ fn write_rebuilt_epub(
     let mut writer = ZipWriter::new(output_file);
     write_mimetype_first(&mut archive, &mut writer, &mut read_budget)?;
 
-    let mut total_skipped = 0usize;
+    let mut skipped_by_block: HashMap<String, String> = HashMap::new();
     for index in 0..archive.len() {
         // A raw (metadata-only) handle answers cheap questions — name,
         // directory-ness, declared compression — before any bytes move.
@@ -195,7 +242,9 @@ fn write_rebuilt_epub(
                 BookforgeError::InvalidInput(format!("XHTML resource '{name}' is not UTF-8: {err}"))
             })?;
             let outcome = patch_xhtml_blocks_with_options(&xhtml, file_patches, options)?;
-            total_skipped += outcome.skipped_blocks;
+            for (block_id, reason) in outcome.skipped_block_reasons {
+                skipped_by_block.insert(block_id, reason);
+            }
             let xhtml = if name == book.id.0 {
                 patch_opf_for_rebuild(
                     &outcome.xhtml,
@@ -280,7 +329,65 @@ fn write_rebuilt_epub(
 
     writer.finish()?;
 
-    Ok(total_skipped)
+    let href_by_section: HashMap<&str, &str> = book
+        .sections
+        .iter()
+        .map(|section| (section.id.0.as_str(), section.href.as_str()))
+        .collect();
+    let mut section_order: Vec<String> = Vec::new();
+    let mut section_map: HashMap<String, SectionRebuildCoverage> = HashMap::new();
+    let mut skipped_details: Vec<RebuildBlockOutcome> = Vec::new();
+    let mut applied_blocks = 0usize;
+    let mut skipped_blocks = 0usize;
+    let mut excluded_blocks = 0usize;
+    let mut untranslated_blocks = 0usize;
+
+    for block in &book.blocks {
+        let sec_id = block.section_id.0.as_str();
+        let href = href_by_section.get(sec_id).copied().unwrap_or("");
+        let entry = section_map.entry(sec_id.to_string()).or_insert_with(|| {
+            section_order.push(sec_id.to_string());
+            SectionRebuildCoverage {
+                section_id: sec_id.to_string(),
+                href: href.to_string(),
+                ..SectionRebuildCoverage::default()
+            }
+        });
+        if matches!(block.kind, bookforge_core::ir::BlockKind::PageFurniture) {
+            excluded_blocks += 1;
+            entry.excluded_blocks += 1;
+        } else if !translations_by_block.contains_key(&block.id) {
+            untranslated_blocks += 1;
+            entry.untranslated_blocks += 1;
+        } else if let Some(reason) = skipped_by_block.get(&block.id.0) {
+            skipped_blocks += 1;
+            entry.skipped_blocks += 1;
+            skipped_details.push(RebuildBlockOutcome {
+                block_id: block.id.0.clone(),
+                section_id: sec_id.to_string(),
+                href: href.to_string(),
+                reason: reason.clone(),
+            });
+        } else {
+            applied_blocks += 1;
+            entry.applied_blocks += 1;
+        }
+    }
+
+    let sections = section_order
+        .into_iter()
+        .filter_map(|id| section_map.remove(&id))
+        .collect();
+
+    Ok(RebuildCoverageReport {
+        total_blocks: book.blocks.len(),
+        applied_blocks,
+        skipped_blocks,
+        excluded_blocks,
+        untranslated_blocks,
+        sections,
+        skipped_details,
+    })
 }
 
 /// Bounded decompression of one entry to bytes (UTF-8 not required:
@@ -1378,7 +1485,9 @@ struct ElementFrame {
 #[derive(Debug)]
 pub(crate) struct PatchOutcome {
     pub xhtml: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub skipped_blocks: usize,
+    pub skipped_block_reasons: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -1442,6 +1551,7 @@ fn patch_xhtml_with_specs(
     let mut writer = Writer::new(Vec::new());
     let mut stack = Vec::<ElementFrame>::new();
     let mut skipped_blocks = 0usize;
+    let mut skipped_block_reasons: Vec<(String, String)> = Vec::new();
     let mut pending_event = None;
 
     let target_lang_tag = options
@@ -1479,6 +1589,7 @@ fn patch_xhtml_with_specs(
                                 &buffered,
                                 &path,
                                 &mut skipped_blocks,
+                                &mut skipped_block_reasons,
                             )?;
                             let was_skipped = skipped_blocks > skipped_before;
                             if !was_skipped
@@ -1505,6 +1616,7 @@ fn patch_xhtml_with_specs(
                                 options,
                                 &path,
                                 &mut skipped_blocks,
+                                &mut skipped_block_reasons,
                                 inline_only,
                             )?;
                         }
@@ -1643,6 +1755,7 @@ fn patch_xhtml_with_specs(
     Ok(PatchOutcome {
         xhtml,
         skipped_blocks,
+        skipped_block_reasons,
     })
 }
 
@@ -1689,12 +1802,25 @@ fn buffer_until_matching_end(reader: &mut Reader<&[u8]>) -> Result<BufferedBlock
     }
 }
 
+fn record_skipped_patch(
+    patch: PatchSpec<'_>,
+    skipped_blocks: &mut usize,
+    skipped_block_reasons: &mut Vec<(String, String)>,
+    reason: String,
+) {
+    *skipped_blocks += 1;
+    if let Some(block) = patch.block {
+        skipped_block_reasons.push((block.id.0.clone(), reason));
+    }
+}
+
 fn write_replace_block(
     writer: &mut Writer<Vec<u8>>,
     patch: PatchSpec<'_>,
     buffered: &BufferedBlock,
     path: &[usize],
     skipped_blocks: &mut usize,
+    skipped_block_reasons: &mut Vec<(String, String)>,
 ) -> Result<()> {
     if patch.translation.trim().is_empty() {
         write_events_without_visible_text(writer, &buffered.events)?;
@@ -1711,7 +1837,12 @@ fn write_replace_block(
                 }
             }
             Some(Err(error)) => {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    format!("inline markers could not be applied: {error}"),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     error = %error,
@@ -1720,7 +1851,12 @@ fn write_replace_block(
                 write_events(writer, &buffered.events)?;
             }
             None => {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    "inline patch did not include block marker metadata".to_string(),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     "preserving original block contents: inline patch did not include block marker metadata",
@@ -1758,6 +1894,7 @@ fn write_append_block(
     options: &RebuildOptions,
     path: &[usize],
     skipped_blocks: &mut usize,
+    skipped_block_reasons: &mut Vec<(String, String)>,
     inline_only: bool,
 ) -> Result<()> {
     if !source_has_visible_text(&buffered.events) || patch.translation.trim().is_empty() {
@@ -1793,7 +1930,12 @@ fn write_append_block(
                 options,
             )
             .inspect_err(|error| {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    format!("appended translation could not be rendered: {error}"),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     error = %error,
@@ -1812,7 +1954,12 @@ fn write_append_block(
                 options,
             )
             .inspect_err(|error| {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    format!("nested translation could not be rendered: {error}"),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     error = %error,
@@ -1825,7 +1972,12 @@ fn write_append_block(
             write_events(writer, &buffered.events)?;
             let _ = write_inline_translation_span(writer, patch, &buffered.events, options)
                 .inspect_err(|error| {
-                    *skipped_blocks += 1;
+                    record_skipped_patch(
+                        patch,
+                        skipped_blocks,
+                        skipped_block_reasons,
+                        format!("inline translation could not be rendered: {error}"),
+                    );
                     tracing::warn!(
                         block_path = ?path,
                         error = %error,
@@ -1841,6 +1993,7 @@ fn write_append_block(
                 &buffered.events,
                 options,
                 skipped_blocks,
+                skipped_block_reasons,
                 path,
             )?;
             writer.write_event(Event::End(buffered.end.borrow()))?;
@@ -1952,6 +2105,7 @@ fn write_events_with_inline_in_last_paragraph(
     events: &[Event<'static>],
     options: &RebuildOptions,
     skipped_blocks: &mut usize,
+    skipped_block_reasons: &mut Vec<(String, String)>,
     path: &[usize],
 ) -> Result<()> {
     let insert_at = events.iter().rposition(
@@ -1963,13 +2117,18 @@ fn write_events_with_inline_in_last_paragraph(
             if index == insert_at {
                 let _ = write_inline_translation_span(writer, patch, events, options)
                     .inspect_err(|error| {
-                    *skipped_blocks += 1;
-                    tracing::warn!(
-                        block_path = ?path,
-                        error = %error,
-                        "preserving source-only block: inline translation could not be rendered",
-                    );
-                });
+                        record_skipped_patch(
+                            patch,
+                            skipped_blocks,
+                            skipped_block_reasons,
+                            format!("inline translation could not be rendered: {error}"),
+                        );
+                        tracing::warn!(
+                            block_path = ?path,
+                            error = %error,
+                            "preserving source-only block: inline translation could not be rendered",
+                        );
+                    });
             }
             writer.write_event(event.borrow())?;
         }
@@ -1977,7 +2136,12 @@ fn write_events_with_inline_in_last_paragraph(
         write_events(writer, events)?;
         let _ =
             write_inline_translation_span(writer, patch, events, options).inspect_err(|error| {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    format!("inline translation could not be rendered: {error}"),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     error = %error,
@@ -4294,5 +4458,92 @@ mod tests {
         assert!(is_rtl_language_tag("fa"));
         assert!(is_rtl_language_tag("ur"));
         assert!(!is_rtl_language_tag("it"));
+    }
+
+    #[test]
+    fn rebuild_epub_with_report_accounts_for_applied_skipped_and_untranslated_blocks_by_location() {
+        let dir =
+            std::env::temp_dir().join(format!("bookforge-rebuild-coverage-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let input = dir.join("in.epub");
+        let output = dir.join("out.epub");
+        let mut zip = ZipWriter::new(File::create(&input).unwrap());
+        let opts = SimpleFileOptions::default();
+        for (name, body) in [
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            (
+                "content.opf",
+                r#"<package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">cov-test</dc:identifier><dc:title>Cov</dc:title><dc:language>en</dc:language></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#,
+            ),
+            (
+                "ch1.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en"><body><p>First plain paragraph.</p><p>Second <em>emphasized</em> paragraph.</p><p>Third untranslated paragraph.</p></body></html>"#,
+            ),
+        ] {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let book = crate::read_epub(&input).expect("read fixture epub");
+        let ch1_blocks: Vec<&Block> = book
+            .blocks
+            .iter()
+            .filter(|b| {
+                book.sections
+                    .iter()
+                    .find(|s| s.id == b.section_id)
+                    .is_some_and(|s| s.href == "ch1.xhtml")
+            })
+            .collect();
+        assert_eq!(ch1_blocks.len(), 3);
+
+        // Apply block 0 cleanly, corrupt marker on block 1 so writer skips it, omit block 2.
+        let translations = vec![
+            BlockTranslation {
+                block_id: ch1_blocks[0].id.clone(),
+                text: "Primo paragrafo semplice.".to_string(),
+            },
+            BlockTranslation {
+                block_id: ch1_blocks[1].id.clone(),
+                text: "Secondo <m99>rotto</m99> paragrafo.".to_string(),
+            },
+        ];
+        let report = rebuild_epub_with_report(
+            &book,
+            &translations,
+            &output,
+            &RebuildOptions::replace_with_target_language(Some("Italian")),
+        )
+        .expect("rebuild with report should succeed");
+
+        assert_eq!(report.applied_blocks, 1);
+        assert_eq!(report.skipped_blocks, 1);
+        assert_eq!(report.excluded_blocks, 0);
+        // Block 2 in ch1 + the synthesized OPF title block were omitted.
+        assert_eq!(
+            report.applied_blocks
+                + report.skipped_blocks
+                + report.excluded_blocks
+                + report.untranslated_blocks,
+            report.total_blocks
+        );
+        assert_eq!(report.skipped_details.len(), 1);
+        assert_eq!(report.skipped_details[0].block_id, ch1_blocks[1].id.0);
+        assert_eq!(report.skipped_details[0].href, "ch1.xhtml");
+        let ch1_cov = report
+            .sections
+            .iter()
+            .find(|s| s.href == "ch1.xhtml")
+            .expect("ch1 section coverage");
+        assert_eq!(ch1_cov.applied_blocks, 1);
+        assert_eq!(ch1_cov.skipped_blocks, 1);
+        assert_eq!(ch1_cov.untranslated_blocks, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

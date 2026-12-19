@@ -20,7 +20,7 @@ use bookforge_core::{
     },
     select_glossary_for_segments,
 };
-use bookforge_epub::{read_epub, rebuild_epub_with_options};
+use bookforge_epub::{read_epub, rebuild_epub_with_report};
 use bookforge_llm::{
     ContextRegistry, ContextRunConfig, EntityRunConfig, GlossaryRunConfig, MockProvider,
     OpenAiCompatibleConfig, OpenAiCompatibleProvider, QaSegmentReview, SegmentTranslation,
@@ -1208,7 +1208,7 @@ async fn run_pipeline(
             return Ok(());
         }
         let publication = super::output::Publication::new(&output)?;
-        rebuild_epub_with_options(
+        let rebuild_coverage = rebuild_epub_with_report(
             &book,
             &block_translations,
             &publication.staged,
@@ -1279,6 +1279,7 @@ async fn run_pipeline(
                         .as_ref()
                         .and_then(|path| performance_summary_from_events(path).ok().flatten()),
                     attempt_ledger: Some(store.job_attempt_ledger_summary(&job.id)?),
+                    rebuild_coverage: Some(rebuild_coverage.clone()),
                     output: &artifact,
                     corrected_segments,
                 },

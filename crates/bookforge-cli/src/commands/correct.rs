@@ -3,7 +3,7 @@ use std::{collections::HashMap, fs, path::PathBuf};
 use anyhow::{Context, Result};
 use bookforge_core::segment::{BlockTranslation, Segment, build_segments};
 use bookforge_epub::{
-    rebuild_epub_with_options, validate_block_translations, validate_translated_epub,
+    rebuild_epub_with_report, validate_block_translations, validate_translated_epub,
 };
 use bookforge_store::{
     JobStatus, JobStore, SaveManualCorrection, SegmentStatus, StoredSegmentTranslation,
@@ -230,7 +230,8 @@ pub(crate) fn correct_job_segment(
     // final job status and report paths.
     let publication = Publication::new(&job.output_path)?;
     let rebuild_options = rebuild_options_from_snapshot(&snapshot);
-    rebuild_epub_with_options(&book, &all_blocks, &publication.staged, &rebuild_options)?;
+    let rebuild_coverage =
+        rebuild_epub_with_report(&book, &all_blocks, &publication.staged, &rebuild_options)?;
     let validation = validate_translated_epub(&publication.staged, &segments, &all_blocks);
     if !validation.xml_valid
         || validation
@@ -348,6 +349,7 @@ pub(crate) fn correct_job_segment(
                 qa_findings,
                 performance,
                 attempt_ledger: Some(store.job_attempt_ledger_summary(job_id)?),
+                rebuild_coverage: Some(rebuild_coverage),
                 output: &job.output_path,
                 corrected_segments,
             },

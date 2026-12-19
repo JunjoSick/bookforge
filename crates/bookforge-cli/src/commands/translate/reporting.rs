@@ -4,7 +4,7 @@ use bookforge_core::{
     config::TranslationConfig,
     segment::{BlockTranslation, Segment, SegmentStatus},
 };
-use bookforge_epub::{RebuildOptions, rebuild_epub_with_options};
+use bookforge_epub::{RebuildCoverageReport, RebuildOptions, rebuild_epub_with_report};
 use bookforge_llm::{QaSegmentReview, SegmentTranslation};
 use bookforge_store::{JobRecord, JobStatus, JobStore};
 
@@ -69,14 +69,16 @@ pub(crate) fn rebuild_epub_for_job(
     translations: &[BlockTranslation],
     output: &std::path::Path,
     options: &RebuildOptions,
-) -> Result<()> {
-    if let Err(error) = rebuild_epub_with_options(book, translations, output, options) {
-        store.mark_job_failed(&job.id).with_context(|| {
-            format!("EPUB rebuild failed ({error}); could not persist the failed job status")
-        })?;
-        return Err(error.into());
+) -> Result<RebuildCoverageReport> {
+    match rebuild_epub_with_report(book, translations, output, options) {
+        Ok(coverage) => Ok(coverage),
+        Err(error) => {
+            store.mark_job_failed(&job.id).with_context(|| {
+                format!("EPUB rebuild failed ({error}); could not persist the failed job status")
+            })?;
+            Err(error.into())
+        }
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -95,7 +97,7 @@ pub fn print_summary_rebuild_and_report(
 ) -> Result<bool> {
     let publication = Publication::new(&config.output)?;
     let block_translations = block_translations(translations);
-    rebuild_epub_for_job(
+    let rebuild_coverage = rebuild_epub_for_job(
         store,
         job,
         book,
@@ -161,6 +163,7 @@ pub fn print_summary_rebuild_and_report(
             qa_findings: store.segment_qa_findings(&job.id)?,
             performance,
             attempt_ledger: Some(store.job_attempt_ledger_summary(&job.id)?),
+            rebuild_coverage: Some(rebuild_coverage),
             output: &config.output,
             corrected_segments,
         },
