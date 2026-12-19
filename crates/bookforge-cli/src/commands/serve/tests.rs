@@ -1354,6 +1354,27 @@ fn dashboard_assets_substitute_placeholders_and_normalize_newlines() {
     );
     let options = options::dashboard_options_payload();
     assert_eq!(options.version, env!("CARGO_PKG_VERSION"));
+    for label in options.languages {
+        let tag = options
+            .language_tags
+            .get(label)
+            .expect("every dashboard language option must publish a canonical BCP 47 tag");
+        assert!(
+            !tag.is_empty() && tag != "und",
+            "dashboard language option '{label}' mapped to invalid/und tag '{tag}'"
+        );
+    }
+    assert_eq!(
+        options
+            .language_tags
+            .get("Chinese (Simplified)")
+            .map(String::as_str),
+        Some("zh-Hans")
+    );
+    assert_eq!(
+        options.language_tags.get("Hebrew").map(String::as_str),
+        Some("he")
+    );
 }
 
 #[test]

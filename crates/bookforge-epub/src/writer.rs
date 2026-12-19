@@ -585,15 +585,19 @@ fn patch_opf_for_rebuild(
 
 /// Replace-mode language patch rewrites only the PRIMARY `dc:language`;
 /// secondary language tags are metadata about the book's contents and must
-/// survive translation into another language (audit EPUB-5).
+/// survive translation into another language (audit EPUB-5). For RTL target
+/// languages, it also updates `<spine page-progression-direction="rtl">` (and
+/// switches an explicit `"rtl"` spine back to `"ltr"` for LTR targets).
 fn patch_opf_language(opf: &str, target_language: &str) -> Result<String> {
     let language_tag = epub_language_tag(target_language);
+    let target_rtl = is_rtl_language_tag(&language_tag);
     let mut reader = Reader::from_str(opf);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::new());
     let mut in_language = false;
     let mut wrote_language = false;
     let mut found_language = false;
+    let mut touched_spine = false;
 
     loop {
         match reader.read_event()? {
@@ -615,6 +619,22 @@ fn patch_opf_language(opf: &str, target_language: &str) -> Result<String> {
                 writer.write_event(Event::Text(BytesText::new(&language_tag)))?;
                 writer.write_event(Event::End(element.to_end()))?;
             }
+            Event::Start(element) if local_name(element.name().as_ref().as_bytes()) == b"spine" => {
+                if let Some(updated) = rewrite_spine_progression_direction(&element, target_rtl)? {
+                    touched_spine = true;
+                    writer.write_event(Event::Start(updated))?;
+                } else {
+                    writer.write_event(Event::Start(element))?;
+                }
+            }
+            Event::Empty(element) if local_name(element.name().as_ref().as_bytes()) == b"spine" => {
+                if let Some(updated) = rewrite_spine_progression_direction(&element, target_rtl)? {
+                    touched_spine = true;
+                    writer.write_event(Event::Empty(updated))?;
+                } else {
+                    writer.write_event(Event::Empty(element))?;
+                }
+            }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) if in_language => {
                 if !wrote_language {
                     writer.write_event(Event::Text(BytesText::new(&language_tag)))?;
@@ -635,13 +655,53 @@ fn patch_opf_language(opf: &str, target_language: &str) -> Result<String> {
         }
     }
 
-    if !found_language {
+    if !found_language && !touched_spine {
         return Ok(opf.to_string());
     }
 
     String::from_utf8(writer.into_inner()).map_err(|err| {
         BookforgeError::InvalidInput(format!("patched OPF language is not valid UTF-8: {err}"))
     })
+}
+
+fn rewrite_spine_progression_direction(
+    source: &quick_xml::events::BytesStart<'_>,
+    target_rtl: bool,
+) -> Result<Option<quick_xml::events::BytesStart<'static>>> {
+    let mut existing_ppd: Option<String> = None;
+    let mut attrs = Vec::<(String, String)>::new();
+    for attr in source.attributes() {
+        let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+        let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes()).into_owned();
+        let value = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+            .into_owned();
+        if key == "page-progression-direction" {
+            existing_ppd = Some(value);
+        } else {
+            attrs.push((key, value));
+        }
+    }
+    let desired = if target_rtl {
+        Some("rtl")
+    } else if existing_ppd
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("rtl"))
+    {
+        Some("ltr")
+    } else {
+        None
+    };
+    let Some(desired) = desired else {
+        return Ok(None);
+    };
+    let name = source.name().as_ref().to_owned();
+    let mut element = quick_xml::events::BytesStart::new(name);
+    for (k, v) in &attrs {
+        element.push_attribute((k.as_str(), v.as_str()));
+    }
+    element.push_attribute(("page-progression-direction", desired));
+    Ok(Some(element))
 }
 
 fn patch_opf_bilingual_language(opf: &str, target_language: &str) -> Result<String> {
@@ -875,7 +935,7 @@ fn write_stylesheet_manifest_item(
     Ok(())
 }
 
-fn epub_language_tag(language: &str) -> String {
+pub fn epub_language_tag(language: &str) -> String {
     let trimmed = language.trim();
     if trimmed.is_empty() {
         return trimmed.to_string();
@@ -890,11 +950,16 @@ fn epub_language_tag(language: &str) -> String {
     }
     match lower.as_str() {
         "english" => "en",
+        "english (us)" | "american english" => "en-US",
+        "english (uk)" | "british english" => "en-GB",
         "italian" => "it",
         "french" => "fr",
+        "french (canada)" | "canadian french" => "fr-CA",
         "german" => "de",
         "spanish" => "es",
+        "spanish (latin america)" | "latin american spanish" => "es-419",
         "portuguese" => "pt",
+        "portuguese (portugal)" | "european portuguese" => "pt-PT",
         "brazilian portuguese" | "portuguese (brazil)" => "pt-BR",
         "japanese" => "ja",
         "chinese" => "zh",
@@ -902,13 +967,43 @@ fn epub_language_tag(language: &str) -> String {
         "chinese (traditional)" | "traditional chinese" => "zh-Hant",
         "korean" => "ko",
         "russian" => "ru",
+        "ukrainian" => "uk",
         "arabic" => "ar",
+        "hebrew" => "he",
+        "persian" | "farsi" => "fa",
+        "urdu" => "ur",
         "dutch" => "nl",
         "polish" => "pl",
+        "romanian" => "ro",
+        "czech" => "cs",
+        "slovak" => "sk",
+        "slovenian" => "sl",
+        "hungarian" => "hu",
+        "bulgarian" => "bg",
+        "croatian" => "hr",
+        "serbian" => "sr",
+        "catalan" => "ca",
+        "greek" => "el",
+        "turkish" => "tr",
+        "hindi" => "hi",
+        "bengali" => "bn",
+        "tamil" => "ta",
+        "telugu" => "te",
+        "indonesian" => "id",
+        "malay" => "ms",
+        "vietnamese" => "vi",
+        "thai" => "th",
+        "swahili" => "sw",
         "swedish" => "sv",
         "norwegian" => "no",
         "danish" => "da",
         "finnish" => "fi",
+        "icelandic" => "is",
+        "estonian" => "et",
+        "latvian" => "lv",
+        "lithuanian" => "lt",
+        "latin" => "la",
+        "esperanto" => "eo",
         "toki pona" => "tok",
         // Unknown language names (multi-word, non-ASCII, unmapped) cannot
         // be emitted verbatim: `lang="Haitian Creole"` is not a valid
@@ -995,14 +1090,42 @@ fn patch_xhtml_language(xhtml: &str, target_language: &str) -> Result<String> {
     let mut reader = Reader::from_str(xhtml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::new());
+    let mut source_root_primary: Option<String> = None;
+    let mut translate_no_stack: Vec<bool> = Vec::new();
 
     loop {
         match reader.read_event()? {
-            Event::Start(element) if local_name(element.name().as_ref().as_bytes()) == b"html" => {
-                write_xhtml_root_with_language(&mut writer, &element, &language_tag, false)?;
+            Event::Start(element) => {
+                let local = local_name(element.name().as_ref().as_bytes()).to_vec();
+                let is_tno = element_has_translate_no(&element)?;
+                let in_tno = translate_no_stack.last().copied().unwrap_or(false) || is_tno;
+                translate_no_stack.push(in_tno);
+                if local.as_slice() == b"html" {
+                    source_root_primary = element_primary_language(&element)?;
+                    write_xhtml_root_with_language(&mut writer, &element, &language_tag, false)?;
+                } else if !in_tno
+                    && is_language_container_tag(&local)
+                    && !language_tag.is_empty()
+                    && let Some(ref src_primary) = source_root_primary
+                    && element_primary_language(&element)?.as_deref() == Some(src_primary.as_str())
+                {
+                    let updated = rewrite_element_language_and_dir(&element, &language_tag)?;
+                    writer.write_event(Event::Start(updated))?;
+                } else {
+                    writer.write_event(Event::Start(element))?;
+                }
             }
-            Event::Empty(element) if local_name(element.name().as_ref().as_bytes()) == b"html" => {
-                write_xhtml_root_with_language(&mut writer, &element, &language_tag, true)?;
+            Event::Empty(element) => {
+                let local = local_name(element.name().as_ref().as_bytes()).to_vec();
+                if local.as_slice() == b"html" {
+                    write_xhtml_root_with_language(&mut writer, &element, &language_tag, true)?;
+                } else {
+                    writer.write_event(Event::Empty(element))?;
+                }
+            }
+            Event::End(element) => {
+                translate_no_stack.pop();
+                writer.write_event(Event::End(element))?;
             }
             Event::Eof => break,
             event => writer.write_event(event)?,
@@ -1014,16 +1137,122 @@ fn patch_xhtml_language(xhtml: &str, target_language: &str) -> Result<String> {
     })
 }
 
+fn is_language_container_tag(local: &[u8]) -> bool {
+    matches!(
+        local,
+        b"body"
+            | b"section"
+            | b"article"
+            | b"div"
+            | b"main"
+            | b"aside"
+            | b"header"
+            | b"footer"
+            | b"nav"
+    )
+}
+
+fn primary_language_subtag(tag: &str) -> Option<String> {
+    let primary = tag.trim().split('-').next()?.trim();
+    if primary.is_empty() {
+        None
+    } else {
+        Some(primary.to_ascii_lowercase())
+    }
+}
+
+fn element_primary_language(source: &quick_xml::events::BytesStart<'_>) -> Result<Option<String>> {
+    for attr in source.attributes() {
+        let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+        let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes());
+        if key == "lang" || key == "xml:lang" {
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                .into_owned();
+            if let Some(primary) = primary_language_subtag(&value) {
+                return Ok(Some(primary));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn element_has_translate_no(source: &quick_xml::events::BytesStart<'_>) -> Result<bool> {
+    for attr in source.attributes() {
+        let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+        let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes());
+        if key == "translate" {
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                .into_owned();
+            if value.trim().eq_ignore_ascii_case("no") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Update explicit `lang`, `xml:lang`, and (when present) `dir` attributes on
+/// an element whose prose was replaced into `language_tag`. Elements without
+/// explicit language or direction attributes are returned unchanged so they
+/// inherit cleanly from `<html>`.
+fn rewrite_element_language_and_dir(
+    source: &quick_xml::events::BytesStart<'_>,
+    language_tag: &str,
+) -> Result<quick_xml::events::BytesStart<'static>> {
+    if language_tag.is_empty() {
+        return Ok(source.to_owned());
+    }
+    let target_rtl = is_rtl_language_tag(language_tag);
+    let mut changed = false;
+    let mut attrs = Vec::<(String, String)>::new();
+    for attr in source.attributes() {
+        let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+        let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes()).into_owned();
+        let value = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+            .into_owned();
+        if key == "lang" || key == "xml:lang" {
+            if value != language_tag {
+                changed = true;
+            }
+            attrs.push((key, language_tag.to_string()));
+        } else if key == "dir" {
+            let desired = if target_rtl { "rtl" } else { "ltr" };
+            if !value.eq_ignore_ascii_case(desired) {
+                changed = true;
+                attrs.push((key, desired.to_string()));
+            } else {
+                attrs.push((key, value));
+            }
+        } else {
+            attrs.push((key, value));
+        }
+    }
+    if !changed {
+        return Ok(source.to_owned());
+    }
+    let name = source.name().as_ref().to_owned();
+    let mut element = quick_xml::events::BytesStart::new(name);
+    for (key, value) in &attrs {
+        element.push_attribute((key.as_str(), value.as_str()));
+    }
+    Ok(element)
+}
+
 fn write_xhtml_root_with_language(
     writer: &mut Writer<Vec<u8>>,
     source: &quick_xml::events::BytesStart<'_>,
     language_tag: &str,
     empty: bool,
 ) -> Result<()> {
+    let target_rtl = is_rtl_language_tag(language_tag);
     let source_name = source.name();
     let name = source_name.as_ref().to_owned();
     let mut element = quick_xml::events::BytesStart::new(name.as_str());
     let mut attributes = Vec::<(String, String)>::new();
+    let mut had_rtl_dir = false;
     for attr in source.attributes() {
         let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
         let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes()).into_owned();
@@ -1033,6 +1262,15 @@ fn write_xhtml_root_with_language(
         let value = attr
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
             .into_owned();
+        if key == "dir" {
+            if target_rtl {
+                continue;
+            }
+            if value.trim().eq_ignore_ascii_case("rtl") {
+                had_rtl_dir = true;
+                continue;
+            }
+        }
         attributes.push((key, value));
     }
     for (key, value) in &attributes {
@@ -1041,6 +1279,11 @@ fn write_xhtml_root_with_language(
     if !language_tag.is_empty() {
         element.push_attribute(("lang", language_tag));
         element.push_attribute(("xml:lang", language_tag));
+        if target_rtl {
+            element.push_attribute(("dir", "rtl"));
+        } else if had_rtl_dir {
+            element.push_attribute(("dir", "ltr"));
+        }
     }
     if empty {
         writer.write_event(Event::Empty(element))?;
@@ -1201,6 +1444,12 @@ fn patch_xhtml_with_specs(
     let mut skipped_blocks = 0usize;
     let mut pending_event = None;
 
+    let target_lang_tag = options
+        .target_language
+        .as_deref()
+        .map(epub_language_tag)
+        .filter(|tag| !tag.is_empty());
+
     loop {
         let event = match pending_event.take() {
             Some(event) => event,
@@ -1210,7 +1459,6 @@ fn patch_xhtml_with_specs(
             Event::Start(element) => {
                 let name = local_name(element.name().as_ref().as_bytes()).to_vec();
                 let path = enter_element(&mut stack, &name);
-                writer.write_event(Event::Start(element.borrow()))?;
 
                 if let Some(patch) = patch_map.get(path.as_slice()).copied() {
                     matched_paths.insert(patch.dom_path.0.as_slice());
@@ -1223,16 +1471,32 @@ fn patch_xhtml_with_specs(
                         .any(|frame| matches!(frame.name.as_slice(), b"hgroup" | b"nav"));
                     match options.mode {
                         BilingualMode::Replace => {
+                            let skipped_before = skipped_blocks;
+                            let mut body_writer = Writer::new(Vec::new());
                             write_replace_block(
-                                &mut writer,
+                                &mut body_writer,
                                 patch,
                                 &buffered,
                                 &path,
                                 &mut skipped_blocks,
                             )?;
+                            let was_skipped = skipped_blocks > skipped_before;
+                            if !was_skipped
+                                && !element_has_translate_no(&element)?
+                                && let Some(ref lang_tag) = target_lang_tag
+                            {
+                                let updated = rewrite_element_language_and_dir(&element, lang_tag)?;
+                                writer.write_event(Event::Start(updated))?;
+                            } else {
+                                writer.write_event(Event::Start(element.borrow()))?;
+                            }
+                            writer
+                                .get_mut()
+                                .extend_from_slice(&body_writer.into_inner());
                             writer.write_event(Event::End(buffered.end.borrow()))?;
                         }
                         BilingualMode::AppendBlock | BilingualMode::AppendText => {
+                            writer.write_event(Event::Start(element.borrow()))?;
                             write_append_block(
                                 &mut writer,
                                 element.borrow(),
@@ -1246,6 +1510,8 @@ fn patch_xhtml_with_specs(
                         }
                     }
                     stack.pop();
+                } else {
+                    writer.write_event(Event::Start(element.borrow()))?;
                 }
             }
             Event::Empty(element) => {
@@ -1256,7 +1522,14 @@ fn patch_xhtml_with_specs(
                         BilingualMode::Replace => {
                             let name = element.name();
                             let name_str = name.as_ref().to_owned();
-                            writer.write_event(Event::Start(element.borrow()))?;
+                            if !element_has_translate_no(&element)?
+                                && let Some(ref lang_tag) = target_lang_tag
+                            {
+                                let updated = rewrite_element_language_and_dir(&element, lang_tag)?;
+                                writer.write_event(Event::Start(updated))?;
+                            } else {
+                                writer.write_event(Event::Start(element.borrow()))?;
+                            }
                             writer.write_event(translation_text_event(patch.translation))?;
                             writer.write_event(Event::End(BytesEnd::new(name_str)))?;
                         }
@@ -1876,13 +2149,16 @@ fn write_translation_element(
     Ok(())
 }
 
-fn is_rtl_language_tag(language_tag: &str) -> bool {
+pub fn is_rtl_language_tag(language_tag: &str) -> bool {
     let primary = language_tag
         .split('-')
         .next()
         .unwrap_or(language_tag)
         .to_ascii_lowercase();
-    matches!(primary.as_str(), "ar" | "he" | "fa")
+    matches!(
+        primary.as_str(),
+        "ar" | "he" | "fa" | "ur" | "yi" | "ps" | "sd" | "ug"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -3844,5 +4120,179 @@ mod tests {
             .expect_err("over-deep nesting must be rejected without recursing abortively");
 
         assert!(error.to_string().contains("deeper than"), "got: {error}");
+    }
+
+    #[test]
+    fn replace_mode_rewrites_nested_source_lang_while_preserving_foreign_quotes_and_translate_no() {
+        let xhtml = concat!(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">"#,
+            r#"<body lang="en" xml:lang="en">"#,
+            r#"<p lang="en" xml:lang="en">He said <span lang="fr">c'est la vie</span> today.</p>"#,
+            r#"<p translate="no" lang="en">Do not change me.</p>"#,
+            r#"<section lang="de"><p>Foreign container quote.</p></section>"#,
+            r#"</body></html>"#
+        );
+        let block = Block {
+            id: BlockId("b_000000".to_string()),
+            section_id: SectionId("sec_000000".to_string()),
+            kind: BlockKind::Paragraph,
+            dom_path: DomPath(vec![0, 0, 0]),
+            text_runs: vec![TextRun {
+                id: "r0".to_string(),
+                text: "He said <m1>c'est la vie</m1> today.".to_string(),
+            }],
+            inline_marks: vec![InlineMark {
+                id: "m1".to_string(),
+                kind: "span".to_string(),
+            }],
+            protected_spans: Vec::new(),
+            token_estimate: 6,
+        };
+        let options = RebuildOptions {
+            mode: BilingualMode::Replace,
+            target_language: Some("Italian".to_string()),
+            ..RebuildOptions::default()
+        };
+        let patched = patch_xhtml_blocks_with_options(
+            xhtml,
+            &[BlockPatch {
+                block: &block,
+                translation: "Ha detto <m1>c'est la vie</m1> oggi.",
+            }],
+            &options,
+        )
+        .expect("block patch should succeed");
+        let patched_xhtml = patch_xhtml_language(&patched.xhtml, "Italian")
+            .expect("document language patch should succeed");
+
+        assert!(
+            patched_xhtml
+                .contains(r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="it" xml:lang="it">"#),
+            "root html must be updated to it: {patched_xhtml}"
+        );
+        assert!(
+            patched_xhtml.contains(r#"<body lang="it" xml:lang="it">"#),
+            "body matching source lang must be updated to it: {patched_xhtml}"
+        );
+        assert!(
+            patched_xhtml.contains(r#"<p lang="it" xml:lang="it">Ha detto <span lang="fr">c&apos;est la vie</span> oggi.</p>"#),
+            "replaced paragraph must carry lang=it while preserving inline foreign span lang=fr: {patched_xhtml}"
+        );
+        assert!(
+            patched_xhtml.contains(r#"<p translate="no" lang="en">Do not change me.</p>"#),
+            "translate=no block must keep its original lang=en: {patched_xhtml}"
+        );
+        assert!(
+            patched_xhtml.contains(r#"<section lang="de">"#),
+            "foreign-language container must not be overwritten by root language rewrite: {patched_xhtml}"
+        );
+        validate_xml(&patched_xhtml).expect("nested-language XHTML must stay valid XML");
+    }
+
+    #[test]
+    fn skipped_inline_patch_preserves_original_block_language() {
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en"><body><p lang="en">Keep <em>emphasis</em> here.</p></body></html>"#;
+        let block = Block {
+            id: BlockId("b_000000".to_string()),
+            section_id: SectionId("sec_000000".to_string()),
+            kind: BlockKind::Paragraph,
+            dom_path: DomPath(vec![0, 0, 0]),
+            text_runs: vec![TextRun {
+                id: "r0".to_string(),
+                text: "Keep <m1>emphasis</m1> here.".to_string(),
+            }],
+            inline_marks: vec![InlineMark {
+                id: "m1".to_string(),
+                kind: "em".to_string(),
+            }],
+            protected_spans: Vec::new(),
+            token_estimate: 5,
+        };
+        let options = RebuildOptions {
+            mode: BilingualMode::Replace,
+            target_language: Some("Italian".to_string()),
+            ..RebuildOptions::default()
+        };
+        // Broken marker tag triggers fallback preserving source prose.
+        let outcome = patch_xhtml_blocks_with_options(
+            xhtml,
+            &[BlockPatch {
+                block: &block,
+                translation: "Testo <m99>rotto</m99>.",
+            }],
+            &options,
+        )
+        .expect("fallback should not error");
+        assert_eq!(outcome.skipped_blocks, 1);
+        assert!(
+            outcome
+                .xhtml
+                .contains(r#"<p lang="en">Keep <em>emphasis</em> here.</p>"#),
+            "untranslated fallback block must keep original lang=en: {}",
+            outcome.xhtml
+        );
+    }
+
+    #[test]
+    fn rtl_target_sets_html_dir_and_opf_spine_progression_and_reverses_back_to_ltr() {
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en"><body dir="ltr"><p>Hello</p></body></html>"#;
+        let rtl_xhtml = patch_xhtml_language(xhtml, "Arabic").expect("rtl xhtml");
+        assert!(
+            rtl_xhtml.contains(r#"lang="ar" xml:lang="ar" dir="rtl""#),
+            "Arabic target must set dir=rtl on html: {rtl_xhtml}"
+        );
+        let back_ltr = patch_xhtml_language(&rtl_xhtml, "Italian").expect("ltr xhtml");
+        assert!(
+            back_ltr.contains(r#"lang="it" xml:lang="it" dir="ltr""#),
+            "translating RTL source to LTR target must flip html dir to ltr: {back_ltr}"
+        );
+
+        let opf = r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:language>en</dc:language></metadata><spine><itemref idref="ch1"/></spine></package>"#;
+        let rtl_opf = patch_opf_language(opf, "Hebrew").expect("rtl opf");
+        assert!(
+            rtl_opf.contains("<dc:language>he</dc:language>"),
+            "{rtl_opf}"
+        );
+        assert!(
+            rtl_opf.contains(r#"page-progression-direction="rtl""#),
+            "Hebrew target must set RTL spine progression: {rtl_opf}"
+        );
+        let ltr_opf = patch_opf_language(&rtl_opf, "Italian").expect("ltr opf");
+        assert!(
+            ltr_opf.contains("<dc:language>it</dc:language>"),
+            "{ltr_opf}"
+        );
+        assert!(
+            ltr_opf.contains(r#"page-progression-direction="ltr""#),
+            "LTR target from RTL source must switch spine progression back to ltr: {ltr_opf}"
+        );
+        validate_xml(&rtl_opf).expect("rtl opf valid");
+        validate_xml(&ltr_opf).expect("ltr opf valid");
+    }
+
+    #[test]
+    fn extended_language_names_resolve_to_canonical_bcp47_tags() {
+        for (name, expected) in [
+            ("Romanian", "ro"),
+            ("Ukrainian", "uk"),
+            ("Turkish", "tr"),
+            ("Hindi", "hi"),
+            ("Greek", "el"),
+            ("Czech", "cs"),
+            ("Hungarian", "hu"),
+            ("Indonesian", "id"),
+            ("Vietnamese", "vi"),
+            ("Thai", "th"),
+            ("Hebrew", "he"),
+            ("Persian", "fa"),
+            ("Urdu", "ur"),
+        ] {
+            assert_eq!(epub_language_tag(name), expected, "for {name}");
+        }
+        assert!(is_rtl_language_tag("ar"));
+        assert!(is_rtl_language_tag("he"));
+        assert!(is_rtl_language_tag("fa"));
+        assert!(is_rtl_language_tag("ur"));
+        assert!(!is_rtl_language_tag("it"));
     }
 }

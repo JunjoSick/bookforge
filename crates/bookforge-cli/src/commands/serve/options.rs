@@ -61,10 +61,15 @@ fn provider_option(
 }
 
 pub(super) fn dashboard_options_payload() -> DashboardOptions {
+    let language_tags = LANGUAGE_OPTIONS
+        .iter()
+        .map(|label| (*label, bookforge_epub::epub_language_tag(label)))
+        .collect();
     DashboardOptions {
         version: env!("CARGO_PKG_VERSION"),
         revision: option_env!("BOOKFORGE_REVISION"),
         languages: LANGUAGE_OPTIONS,
+        language_tags,
         providers: vec![
             provider_option("mock", "mock (offline test)", MOCK_MODELS, "mock-identity"),
             provider_option("deepseek", "deepseek", DEEPSEEK_MODELS, "deepseek-v4-flash"),
@@ -170,6 +175,7 @@ pub(super) struct DashboardOptions {
     pub(super) version: &'static str,
     pub(super) revision: Option<&'static str>,
     pub(super) languages: &'static [&'static str],
+    pub(super) language_tags: BTreeMap<&'static str, String>,
     pub(super) providers: Vec<ProviderOption>,
     pub(super) audio_providers: Vec<AudioProviderOption>,
     ffmpeg_available: bool,
