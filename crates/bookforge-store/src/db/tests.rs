@@ -7309,3 +7309,216 @@ fn migration_fourteen_wire_attempt_lifecycle_and_batch_deduplication() {
     assert_eq!(pruned.deletions[0].translation_attempts, 3);
     let _ = fs::remove_file(db_path);
 }
+
+#[test]
+fn summary_and_library_join_never_double_count_multiple_attempts_across_mixed_jobs() {
+    let db_path = temp_path("summary_join_equivalence.sqlite");
+    let store = JobStore::open(&db_path).expect("open store");
+    let input = temp_path("summary_join_in.epub");
+    fs::write(&input, b"summary join fixture").unwrap();
+
+    // Job 1: mix of batch-covered segments (with multiple retries each),
+    // legacy segment-covered attempts (multiple attempts), and uncovered legacy segments.
+    let job1 = store
+        .create_job(CreateJob {
+            input: &input,
+            output: Path::new("out1.epub"),
+            source_lang: Some("en"),
+            target_lang: "it",
+            provider: "mock",
+            model: "mock-identity",
+            base_url: None,
+            api_key_env: None,
+            book_id: None,
+            series_id: None,
+        })
+        .unwrap();
+    let segs1: Vec<_> = (0..6).map(|i| segment(&format!("seg_{i}"), i)).collect();
+    store
+        .insert_segments(&job1.id, &segs1, "v1", "mock", "mock-identity", "ns1")
+        .unwrap();
+    for seg in &segs1 {
+        store
+            .save_translation(SaveTranslation {
+                job_id: &job1.id,
+                segment_id: &seg.id.0,
+                translated_text: "ok",
+                blocks: &[BlockTranslation {
+                    block_id: seg.block_ids[0].clone(),
+                    text: "ok".to_string(),
+                }],
+                provider: "mock",
+                model: "mock-identity",
+                prompt_version: "v1",
+                input_tokens: Some(100),
+                input_cached_tokens: Some(10),
+                output_tokens: Some(50),
+                tokens_estimated: false,
+            })
+            .unwrap();
+    }
+    // Batch attempt #1 & #2 both cover seg_0 and seg_1 (retry + success): 2 join rows per seg.
+    for (uid, in_tok, out_tok) in [("att_b1", 0u64, 0u64), ("att_b2", 250u64, 90u64)] {
+        store
+            .begin_wire_attempt(BeginWireAttempt {
+                job_id: &job1.id,
+                invocation_id: "inv1",
+                attempt_uid: uid,
+                batch_id: Some("batch_0"),
+                segment_ids: &["seg_0".to_string(), "seg_1".to_string()],
+                phase: Some(TranslationAttemptPhase::Primary),
+                provider: "mock",
+                model: "mock-identity",
+                retry_reason: None,
+                started_at_ms: 1000,
+            })
+            .unwrap();
+        store
+            .finish_wire_attempt(FinishWireAttempt {
+                attempt_uid: uid,
+                outcome: if in_tok == 0 {
+                    TranslationAttemptOutcome::Failure
+                } else {
+                    TranslationAttemptOutcome::Success
+                },
+                http_status: Some(if in_tok == 0 { 429 } else { 200 }),
+                finish_reason: (in_tok > 0).then_some("stop"),
+                retry_reason: None,
+                input_tokens: (in_tok > 0).then_some(in_tok),
+                input_cached_tokens: (in_tok > 0).then_some(25),
+                output_tokens: (out_tok > 0).then_some(out_tok),
+                cost_estimate: None,
+                billing_unknown: false,
+                error: None,
+                latency_ms: 15,
+                finished_at_ms: 1015,
+            })
+            .unwrap();
+    }
+    // Legacy per-segment attempts on seg_2 (2 attempts on the same segment):
+    for (in_tok, out_tok) in [(0u64, 0u64), (120u64, 60u64)] {
+        store
+            .record_translation_attempt(RecordTranslationAttempt {
+                job_id: &job1.id,
+                segment_id: "seg_2",
+                batch_id: None,
+                phase: Some(TranslationAttemptPhase::Primary),
+                provider: "mock",
+                model: "mock-identity",
+                outcome: if in_tok == 0 {
+                    TranslationAttemptOutcome::Failure
+                } else {
+                    TranslationAttemptOutcome::Success
+                },
+                input_tokens: (in_tok > 0).then_some(in_tok),
+                input_cached_tokens: (in_tok > 0).then_some(5),
+                output_tokens: (out_tok > 0).then_some(out_tok),
+                cost_estimate: None,
+                error: None,
+            })
+            .unwrap();
+    }
+    // seg_3, seg_4, seg_5 remain uncovered by the ledger -> contribute legacy tokens (3 * 100in/10cached/50out).
+    // Expected totals for job1:
+    //   total_segments = 6 (NOT multiplied by the 2 attempts on seg_0/seg_1/seg_2!)
+    //   succeeded = 6
+    //   input_tokens = 250 (batch) + 120 (seg_2) + 3 * 100 (uncovered) = 670
+    //   input_cached_tokens = 25 + 5 + 3 * 10 = 60
+    //   output_tokens = 90 + 60 + 3 * 50 = 300
+
+    // Job 2: completely ledger-less job (all 4 segments uncovered).
+    let job2 = store
+        .create_job(CreateJob {
+            input: &input,
+            output: Path::new("out2.epub"),
+            source_lang: Some("en"),
+            target_lang: "fr",
+            provider: "mock",
+            model: "mock-identity",
+            base_url: None,
+            api_key_env: None,
+            book_id: None,
+            series_id: None,
+        })
+        .unwrap();
+    let segs2: Vec<_> = (0..4).map(|i| segment(&format!("seg2_{i}"), i)).collect();
+    store
+        .insert_segments(&job2.id, &segs2, "v1", "mock", "mock-identity", "ns2")
+        .unwrap();
+    for seg in &segs2 {
+        store
+            .save_translation(SaveTranslation {
+                job_id: &job2.id,
+                segment_id: &seg.id.0,
+                translated_text: "ok",
+                blocks: &[BlockTranslation {
+                    block_id: seg.block_ids[0].clone(),
+                    text: "ok".to_string(),
+                }],
+                provider: "mock",
+                model: "mock-identity",
+                prompt_version: "v1",
+                input_tokens: Some(40),
+                input_cached_tokens: Some(4),
+                output_tokens: Some(20),
+                tokens_estimated: false,
+            })
+            .unwrap();
+    }
+
+    let s1 = store.summary(&job1.id).unwrap().unwrap();
+    let s2 = store.summary(&job2.id).unwrap().unwrap();
+    assert_eq!(s1.total_segments, 6);
+    assert_eq!(s1.succeeded, 6);
+    assert_eq!(s1.input_tokens, 670);
+    assert_eq!(s1.input_cached_tokens, 60);
+    assert_eq!(s1.output_tokens, 300);
+    assert_eq!(s2.total_segments, 4);
+    assert_eq!(s2.input_tokens, 160);
+    assert_eq!(s2.input_cached_tokens, 16);
+    assert_eq!(s2.output_tokens, 80);
+
+    let listed: std::collections::HashMap<_, _> = store
+        .list_job_summaries()
+        .unwrap()
+        .into_iter()
+        .map(|(j, s)| (j.id, s))
+        .collect();
+    let l1 = &listed[&job1.id];
+    let l2 = &listed[&job2.id];
+    assert_eq!(
+        (
+            l1.total_segments,
+            l1.succeeded,
+            l1.input_tokens,
+            l1.input_cached_tokens,
+            l1.output_tokens
+        ),
+        (
+            s1.total_segments,
+            s1.succeeded,
+            s1.input_tokens,
+            s1.input_cached_tokens,
+            s1.output_tokens
+        )
+    );
+    assert_eq!(
+        (
+            l2.total_segments,
+            l2.succeeded,
+            l2.input_tokens,
+            l2.input_cached_tokens,
+            l2.output_tokens
+        ),
+        (
+            s2.total_segments,
+            s2.succeeded,
+            s2.input_tokens,
+            s2.input_cached_tokens,
+            s2.output_tokens
+        )
+    );
+
+    let _ = fs::remove_file(input);
+    let _ = fs::remove_file(db_path);
+}

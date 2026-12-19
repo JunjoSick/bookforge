@@ -515,31 +515,31 @@ impl JobStore {
             [],
             |row| row.get::<_, bool>(0),
         )?;
-        let uncovered_clause = if has_attempt_segments {
-            "NOT EXISTS (
-                SELECT 1 FROM translation_attempts a
-                WHERE a.job_id = s.job_id AND a.segment_id = s.id
-             ) AND NOT EXISTS (
-                SELECT 1 FROM translation_attempt_segments tas
-                WHERE tas.job_id = s.job_id AND tas.segment_id = s.id
-             )"
+        let covered_cte = if has_attempt_segments {
+            "SELECT segment_id FROM translation_attempts
+             WHERE job_id = ?1 AND segment_id IS NOT NULL
+             UNION
+             SELECT segment_id FROM translation_attempt_segments
+             WHERE job_id = ?1"
         } else {
-            "NOT EXISTS (
-                SELECT 1 FROM translation_attempts a
-                WHERE a.job_id = s.job_id AND a.segment_id = s.id
-             )"
+            "SELECT DISTINCT segment_id FROM translation_attempts
+             WHERE job_id = ?1 AND segment_id IS NOT NULL"
         };
         let mut stmt = conn.prepare(&format!(
-            "SELECT status,
+            "WITH covered AS ({covered_cte})
+             SELECT s.status,
                     COUNT(*),
-                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                    COALESCE(SUM(CASE WHEN c.segment_id IS NULL
                         THEN COALESCE(s.tokens_input, s.input_tokens) ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                    COALESCE(SUM(CASE WHEN c.segment_id IS NULL
                         THEN s.tokens_input_cached ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                    COALESCE(SUM(CASE WHEN c.segment_id IS NULL
                         THEN COALESCE(s.tokens_output, s.output_tokens) ELSE 0 END), 0),
                     SUM(CASE WHEN s.attempts > 1 THEN 1 ELSE 0 END)
-             FROM segments s WHERE s.job_id = ?1 GROUP BY status"
+             FROM segments s
+             LEFT JOIN covered c ON c.segment_id = s.id
+             WHERE s.job_id = ?1
+             GROUP BY s.status"
         ))?;
         let rows = stmt.query_map(params![job_id], |row| {
             Ok((
@@ -617,31 +617,29 @@ impl JobStore {
             [],
             |row| row.get::<_, bool>(0),
         )?;
-        let uncovered_clause = if has_attempt_segments {
-            "NOT EXISTS (
-                SELECT 1 FROM translation_attempts a
-                WHERE a.job_id = s.job_id AND a.segment_id = s.id
-             ) AND NOT EXISTS (
-                SELECT 1 FROM translation_attempt_segments tas
-                WHERE tas.job_id = s.job_id AND tas.segment_id = s.id
-             )"
+        let covered_cte = if has_attempt_segments {
+            "SELECT job_id, segment_id FROM translation_attempts
+             WHERE segment_id IS NOT NULL
+             UNION
+             SELECT job_id, segment_id FROM translation_attempt_segments"
         } else {
-            "NOT EXISTS (
-                SELECT 1 FROM translation_attempts a
-                WHERE a.job_id = s.job_id AND a.segment_id = s.id
-             )"
+            "SELECT DISTINCT job_id, segment_id FROM translation_attempts
+             WHERE segment_id IS NOT NULL"
         };
         let mut seg_stmt = conn.prepare(&format!(
-            "SELECT job_id, status,
+            "WITH covered AS ({covered_cte})
+             SELECT s.job_id, s.status,
                     COUNT(*),
-                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                    COALESCE(SUM(CASE WHEN c.segment_id IS NULL
                         THEN COALESCE(s.tokens_input, s.input_tokens) ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                    COALESCE(SUM(CASE WHEN c.segment_id IS NULL
                         THEN s.tokens_input_cached ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN {uncovered_clause}
+                    COALESCE(SUM(CASE WHEN c.segment_id IS NULL
                         THEN COALESCE(s.tokens_output, s.output_tokens) ELSE 0 END), 0),
                     SUM(CASE WHEN s.attempts > 1 THEN 1 ELSE 0 END)
-             FROM segments s GROUP BY job_id, status"
+             FROM segments s
+             LEFT JOIN covered c ON c.job_id = s.job_id AND c.segment_id = s.id
+             GROUP BY s.job_id, s.status"
         ))?;
         let seg_rows = seg_stmt.query_map([], |row| {
             Ok((
