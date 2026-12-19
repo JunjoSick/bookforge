@@ -10,14 +10,14 @@
 </head>
 <body>
 <header class="appbar">
-  <div class="brand" onclick="bfGo('library')"><b>BookForge</b><small>{{BOOKFORGE_DASHBOARD_VERSION}}</small></div>
-  <nav class="nav" id="nav"></nav>
+  <button type="button" class="brand" onclick="bfGo('library')" aria-label="BookForge library"><b>BookForge</b><small>{{BOOKFORGE_DASHBOARD_VERSION}}</small></button>
+  <nav class="nav" id="nav" aria-label="Primary"></nav>
   <span class="spacer"></span>
   <div class="right">
-    <button class="btn btn-ghost" onclick="bfStartAudiobook()">+ New audiobook</button>
-    <button class="btn btn-primary" onclick="bfStartNew()">+ New translation</button>
-    <button class="btn btn-ghost" onclick="bfSignOut()" title="End this browser session and return to the login screen">Sign out</button>
-    <div class="themetoggle" onclick="bfTheme()"><span id="sun">&#9728;</span><span id="moon">&#9790;</span></div>
+    <button type="button" class="btn btn-ghost" onclick="bfStartAudiobook()">+ New audiobook</button>
+    <button type="button" class="btn btn-primary" onclick="bfStartNew()">+ New translation</button>
+    <button type="button" class="btn btn-ghost" onclick="bfSignOut()" title="End this browser session and return to the login screen">Sign out</button>
+    <button type="button" class="themetoggle" onclick="bfTheme()" aria-label="Toggle color theme"><span id="sun">&#9728;</span><span id="moon">&#9790;</span></button>
   </div>
 </header>
 <main id="stage"></main>

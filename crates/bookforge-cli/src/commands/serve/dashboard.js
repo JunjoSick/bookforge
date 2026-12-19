@@ -135,7 +135,7 @@ const NAV = [["library","Library"],["audiobook","Audiobooks"],["progress","Progr
 function renderNav() {
   const active = App.screen === "wizard" ? "library" : App.screen;
   $("#nav").innerHTML = NAV.map(([id,label]) =>
-    `<div class="tab ${id===active?"active":""}" onclick="bfGo('${id}')">${label}</div>`).join("");
+    `<button type="button" class="tab ${id===active?"active":""}" ${id===active?'aria-current="page"':""} onclick="bfGo('${id}')">${label}</button>`).join("");
 }
 
 function render() {
@@ -267,8 +267,8 @@ function renderWizard(stage) {
   const meta = WIZ_META[w.step];
   const rail = WIZ_STEPS.map((st,i) => {
     const cls = i < w.step ? "done" : i === w.step ? "current" : "";
-    return `<div class="step ${cls}" onclick="bfWizGo(${i})"><span class="dot">${i<w.step?"✓":i+1}</span>
-      <div style="flex:1"><div class="lbl">${st.label}</div><div class="hint">${st.hint}</div></div></div>`;
+    return `<button type="button" class="step ${cls}" ${i===w.step?'aria-current="step"':""} onclick="bfWizGo(${i})"><span class="dot">${i<w.step?"✓":i+1}</span>
+      <div style="flex:1"><div class="lbl">${st.label}</div><div class="hint">${st.hint}</div></div></button>`;
   }).join("");
   stage.innerHTML = `<div class="wiz">
     <div class="rail"><div class="kicker">New translation</div><div class="steps">${rail}</div>
@@ -291,29 +291,29 @@ function bfWizBack() { syncWizInputs(); if (App.wizard.step > 0) { App.wizard.st
 function renderWizBody() {
   const w = App.wizard, body = $("#wizbody"); if (!body) return;
   if (w.step === 0) {
-    body.innerHTML = `<div class="drop ${w.file?"has":""}" onclick="$('#fileinput').click()"
+    body.innerHTML = `<button type="button" class="drop ${w.file?"has":""}" id="epub-dropzone" onclick="$('#fileinput').click()"
         ondragover="bfDragOver(event)" ondragenter="bfDragOver(event)" ondragleave="bfDragLeave(event)" ondrop="bfDropFile(event)">
       ${w.file ? `<div class="fname">${esc(w.fileName)}</div><div style="color:var(--muted);font-size:12px;margin-top:6px">Click to choose a different file</div>`
                : `<div>Drop an <b>EPUB</b> here or click to browse.</div>`}
-      </div><input type="file" id="fileinput" accept=".epub" hidden onchange="bfPickFile(this)">`;
+      </button><input type="file" id="fileinput" accept=".epub" hidden onchange="bfPickFile(this)">`;
   } else if (w.step === 1) {
     const chips = ["Italian","Spanish","French","German","Japanese","Korean","Portuguese","Chinese (Simplified)"];
     body.innerHTML = `<div class="lang-row">
-        <div class="col"><div class="field-label">Translate from</div>
+        <div class="col"><label class="field-label" for="w_from" style="display:block">Translate from</label>
           <input class="inp" id="w_from" list="langs" placeholder="Auto-detect" value="${esc(w.from)}"></div>
-        <div class="swap" onclick="bfSwapLangs()">⇄</div>
-        <div class="col"><div class="field-label">Into</div>
+        <button type="button" class="swap" aria-label="Swap languages" onclick="bfSwapLangs()">⇄</button>
+        <div class="col"><label class="field-label" for="w_to" style="display:block">Into</label>
           <input class="inp" id="w_to" list="langs" placeholder="Type a language…" value="${esc(w.to)}"></div>
       </div>
       <datalist id="langs">${(App.options.languages||[]).map(l=>`<option value="${esc(l)}">`).join("")}</datalist>
       <div class="field-label">Quick pick</div>
-      <div class="chips">${chips.map(n=>`<div class="chip ${w.to===n?"on":""}" onclick="bfPickTo('${esc(n)}')">${esc(n)}</div>`).join("")}</div>`;
+      <div class="chips">${chips.map(n=>`<button type="button" class="chip ${w.to===n?"on":""}" aria-pressed="${w.to===n?"true":"false"}" onclick="bfPickTo('${esc(n)}')">${esc(n)}</button>`).join("")}</div>`;
   } else if (w.step === 2) {
     body.innerHTML = `<div class="tiers">${QUALITY.map(q=>`
-      <div class="tier ${w.quality===q.id?"on":""} ${q.rec?"rec":""}" onclick="bfPickTier('${q.id}')">
+      <button type="button" class="tier ${w.quality===q.id?"on":""} ${q.rec?"rec":""}" aria-pressed="${w.quality===q.id?"true":"false"}" onclick="bfPickTier('${q.id}')">
         <div class="tbadge">${w.quality===q.id?"Selected":q.rec?"Recommended":""}</div>
         <div class="tn">${q.name}</div><div class="td">${q.desc}</div>
-        <div class="tm">${esc(q.provider)} · ${esc(q.model)}</div></div>`).join("")}</div>
+        <div class="tm">${esc(q.provider)} · ${esc(q.model)}</div></button>`).join("")}</div>
       <p style="font:400 12.5px var(--sans);color:var(--muted)">You can override the provider and exact model under <b>Advanced</b> on the next step — including the offline <b>mock</b> provider for a dry run.</p>`;
   } else {
     renderReviewStep(body);
@@ -437,13 +437,13 @@ function renderReviewStep(body) {
   ];
   const est = w.estimate;
   const providerChips = (App.options.providers||[]).map(p =>
-    `<div class="chip ${w.provider===p.id?"on":""}" onclick="bfPickProvider('${p.id}')">${esc(p.label||p.id)}</div>`).join("");
+    `<button type="button" class="chip ${w.provider===p.id?"on":""}" aria-pressed="${w.provider===p.id?"true":"false"}" onclick="bfPickProvider('${p.id}')">${esc(p.label||p.id)}</button>`).join("");
   const models = (opt.models||[]).map(m =>
-    `<div class="modelcard ${w.model===m?"on":""}" onclick="bfPickModel('${esc(m)}')"><div style="min-width:0"><div class="ml">${esc(m)}</div></div></div>`).join("");
+    `<button type="button" class="modelcard ${w.model===m?"on":""}" aria-pressed="${w.model===m?"true":"false"}" onclick="bfPickModel('${esc(m)}')"><div style="min-width:0"><div class="ml">${esc(m)}</div></div></button>`).join("");
   body.innerHTML = `
     <div class="facts">${facts.map(f=>`<div class="fact"><div class="k">${f.k}</div><div class="v ${f.mono?"mono":""}">${f.v}</div></div>`).join("")}</div>
     <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
-    <div class="advtoggle" onclick="bfToggleAdvanced()"><span><span style="color:var(--accent)">⚙</span> Advanced — provider, model, concurrency, QA, context, validation</span><span>${w.advancedOpen?"▾":"▸"}</span></div>
+    <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen?"true":"false"}" onclick="bfToggleAdvanced()"><span><span style="color:var(--accent)">⚙</span> Advanced — provider, model, concurrency, QA, context, validation</span><span>${w.advancedOpen?"▾":"▸"}</span></button>
     <div class="advbody" ${w.advancedOpen?"":"hidden"}>
       <div class="field-label">Provider</div>
       <div class="chips" style="margin-bottom:15px">${providerChips}</div>
@@ -739,11 +739,11 @@ function renderAudiobook(stage) {
       <button class="btn btn-ghost" onclick="bfGo('library')">Back to library</button></div>
     <div class="wizpanel" style="max-width:920px;margin:0 auto">
       <div class="kicker">Source EPUB</div>
-      <div class="drop ${audioHasSource(w)?"has":""}" onclick="$('#audio-file').click()"
+      <button type="button" class="drop ${audioHasSource(w)?"has":""}" id="audio-dropzone" onclick="$('#audio-file').click()"
           ondragover="bfDragOver(event)" ondragenter="bfDragOver(event)" ondragleave="bfDragLeave(event)" ondrop="bfAudioDropFile(event)">
         ${w.sourceJobId ? `<div class="fname">${esc(w.sourcePath)}</div><div style="color:var(--muted);font-size:12px;margin-top:6px">Translated EPUB from the Library · click to choose another EPUB</div>`
           : w.file ? `<div class="fname">${esc(w.fileName)}</div><div style="color:var(--muted);font-size:12px;margin-top:6px">Click to choose another EPUB</div>` : `<div>Drop an <b>EPUB</b> here or click to browse.</div>`}
-      </div><input type="file" id="audio-file" accept=".epub" hidden onchange="bfAudioPickFile(this)">
+      </button><input type="file" id="audio-file" accept=".epub" hidden onchange="bfAudioPickFile(this)">
       <div class="field-label" style="margin-top:20px">Speech provider</div><div class="chips">${providerChips}</div>
       <div class="adv-grid" style="margin-top:18px">
         <div><div class="field-label">Model</div>${modelField}</div>
@@ -1389,6 +1389,52 @@ function dirtyReviewDraftCount() {
   if (!R || !R.drafts) return 0;
   return Object.keys(R.drafts).filter(segId => R.drafts[segId] && Object.keys(R.drafts[segId]).length > 0).length;
 }
+function extractFormatMarkers(text) {
+  return String(text || "").match(/<\/?[mer]\d+\s*\/?>/g) || [];
+}
+function missingFormatMarkers(sourceText, draftText) {
+  const required = extractFormatMarkers(sourceText);
+  if (!required.length) return [];
+  const presentCounts = {};
+  for (const tok of extractFormatMarkers(draftText)) {
+    presentCounts[tok] = (presentCounts[tok] || 0) + 1;
+  }
+  const missing = [];
+  for (const tok of required) {
+    if (presentCounts[tok] > 0) presentCounts[tok]--;
+    else missing.push(tok);
+  }
+  return missing;
+}
+function renderMarkerGuardHtml(segmentId, block, currentValue) {
+  const required = extractFormatMarkers(block.source_text || "");
+  if (!required.length) return "";
+  const missing = missingFormatMarkers(block.source_text || "", currentValue);
+  if (missing.length) {
+    return `<div class="rev-markers missing" id="rev-markers-${esc(block.block_id)}" role="alert">
+      <span>Missing formatting markers:</span>
+      ${missing.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}
+      <button type="button" class="btn btn-ghost" style="padding:2px 8px;font-size:11px;margin-left:auto" onclick="bfReviewRestoreMarkers('${esc(segmentId)}','${esc(block.block_id)}')">Restore missing</button>
+    </div>`;
+  }
+  return `<div class="rev-markers" id="rev-markers-${esc(block.block_id)}">
+    <span>Protected formatting markers intact:</span>
+    ${required.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}
+  </div>`;
+}
+function bfReviewRestoreMarkers(segmentId, blockId) {
+  const R = App.review; if (!R || !R.doc) return;
+  const seg = (R.doc.segments || []).find(s => s.segment_id === segmentId);
+  const block = seg && (seg.blocks || []).find(b => b.block_id === blockId);
+  if (!block) return;
+  const current = reviewBlockValue(R, seg, block);
+  const missing = missingFormatMarkers(block.source_text || "", current);
+  if (!missing.length) return;
+  const restored = (current ? current + " " : "") + missing.join(" ");
+  bfReviewDraftInput(segmentId, blockId, restored);
+  const el = $(`#rev-edit-${blockId}`);
+  if (el) el.value = restored;
+}
 function bfReviewDraftInput(segmentId, blockId, value) {
   const R = App.review; if (!R || !R.doc) return;
   const seg = (R.doc.segments || []).find(s => s.segment_id === segmentId);
@@ -1400,6 +1446,18 @@ function bfReviewDraftInput(segmentId, blockId, value) {
   if (badge) {
     const hasDraft = seg ? segmentHasDraft(R, seg) : true;
     badge.textContent = hasDraft ? " · unsaved draft" : "";
+  }
+  if (seg) {
+    const block = (seg.blocks || []).find(b => b.block_id === blockId);
+    const guard = block && $(`#rev-markers-${blockId}`);
+    if (guard && block) {
+      const missing = missingFormatMarkers(block.source_text || "", value);
+      guard.className = missing.length ? "rev-markers missing" : "rev-markers";
+      const required = extractFormatMarkers(block.source_text || "");
+      guard.innerHTML = missing.length
+        ? `<span>Missing formatting markers:</span>${missing.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}<button type="button" class="btn btn-ghost" style="padding:2px 8px;font-size:11px;margin-left:auto" onclick="bfReviewRestoreMarkers('${esc(segmentId)}','${esc(blockId)}')">Restore missing</button>`
+        : `<span>Protected formatting markers intact:</span>${required.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}`;
+    }
   }
 }
 function segTag(seg, flagged, hasDraft) {
@@ -1453,6 +1511,16 @@ async function bfReviewSave() {
     ? domEdits.map(el => ({ block_id: el.dataset.blockId, text: el.value }))
     : (seg.blocks || []).map(block => ({ block_id: block.block_id, text: reviewBlockValue(R, seg, block) }));
   if (blocks.some(block => !String(block.text || "").trim())) { if (status) status.textContent = "every block needs translation text"; return; }
+  for (const edited of blocks) {
+    const srcBlock = (seg.blocks || []).find(b => b.block_id === edited.block_id);
+    if (srcBlock && srcBlock.source_text) {
+      const missing = missingFormatMarkers(srcBlock.source_text, edited.text);
+      if (missing.length) {
+        if (status) status.textContent = `keep required formatting markers (${missing.join(", ")}) before saving`;
+        return;
+      }
+    }
+  }
   if (button) button.disabled = true; if (status) status.textContent = "saving and rebuilding…";
   try {
     const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/segments/${encodeURIComponent(seg.segment_id)}/translation`, {
@@ -1598,9 +1666,9 @@ function drawReview() {
     const hasDraft = segmentHasDraft(R, s);
     const tag = segTag(s, flagged, hasDraft);
     const ref = `${s.chapter_title || s.chapter_id} ¶${s.ordinal}`;
-    return `<div class="rev-row ${i === R.idx ? "on" : ""}" onclick="bfReviewPick(${i})">
+    return `<button type="button" class="rev-row ${i === R.idx ? "on" : ""}" ${i === R.idx ? 'aria-current="true"' : ""} onclick="bfReviewPick(${i})">
       <div class="r"><span class="ref">${esc(shorten(ref, 24))}</span><span class="rev-tag ${tag.cls}">${tag.label}</span></div>
-      <div class="prev">${esc(shorten(s.target_text || "—", 150))}</div></div>`;
+      <div class="prev">${esc(shorten(s.target_text || "—", 150))}</div></button>`;
   }).join("") || `<div style="padding:18px;color:var(--faint);font-size:12px">Nothing here.</div>`;
   const cur = segs[R.idx];
   const title = doc.source_book_title || titleFromPath(App.selected);
@@ -1625,7 +1693,11 @@ function drawReview() {
     const ref = `${cur.chapter_title || cur.chapter_id} ¶${cur.ordinal}`;
     const notes = (cur.soft_warnings || []).map(w =>
       `<div class="rev-note"><b>⚑ ${esc((w.kind || "note").replace(/_/g, " "))}</b> — ${esc(w.message || "")}</div>`).join("");
-    const blockEditors = (cur.blocks || []).map(block => `<div class="rev-block"><div class="rev-block-id">${esc(block.block_id)}</div><textarea class="rev-edit" data-block-id="${esc(block.block_id)}" oninput="bfReviewDraftInput('${esc(cur.segment_id)}','${esc(block.block_id)}',this.value)">${esc(reviewBlockValue(R, cur, block))}</textarea></div>`).join("");
+    const blockEditors = (cur.blocks || []).map(block => {
+      const val = reviewBlockValue(R, cur, block);
+      const markerGuard = renderMarkerGuardHtml(cur.segment_id, block, val);
+      return `<div class="rev-block"><label class="rev-block-id" for="rev-edit-${esc(block.block_id)}">${esc(block.block_id)}</label>${markerGuard}<textarea class="rev-edit" id="rev-edit-${esc(block.block_id)}" data-block-id="${esc(block.block_id)}" oninput="bfReviewDraftInput('${esc(cur.segment_id)}','${esc(block.block_id)}',this.value)">${esc(val)}</textarea></div>`;
+    }).join("");
     const hintPanel = `<div class="rev-hint" id="rev-hint-panel" ${R.hintOpen ? "" : "hidden"}><label for="rev-hint-text">Guidance for the next translation attempt (optional)</label><textarea id="rev-hint-text" oninput="App.review.hintText=this.value" placeholder="Explain terminology, tone, or a specific correction.">${esc(R.hintText || "")}</textarea><div class="note">Stop the job before queuing a retry. Running and paused jobs reject retry changes.</div><div class="actions"><button class="btn btn-primary" onclick="bfReviewRetrySubmit()">Queue retry</button><button class="btn btn-ghost" onclick="bfReviewRetryCancel()">Cancel</button><button class="btn btn-ghost" onclick="bfReviewStopForRetry()">Stop job</button></div></div>`;
     const resumeInlineBtn = (R.canResume || retryQueuedCount > 0)
       ? `<button class="btn btn-primary" id="rev-inline-resume" type="button" onclick="bfReviewResumeNow()">Resume now</button>`
@@ -1648,7 +1720,7 @@ function drawReview() {
         ${R.jobMeta && R.jobMeta.output_path ? `<div class="m" id="rev-output-path" style="font-size:11px;word-break:break-all">Output: ${esc(R.jobMeta.output_path)}</div>` : ""}
         ${R.jobMeta && R.jobMeta.output_exists && R.jobMeta.download_url ? `<div style="margin-top:8px"><a class="btn btn-primary" id="rev-download-epub" style="padding:5px 10px;font-size:12px" href="${esc(R.jobMeta.download_url)}" download="${esc(R.jobMeta.download_filename || "book.epub")}">${R.jobMeta.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a></div>` : ""}
         ${unresolvedSummary}
-        <div class="rev-filters">${filters.map(([f, l]) => `<div class="rev-filter ${R.filter === f ? "on" : ""}" onclick="bfReviewFilter('${f}')">${esc(l)}</div>`).join("")}</div></div>
+        <div class="rev-filters">${filters.map(([f, l]) => `<button type="button" class="rev-filter ${R.filter === f ? "on" : ""}" aria-pressed="${R.filter === f ? "true" : "false"}" onclick="bfReviewFilter('${f}')">${esc(l)}</button>`).join("")}</div></div>
       <div class="rev-rows scr">${rows}</div></div>
     <div class="rev-main">${main}</div></div>`;
 }

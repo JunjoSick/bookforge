@@ -450,3 +450,41 @@ test('queueing retries shows unresolved counts and resumes directly from the bro
   assert.ok(toast.innerHTML.includes(`bfJobControl('job_q','resume')`));
   assert.ok(!/bookforge resume/.test(toast.innerHTML + toast.textContent));
 });
+
+test('navigation and upload use native buttons and review protects inline formatting markers', async () => {
+  const d = await dashboard();
+  d.context.renderNav();
+  const navHtml = d.nodes.get('#nav').innerHTML;
+  assert.ok(navHtml.includes('<button type="button" class="tab active" aria-current="page"'), navHtml);
+  assert.ok(!navHtml.includes('<div class="tab'), navHtml);
+
+  // Review formatting marker protection: deleting <m1> blocks save until restored.
+  d.run('App.selected = "job_m"; App.screen = "review"');
+  const statusEl = { textContent: '' };
+  d.nodes.set('#rev-save-status', statusEl);
+  const doc = {
+    source_language: 'English',
+    target_language: 'Italian',
+    totals: {},
+    segments: [{
+      segment_id: 'seg_m',
+      chapter_id: 'ch1',
+      ordinal: 1,
+      status: 'succeeded',
+      flagged: false,
+      source_text: 'Hello <m1>world</m1>.',
+      target_text: 'Ciao <m1>mondo</m1>.',
+      blocks: [{ block_id: 'b_m1', source_text: 'Hello <m1>world</m1>.', target_text: 'Ciao <m1>mondo</m1>.' }],
+    }],
+  };
+  d.respond(url => ({ ok: true, json: async () => url.endsWith('/review') ? doc : { id: 'job_m', status: 'succeeded' } }));
+  await d.context.renderReview(d.nodes.get('#stage'));
+  assert.ok(d.nodes.get('#stage').innerHTML.includes('Protected formatting markers intact'));
+  d.context.bfReviewDraftInput('seg_m', 'b_m1', 'Ciao mondo.');
+  d.calls.length = 0;
+  await d.context.bfReviewSave();
+  assert.equal(d.calls.length, 0, 'save must be blocked while required formatting markers are missing');
+  assert.match(statusEl.textContent, /keep required formatting markers/);
+  d.context.bfReviewRestoreMarkers('seg_m', 'b_m1');
+  assert.equal(d.context.missingFormatMarkers('Hello <m1>world</m1>.', d.run('App.review.drafts.seg_m.b_m1')).length, 0);
+});
