@@ -274,8 +274,10 @@ test('keyboard focus reaches nav and upload, and 390/768/1024px layouts avoid ho
 
   await withServer(testInfo, async ({ bootstrap }) => {
     await page.goto(bootstrap);
+    await expect(page.getByRole('heading', { name: 'Your library' })).toBeVisible();
+    await expect(page.locator('#nav button.tab')).toHaveCount(8);
 
-    // Keyboard Tab must reach native navigation tabs in order.
+    // Keyboard Tab must reach every native navigation tab in order.
     const focusedTabs = new Set();
     for (let i = 0; i < 12; i++) {
       await page.keyboard.press('Tab');
@@ -285,7 +287,7 @@ test('keyboard focus reaches nav and upload, and 390/768/1024px layouts avoid ho
       });
       if (info && info.tag === 'BUTTON' && info.cls.includes('tab')) focusedTabs.add(info.text);
     }
-    expect(focusedTabs.size).toBeGreaterThanOrEqual(6);
+    expect(focusedTabs.size).toBe(8);
 
     // Create one completed job so Review can be checked across all 3 viewports.
     await launchMockViaWizard(page, epubPath, 'mock-prefix-target');
