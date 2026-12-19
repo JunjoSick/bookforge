@@ -113,7 +113,7 @@ impl JobBudgetGuard {
                     .input_tokens
                     .saturating_add(prior_ledger.output_tokens),
                 spent_cost_micros: prior_ledger.known_cost_micros,
-                has_unknown_billing: prior_ledger.has_unknown_billing,
+                has_unknown_billing: prior_ledger.has_unpriced_or_incomplete_calls,
                 in_flight: HashMap::new(),
                 reserved_requests: 0,
                 reserved_tokens: 0,

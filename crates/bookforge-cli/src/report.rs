@@ -227,12 +227,12 @@ impl From<JobAttemptLedgerSummary> for AttemptLedgerReport {
             in_flight_or_unknown_calls: summary.in_flight_or_unknown_calls,
             rate_limited_calls: summary.rate_limited_calls,
             unknown_usage_calls: summary.unknown_usage_calls,
-            unknown_billing_calls: summary.unknown_billing_calls,
+            unknown_billing_calls: summary.unpriced_or_incomplete_calls,
             input_tokens: summary.input_tokens,
             input_cached_tokens: summary.input_cached_tokens,
             output_tokens: summary.output_tokens,
             known_cost_usd: summary.known_cost_usd,
-            has_unknown_billing: summary.has_unknown_billing,
+            has_unknown_billing: summary.has_unpriced_or_incomplete_calls,
         }
     }
 }

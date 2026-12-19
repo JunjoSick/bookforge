@@ -407,7 +407,7 @@ fn loopback_ledger_reconciles_retries_qa_pricing_and_zero_charge_cache_hits() {
     assert_eq!(ledger.rate_limited_calls, 1);
     assert_eq!(ledger.input_tokens, expected_ok as u64 * 100);
     assert_eq!(ledger.output_tokens, expected_ok as u64 * 50);
-    assert!(!ledger.has_unknown_billing);
+    assert!(!ledger.has_unpriced_or_incomplete_calls);
     // Each 200 call: 100 * $1/1M + 50 * $2/1M = $0.0002.
     let expected_cost = expected_ok as f64 * 0.0002;
     assert!((ledger.known_cost_usd.unwrap() - expected_cost).abs() < 1e-9);
@@ -542,8 +542,11 @@ fn loopback_ledger_reconciles_retries_qa_pricing_and_zero_charge_cache_hits() {
     let ledger3 = store.job_attempt_ledger_summary(&job3_id).unwrap();
     assert!(ledger3.actual_sends > 0);
     assert_eq!(ledger3.known_cost_usd, None);
-    assert!(ledger3.has_unknown_billing);
-    assert_eq!(ledger3.unknown_billing_calls, ledger3.completed_calls);
+    assert!(ledger3.has_unpriced_or_incomplete_calls);
+    assert_eq!(
+        ledger3.unpriced_or_incomplete_calls,
+        ledger3.completed_calls
+    );
 
     // Status command prints the attempt ledger section without crashing.
     let status_out = command(dir.path())

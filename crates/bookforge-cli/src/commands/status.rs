@@ -101,15 +101,18 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
             "  tokens: {} input ({} cached), {} output",
             ledger.input_tokens, ledger.input_cached_tokens, ledger.output_tokens
         );
-        match (ledger.known_cost_usd, ledger.has_unknown_billing) {
+        match (
+            ledger.known_cost_usd,
+            ledger.has_unpriced_or_incomplete_calls,
+        ) {
             (Some(cost), false) => println!("  known cost: ${cost:.6}"),
             (Some(cost), true) => println!(
-                "  known cost: ${cost:.6} (incomplete: {} call(s) with unknown billing)",
-                ledger.unknown_billing_calls
+                "  known cost: ${cost:.6} (incomplete: {} unpriced/incomplete call(s))",
+                ledger.unpriced_or_incomplete_calls
             ),
             (None, true) => println!(
-                "  known cost: unknown ({} call(s) with unknown billing)",
-                ledger.unknown_billing_calls
+                "  known cost: unknown ({} unpriced/incomplete call(s))",
+                ledger.unpriced_or_incomplete_calls
             ),
             (None, false) => println!("  known cost: n/a"),
         }

@@ -260,7 +260,7 @@ test('incomplete mock-malformed-json launch preserves draft EPUB, offers direct 
 
     await expect(page.locator('#rev-unresolved-summary')).toBeVisible({ timeout: 15000 });
     await expect(page.locator('#rev-download-epub')).toContainText('Download draft EPUB');
-    await expect(page.locator('#rev-resume-now')).toBeVisible();
+    await expect(page.locator('#rev-resume-now')).toBeVisible({ timeout: 15000 });
     await expect(page.locator('#stage')).not.toContainText('bookforge resume');
     expect(errors).toEqual([]);
   });

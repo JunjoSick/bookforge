@@ -7169,7 +7169,7 @@ fn migration_fourteen_wire_attempt_lifecycle_and_batch_deduplication() {
     let mid = store.job_attempt_ledger_summary(&job.id).unwrap();
     assert_eq!(mid.actual_sends, 1);
     assert_eq!(mid.in_flight_or_unknown_calls, 1);
-    assert!(mid.has_unknown_billing);
+    assert!(mid.has_unpriced_or_incomplete_calls);
 
     store
         .finish_wire_attempt(FinishWireAttempt {
@@ -7292,8 +7292,8 @@ fn migration_fourteen_wire_attempt_lifecycle_and_batch_deduplication() {
     assert_eq!(ledger.rate_limited_calls, 1);
     assert_eq!(ledger.input_tokens, 100);
     assert_eq!(ledger.output_tokens, 40);
-    assert_eq!(ledger.unknown_billing_calls, 1);
-    assert!(ledger.has_unknown_billing);
+    assert_eq!(ledger.unpriced_or_incomplete_calls, 1);
+    assert!(ledger.has_unpriced_or_incomplete_calls);
     assert!((ledger.known_cost_usd.unwrap() - 0.0012).abs() < 1e-9);
 
     // Pruning the job must clean up join rows and attempt rows atomically.

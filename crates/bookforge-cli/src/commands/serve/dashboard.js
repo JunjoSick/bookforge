@@ -576,7 +576,7 @@ async function trySelectPending(inputPath, attempt, reenable) {
   let jobs = [];
   try { jobs = await (await bfFetch("/api/jobs")).json(); } catch (e) {}
   const match = jobs.find(j => j.input_path === inputPath);
-  if (match) { bfGo(match.status === "needs_review" ? "review" : "progress", { selected: match.id }); return; }
+  if (match) { bfGo(match.status === "needs_review" && match.output_exists ? "review" : "progress", { selected: match.id }); return; }
   setTimeout(() => trySelectPending(inputPath, attempt + 1, reenable), 900);
 }
 
@@ -1015,7 +1015,7 @@ async function renderProgress(stage) {
   App.runtimeSettings = runtime;
   App.runtimeJob = id;
   const title = titleFromPath(d.input_path);
-  const dlLink = d.output_exists && d.download_url
+  const dlLink = d.output_exists && d.download_url && d.status !== "running"
     ? `<a class="btn btn-primary" id="download-epub-btn" href="${esc(d.download_url)}" download="${esc(d.download_filename || "book.epub")}">${d.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
     : "";
   const exportLine = d.output_path ? `<div class="m" id="prog-output-path">Output: ${esc(d.output_path)}</div>` : "";
@@ -1023,7 +1023,7 @@ async function renderProgress(stage) {
     <div class="prog-hero"><div class="prog-cover">${esc(title.charAt(0))}</div>
       <div class="h"><div class="t">${esc(d.id)}</div>
         <div class="m">${esc(d.provider)} / ${esc(d.model)} · ${esc(d.source_lang||"auto")} → ${esc(d.target_lang)}</div>${exportLine}</div>
-      ${dlLink}
+      <span id="prog-download-slot">${dlLink}</span>
       <span class="badge ${badgeClass(d.status)}" id="progpill">${esc(d.status)}</span></div>
     <div class="prog-card">
       <div class="prog-top"><div class="prog-pct"><span id="pctv">0</span><small>%</small></div>
@@ -1240,10 +1240,29 @@ function handleSseFrame(state, frame) {
     try { updateState(JSON.parse(payload)); } catch (_) {}
   } else if (event === "done") {
     state.live = false;
+    state.finished = true;
     setLive(false, "finished");
     if (App.es instanceof AbortController) App.es.abort();
     App.es = null;
+    refreshProgressHero(state.id, 0);
+    refreshRuntimeSettings();
   }
+}
+async function refreshProgressHero(id, attempt) {
+  if (App.screen !== "progress" || App.selected !== id) return;
+  try {
+    const r = await bfFetch("/api/jobs/" + encodeURIComponent(id));
+    if (!r.ok || App.screen !== "progress" || App.selected !== id) return;
+    const d = await r.json();
+    if (d.status) setProgressStatus(d.status);
+    const slot = $("#prog-download-slot");
+    if (slot && d.output_exists && d.download_url && d.status !== "running") {
+      slot.innerHTML = `<a class="btn btn-primary" id="download-epub-btn" href="${esc(d.download_url)}" download="${esc(d.download_filename || "book.epub")}">${d.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`;
+    }
+    if ((d.status === "running" || !d.output_exists) && attempt < 20) {
+      setTimeout(() => refreshProgressHero(id, attempt + 1), 300);
+    }
+  } catch (_) {}
 }
 function closeStream() {
   if (App.es) {
@@ -1486,6 +1505,28 @@ async function renderReview(stage) {
   } catch (e) { stage.innerHTML = `<div class="wrap"><div class="empty">Could not load review.</div></div>`; return; }
   App.review = { jobId: id, doc, jobMeta, idx: 0, filter: "all", hintOpen: false, hintText: "", notice: "", canResume: false, resumeKeyPrompt: null, drafts: reviewDraftsFor(id) };
   drawReview();
+  if (jobMeta && jobMeta.status === "running") {
+    refreshReviewWhileRunning(id, 0);
+  }
+}
+async function refreshReviewWhileRunning(id, attempt) {
+  if (attempt >= 25 || App.screen !== "review" || App.selected !== id) return;
+  setTimeout(async () => {
+    if (App.screen !== "review" || App.selected !== id || !App.review || App.review.jobId !== id) return;
+    try {
+      const [r, jr] = await Promise.all([
+        bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review"),
+        bfFetch("/api/jobs/" + encodeURIComponent(id)).catch(() => null),
+      ]);
+      if (App.screen !== "review" || App.selected !== id || !App.review || App.review.jobId !== id) return;
+      if (r.ok) App.review.doc = await r.json();
+      if (jr && jr.ok) App.review.jobMeta = await jr.json();
+      drawReview();
+      if (App.review.jobMeta && App.review.jobMeta.status === "running") {
+        refreshReviewWhileRunning(id, attempt + 1);
+      }
+    } catch (_) {}
+  }, 300);
 }
 function bfReviewPick(i) { captureActiveReviewDraft(); App.review.idx = i; App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; App.review.canResume=false; drawReview(); }
 function bfReviewNav(d) { captureActiveReviewDraft(); const n = (App.review.doc.segments || []).length; App.review.idx = Math.max(0, Math.min(n - 1, App.review.idx + d)); App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; App.review.canResume=false; drawReview(); }

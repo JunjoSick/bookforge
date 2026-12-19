@@ -481,13 +481,13 @@ pub struct JobAttemptLedgerSummary {
     pub in_flight_or_unknown_calls: usize,
     pub rate_limited_calls: usize,
     pub unknown_usage_calls: usize,
-    pub unknown_billing_calls: usize,
+    pub unpriced_or_incomplete_calls: usize,
     pub input_tokens: u64,
     pub input_cached_tokens: u64,
     pub output_tokens: u64,
     pub known_cost_usd: Option<f64>,
     pub known_cost_micros: u64,
-    pub has_unknown_billing: bool,
+    pub has_unpriced_or_incomplete_calls: bool,
 }
 
 /// Aggregated token/cost totals for one job, derived from the append-only

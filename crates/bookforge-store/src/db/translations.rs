@@ -1218,7 +1218,7 @@ impl JobStore {
             |row| {
                 let priced_count = row.get::<_, i64>(12)? as usize;
                 let cost_sum = row.get::<_, f64>(13)?;
-                let unknown_billing_calls = row.get::<_, i64>(8)? as usize;
+                let unpriced_or_incomplete_calls = row.get::<_, i64>(8)? as usize;
                 Ok(JobAttemptLedgerSummary {
                     actual_sends: row.get::<_, i64>(0)? as usize,
                     completed_calls: row.get::<_, i64>(1)? as usize,
@@ -1228,13 +1228,13 @@ impl JobStore {
                     in_flight_or_unknown_calls: row.get::<_, i64>(5)? as usize,
                     rate_limited_calls: row.get::<_, i64>(6)? as usize,
                     unknown_usage_calls: row.get::<_, i64>(7)? as usize,
-                    unknown_billing_calls,
+                    unpriced_or_incomplete_calls,
                     input_tokens: row.get::<_, i64>(9)? as u64,
                     input_cached_tokens: row.get::<_, i64>(10)? as u64,
                     output_tokens: row.get::<_, i64>(11)? as u64,
                     known_cost_usd: (priced_count > 0).then_some(cost_sum),
                     known_cost_micros: row.get::<_, i64>(14)?.max(0) as u64,
-                    has_unknown_billing: unknown_billing_calls > 0,
+                    has_unpriced_or_incomplete_calls: unpriced_or_incomplete_calls > 0,
                 })
             },
         )
