@@ -31,5 +31,9 @@ fn main() {
         && revision.bytes().all(|c| c.is_ascii_hexdigit())
     {
         println!("cargo:rustc-env=BOOKFORGE_REVISION={revision}");
+        if let Ok(pkg_version) = std::env::var("CARGO_PKG_VERSION") {
+            let short = &revision[..7];
+            println!("cargo:rustc-env=BOOKFORGE_LONG_VERSION={pkg_version} ({short})");
+        }
     }
 }

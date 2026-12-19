@@ -62,6 +62,8 @@ fn provider_option(
 
 pub(super) fn dashboard_options_payload() -> DashboardOptions {
     DashboardOptions {
+        version: env!("CARGO_PKG_VERSION"),
+        revision: option_env!("BOOKFORGE_REVISION"),
         languages: LANGUAGE_OPTIONS,
         providers: vec![
             provider_option("mock", "mock (offline test)", MOCK_MODELS, "mock-identity"),
@@ -165,6 +167,8 @@ pub(super) fn dashboard_options_payload() -> DashboardOptions {
 
 #[derive(Serialize)]
 pub(super) struct DashboardOptions {
+    pub(super) version: &'static str,
+    pub(super) revision: Option<&'static str>,
     pub(super) languages: &'static [&'static str],
     pub(super) providers: Vec<ProviderOption>,
     pub(super) audio_providers: Vec<AudioProviderOption>,

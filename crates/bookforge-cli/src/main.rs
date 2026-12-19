@@ -40,10 +40,21 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, fmt};
 
+#[cfg(feature = "serve")]
+pub(crate) fn dashboard_version_label() -> String {
+    match option_env!("BOOKFORGE_REVISION") {
+        Some(rev) if rev.len() >= 7 => {
+            format!("v{} ({})", env!("CARGO_PKG_VERSION"), &rev[..7])
+        }
+        _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "bookforge",
-    version,
+    version = env!("CARGO_PKG_VERSION"),
+    long_version = option_env!("BOOKFORGE_LONG_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     about = "EPUB-first AI book translation tool",
     after_help = exit_codes_help_text()
 )]

@@ -44,3 +44,12 @@ updates:
       - dependency-name: actions/upload-artifact
       - dependency-name: actions/download-artifact
       - dependency-name: actions/attest
+
+  - package-ecosystem: npm
+    directory: /qa/browser
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:45"
+      timezone: Europe/Rome
+    open-pull-requests-limit: 5

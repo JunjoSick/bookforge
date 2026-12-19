@@ -24,7 +24,16 @@ cargo --version
 node --version
 npm --version
 step() { printf '\nRunning:'; printf ' %q' "$@"; printf '\n'; "$@"; }
-fmt() { step bash -n scripts/verify.sh scripts/worktree.sh scripts/qa-run.sh scripts/qa-doctor.sh; step cargo fmt --all --check; step git diff --check; step bash scripts/validate-release-security.sh; step bash scripts/test-verify-release-gates.sh; }
+fmt() {
+  local script
+  for script in scripts/*.sh; do
+    step bash -n "$script"
+  done
+  step cargo fmt --all --check
+  step git diff --check
+  step bash scripts/validate-release-security.sh
+  step bash scripts/test-verify-release-gates.sh
+}
 clippy() { step cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; }
 tests() { step python3 -B -m unittest discover -s scripts -p 'test_*.py'; step node --test crates/bookforge-cli/tests/dashboard/runtime.test.cjs; step cargo test --workspace --locked; step cargo test --workspace --examples --locked; }
 features() { step cargo check -p bookforge-cli --no-default-features --locked; }

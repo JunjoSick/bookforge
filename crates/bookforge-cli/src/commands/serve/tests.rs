@@ -1343,6 +1343,17 @@ fn dashboard_assets_substitute_placeholders_and_normalize_newlines() {
     );
     assert!(!DASHBOARD_HTML.contains("{{BOOKFORGE_DASHBOARD_CSS}}"));
     assert!(!DASHBOARD_HTML.contains("{{BOOKFORGE_DASHBOARD_JS}}"));
+    assert!(!DASHBOARD_HTML.contains("{{BOOKFORGE_DASHBOARD_VERSION}}"));
+    assert!(!DASHBOARD_HTML.contains("<small>v2</small>"));
+    assert!(
+        DASHBOARD_HTML.contains(&format!(
+            "<small>{}</small>",
+            crate::dashboard_version_label()
+        )),
+        "dashboard brand must show the live build version label"
+    );
+    let options = options::dashboard_options_payload();
+    assert_eq!(options.version, env!("CARGO_PKG_VERSION"));
 }
 
 #[test]
