@@ -111,12 +111,18 @@ pub fn print_summary_rebuild_and_report(
         PublicationValidation::None
     };
 
+    let source_baseline = job
+        .input_snapshot_path
+        .as_deref()
+        .filter(|path| path.is_file())
+        .or_else(|| job.input_path.is_file().then_some(job.input_path.as_path()));
     let outcome = workflow::publish_job(PublishRequest {
         store,
         job,
         book,
         segments,
         block_translations: &block_translations,
+        source_path: source_baseline,
         output_path: &config.output,
         events_path: None,
         rebuild_options,

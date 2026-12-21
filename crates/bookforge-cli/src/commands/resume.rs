@@ -1092,6 +1092,7 @@ async fn run_pipeline(
             book: &book,
             segments: &segments,
             block_translations: &block_translations,
+            source_path: Some(&input),
             output_path: &output,
             events_path: events_path.as_deref(),
             rebuild_options: &rebuild_options,
@@ -1663,13 +1664,12 @@ fn rebuild_block_translations(
     let mut blocks = Vec::new();
     for segment in segments {
         for block in &segment.source.blocks {
-            blocks.push(BlockTranslation {
-                block_id: block.block_id.clone(),
-                text: by_block
-                    .get(&block.block_id.0)
-                    .cloned()
-                    .unwrap_or_else(|| block.text.clone()),
-            });
+            if let Some(text) = by_block.get(&block.block_id.0) {
+                blocks.push(BlockTranslation {
+                    block_id: block.block_id.clone(),
+                    text: text.clone(),
+                });
+            }
         }
     }
     blocks
@@ -2553,6 +2553,40 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(texts, vec!["stored a", "fresh b", "stored c"]);
+    }
+
+    #[test]
+    fn rebuild_block_translations_omits_untranslated_blocks_for_accurate_coverage() {
+        let segments = vec![
+            test_segment("seg_a", 0),
+            test_segment("seg_b", 1),
+            test_segment("seg_c", 2),
+        ];
+        let stored = vec![StoredBlockTranslation {
+            segment_id: "seg_a".to_string(),
+            block_id: "b_000000".to_string(),
+            text: "translated a".to_string(),
+        }];
+        let fresh = vec![bookforge_llm::SegmentTranslation {
+            segment_id: SegmentId("seg_b".to_string()),
+            ordinal: 1,
+            block_ids: vec![BlockId("b_000001".to_string())],
+            blocks: Vec::new(),
+            checksum: "checksum_1".to_string(),
+            status: SegmentStatus::NeedsReview,
+            template: "batch_v4".to_string(),
+            error: Some("incomplete translation".to_string()),
+            input_tokens: None,
+            input_cached_tokens: None,
+            output_tokens: None,
+            tokens_estimated: false,
+            findings: Vec::new(),
+        }];
+
+        let rebuilt = rebuild_block_translations(&segments, &stored, &fresh);
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].block_id.0, "b_000000");
+        assert_eq!(rebuilt[0].text, "translated a");
     }
 
     #[tokio::test]

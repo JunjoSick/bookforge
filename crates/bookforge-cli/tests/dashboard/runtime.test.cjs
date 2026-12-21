@@ -488,3 +488,39 @@ test('navigation and upload use native buttons and review protects inline format
   d.context.bfReviewRestoreMarkers('seg_m', 'b_m1');
   assert.equal(d.context.missingFormatMarkers('Hello <m1>world</m1>.', d.run('App.review.drafts.seg_m.b_m1')).length, 0);
 });
+
+test('validation view distinguishes pre-existing source EPUBCheck errors from new regressions', async () => {
+  const d = await dashboard();
+  d.context.drawValidation({
+    epubcheck: {
+      ran: true,
+      version: '5.3.0',
+      status: 'pre_existing_errors',
+      messages: [{ severity: 'error', code: 'RSC-005', location: 'OEBPS/ch1.xhtml(10,4)', text: 'legacy attribute' }],
+      baseline: { source_path: 'src.epub', source_error_count: 1, pre_existing_error_count: 1, new_error_count: 0, new_errors: [] },
+    },
+    bookforge_validators: { status: 'valid', xml_valid: true, files_checked: 4, messages: [] },
+  });
+  let html = d.nodes.get('#stage').innerHTML;
+  assert.ok(html.includes('Passed (0 new EPUBCheck regressions)'), html);
+  assert.ok(html.includes('All 1 EPUBCheck error below already existed in the source EPUB'), html);
+  assert.ok(html.includes('<div class="v good">0</div><div class="l">New errors</div>'), html);
+
+  d.context.drawValidation({
+    epubcheck: {
+      ran: true,
+      version: '5.3.0',
+      status: 'errors',
+      messages: [
+        { severity: 'error', code: 'RSC-005', location: 'OEBPS/ch1.xhtml(10,4)', text: 'legacy attribute' },
+        { severity: 'error', code: 'RSC-007', location: 'OEBPS/ch2.xhtml(8,2)', text: 'broken href' },
+      ],
+      baseline: { source_path: 'src.epub', source_error_count: 1, pre_existing_error_count: 1, new_error_count: 1, new_errors: [] },
+    },
+    bookforge_validators: { status: 'valid', xml_valid: true, files_checked: 4, messages: [] },
+  });
+  html = d.nodes.get('#stage').innerHTML;
+  assert.ok(html.includes('Validation failed'), html);
+  assert.ok(html.includes('1 new EPUBCheck regression detected (1 pre-existing error in source EPUB)'), html);
+  assert.ok(html.includes('<div class="v bad">1</div><div class="l">New errors</div>'), html);
+});

@@ -213,6 +213,7 @@ pub(crate) fn correct_job_segment(
         book: &book,
         segments: &segments,
         block_translations: &all_blocks,
+        source_path: None,
         output_path: &job.output_path,
         events_path: job.events_path.as_deref(),
         rebuild_options: &rebuild_options,

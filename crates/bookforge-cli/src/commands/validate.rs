@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -40,6 +41,11 @@ pub struct ValidateArgs {
     #[arg(long)]
     pub report: Option<PathBuf>,
 
+    /// Source EPUB to compare EPUBCheck errors against. Pre-existing source
+    /// errors do not fail non-strict validation when no new regressions are introduced.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+
     /// Require EPUBCheck and fail validation on warnings.
     #[arg(long)]
     pub strict_epubcheck: bool,
@@ -49,16 +55,27 @@ pub struct ValidateArgs {
 pub(crate) struct ValidationReport {
     schema_version: u32,
     pub(super) epub_path: String,
-    epubcheck: EpubCheckReport,
+    pub(super) epubcheck: EpubCheckReport,
     bookforge_validators: BookforgeValidatorReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct EpubCheckReport {
+pub(super) struct EpubCheckReport {
     ran: bool,
     version: Option<String>,
-    status: String,
+    pub(super) status: String,
     messages: Vec<ValidationMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) baseline: Option<EpubCheckBaseline>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct EpubCheckBaseline {
+    source_path: String,
+    source_error_count: usize,
+    pub(super) pre_existing_error_count: usize,
+    pub(super) new_error_count: usize,
+    new_errors: Vec<ValidationMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,7 +100,7 @@ struct BookforgeValidatorReport {
     messages: Vec<ValidationMessage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ValidationMessage {
     severity: String,
     code: String,
@@ -101,7 +118,12 @@ pub async fn run(args: ValidateArgs) -> Result<()> {
     let report_path = args
         .report
         .unwrap_or_else(|| default_report_path(&args.input));
-    let outcome = validate_and_write(&args.input, &report_path, args.strict_epubcheck)?;
+    let outcome = validate_and_write_against_source(
+        &args.input,
+        args.baseline.as_deref(),
+        &report_path,
+        args.strict_epubcheck,
+    )?;
 
     println!("Input: {}", args.input.display());
     println!(
@@ -109,6 +131,12 @@ pub async fn run(args: ValidateArgs) -> Result<()> {
         outcome.report.bookforge_validators.status
     );
     println!("EPUBCheck: {}", outcome.report.epubcheck.status);
+    if let Some(baseline) = &outcome.report.epubcheck.baseline {
+        println!(
+            "EPUBCheck baseline: {} pre-existing in source, {} new regression(s)",
+            baseline.pre_existing_error_count, baseline.new_error_count
+        );
+    }
     if outcome.report.epubcheck.status == "unavailable" {
         eprintln!(
             "warning: EPUBCheck is unavailable; set BOOKFORGE_EPUBCHECK or install epubcheck on PATH"
@@ -123,13 +151,14 @@ pub async fn run(args: ValidateArgs) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_and_write(
+pub(crate) fn validate_and_write_against_source(
     input: &Path,
+    source_baseline: Option<&Path>,
     report_path: &Path,
     strict_epubcheck: bool,
 ) -> Result<ValidationOutcome> {
     output::ensure_distinct_paths("EPUB input/report", input, report_path)?;
-    let outcome = validate_path(input, strict_epubcheck);
+    let outcome = validate_path_against_source(input, source_baseline, strict_epubcheck);
     output::write_atomic(
         report_path,
         serde_json::to_string_pretty(&outcome.report)?.as_bytes(),
@@ -146,9 +175,26 @@ pub(crate) fn default_report_path(input: &Path) -> PathBuf {
     input.with_file_name(format!("{stem}.validation.json"))
 }
 
+#[allow(dead_code)]
 pub(crate) fn validate_path(input: &Path, strict_epubcheck: bool) -> ValidationOutcome {
+    validate_path_against_source(input, None, strict_epubcheck)
+}
+
+pub(crate) fn validate_path_against_source(
+    input: &Path,
+    source_baseline: Option<&Path>,
+    strict_epubcheck: bool,
+) -> ValidationOutcome {
     let bookforge_validators = run_bookforge_validators(input);
-    let epubcheck = run_epubcheck(input);
+    let mut epubcheck = run_epubcheck(input);
+    if epubcheck.status == "errors"
+        && let Some(source) = source_baseline
+        && source.is_file()
+        && !bookforge_core::path::paths_are_aliases(input, source).unwrap_or(false)
+    {
+        let source_report = run_epubcheck(source);
+        apply_source_baseline(&mut epubcheck, &source_report, source);
+    }
     let failed = validation_failed(
         &bookforge_validators.status,
         &epubcheck.status,
@@ -163,6 +209,117 @@ pub(crate) fn validate_path(input: &Path, strict_epubcheck: bool) -> ValidationO
             bookforge_validators,
         },
         failed,
+    }
+}
+
+fn is_error_severity(severity: &str) -> bool {
+    matches!(severity, "fatal" | "error")
+}
+
+fn is_epubcheck_harness_error(code: &str) -> bool {
+    matches!(
+        code,
+        "EPUBCHECK-TIMEOUT" | "EPUBCHECK-REPORT" | "EPUBCHECK-EXIT"
+    )
+}
+
+/// Extract the archive member path from an EPUBCheck location string, stripping
+/// trailing `(line,column)` coordinates that shift when translated prose changes
+/// length.
+fn location_archive_path(location: Option<&str>) -> Option<&str> {
+    let loc = location?;
+    if let Some(without_close) = loc.strip_suffix(')')
+        && let Some(open_idx) = without_close.rfind('(')
+    {
+        let coords = &without_close[open_idx + 1..];
+        if let Some((line, col)) = coords.split_once(',')
+            && line.parse::<u64>().is_ok()
+            && col.parse::<u64>().is_ok()
+        {
+            return Some(&loc[..open_idx]);
+        }
+    }
+    Some(loc)
+}
+
+fn error_signature(message: &ValidationMessage) -> (String, String, Option<String>, String) {
+    (
+        message.severity.clone(),
+        message.code.clone(),
+        location_archive_path(message.location.as_deref()).map(str::to_string),
+        message.text.clone(),
+    )
+}
+
+/// Compare error/fatal EPUBCheck messages in `output_messages` against a
+/// source-EPUB baseline using multiset subtraction on
+/// `(severity, code, archive_path, text)` so shifted line/column numbers do not
+/// cause false regressions while new files, new codes, or extra occurrences are
+/// caught.
+fn diff_epubcheck_errors(
+    source_messages: &[ValidationMessage],
+    output_messages: &[ValidationMessage],
+) -> (usize, usize, Vec<ValidationMessage>) {
+    let mut source_counts: HashMap<(String, String, Option<String>, String), usize> =
+        HashMap::new();
+    let mut source_error_count = 0usize;
+    for message in source_messages {
+        if is_error_severity(&message.severity) {
+            source_error_count += 1;
+            *source_counts.entry(error_signature(message)).or_insert(0) += 1;
+        }
+    }
+
+    let mut pre_existing_error_count = 0usize;
+    let mut new_errors = Vec::new();
+    for message in output_messages {
+        if !is_error_severity(&message.severity) {
+            continue;
+        }
+        let sig = error_signature(message);
+        if let Some(remaining) = source_counts.get_mut(&sig)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            pre_existing_error_count += 1;
+        } else {
+            new_errors.push(message.clone());
+        }
+    }
+
+    (source_error_count, pre_existing_error_count, new_errors)
+}
+
+fn apply_source_baseline(
+    output: &mut EpubCheckReport,
+    source: &EpubCheckReport,
+    source_path: &Path,
+) {
+    if !output.ran || !source.ran || output.status != "errors" {
+        return;
+    }
+    if output
+        .messages
+        .iter()
+        .chain(source.messages.iter())
+        .any(|message| is_epubcheck_harness_error(&message.code))
+    {
+        return;
+    }
+
+    let (source_error_count, pre_existing_error_count, new_errors) =
+        diff_epubcheck_errors(&source.messages, &output.messages);
+    let output_error_count = pre_existing_error_count + new_errors.len();
+    let new_error_count = new_errors.len();
+    output.baseline = Some(EpubCheckBaseline {
+        source_path: source_path.display().to_string(),
+        source_error_count,
+        pre_existing_error_count,
+        new_error_count,
+        new_errors,
+    });
+    if output_error_count > 0 && new_error_count == 0 {
+        output.status = "pre_existing_errors".to_string();
     }
 }
 
@@ -613,6 +770,7 @@ fn run_epubcheck(input: &Path) -> EpubCheckReport {
                     stderr.trim()
                 ),
             }],
+            baseline: None,
         };
     }
     let report_json = fs::read_to_string(&report_path);
@@ -635,6 +793,7 @@ fn run_epubcheck(input: &Path) -> EpubCheckReport {
                         stderr.trim()
                     ),
                 }],
+                baseline: None,
             };
         }
     };
@@ -665,6 +824,7 @@ fn run_epubcheck(input: &Path) -> EpubCheckReport {
                     stderr.trim()
                 ),
             }],
+            baseline: None,
         },
     }
 }
@@ -680,6 +840,7 @@ fn unavailable_epubcheck(message: String) -> EpubCheckReport {
             location: None,
             text: message,
         }],
+        baseline: None,
     }
 }
 
@@ -852,6 +1013,7 @@ fn parse_epubcheck_json(
         version,
         status: status.to_string(),
         messages,
+        baseline: None,
     })
 }
 
@@ -925,8 +1087,134 @@ mod tests {
         assert!(validation_failed("valid", "warnings", true));
         assert!(validation_failed("valid", "unavailable", true));
         assert!(!validation_failed("valid", "unavailable", false));
+        assert!(!validation_failed("valid", "pre_existing_errors", false));
+        assert!(validation_failed("valid", "pre_existing_errors", true));
+        assert!(validation_failed("errors", "pre_existing_errors", false));
         assert!(!validation_failed("valid", "valid", true));
         assert!(validation_failed("errors", "valid", false));
+    }
+
+    #[test]
+    fn baseline_diff_ignores_shifted_line_and_column_numbers() {
+        let source = vec![ValidationMessage {
+            severity: "error".to_string(),
+            code: "RSC-005".to_string(),
+            location: Some("OEBPS/ch1.xhtml(42,15)".to_string()),
+            text: "Error while parsing file: element \"a\" missing required attribute".to_string(),
+        }];
+        let output = vec![ValidationMessage {
+            severity: "error".to_string(),
+            code: "RSC-005".to_string(),
+            location: Some("OEBPS/ch1.xhtml(45,98)".to_string()),
+            text: "Error while parsing file: element \"a\" missing required attribute".to_string(),
+        }];
+
+        let (src_count, pre_existing, new_errors) = diff_epubcheck_errors(&source, &output);
+        assert_eq!(src_count, 1);
+        assert_eq!(pre_existing, 1);
+        assert!(new_errors.is_empty());
+    }
+
+    #[test]
+    fn baseline_diff_catches_new_error_extra_occurrence_or_different_file() {
+        let source = vec![ValidationMessage {
+            severity: "error".to_string(),
+            code: "RSC-005".to_string(),
+            location: Some("OEBPS/ch1.xhtml(10,4)".to_string()),
+            text: "attribute \"foo\" not allowed here".to_string(),
+        }];
+        let output = vec![
+            ValidationMessage {
+                severity: "error".to_string(),
+                code: "RSC-005".to_string(),
+                location: Some("OEBPS/ch1.xhtml(12,8)".to_string()),
+                text: "attribute \"foo\" not allowed here".to_string(),
+            },
+            // Extra occurrence in same file:
+            ValidationMessage {
+                severity: "error".to_string(),
+                code: "RSC-005".to_string(),
+                location: Some("OEBPS/ch1.xhtml(20,3)".to_string()),
+                text: "attribute \"foo\" not allowed here".to_string(),
+            },
+            // Same error text but in a different file:
+            ValidationMessage {
+                severity: "error".to_string(),
+                code: "RSC-005".to_string(),
+                location: Some("OEBPS/ch2.xhtml(5,2)".to_string()),
+                text: "attribute \"foo\" not allowed here".to_string(),
+            },
+        ];
+
+        let (src_count, pre_existing, new_errors) = diff_epubcheck_errors(&source, &output);
+        assert_eq!(src_count, 1);
+        assert_eq!(pre_existing, 1);
+        assert_eq!(new_errors.len(), 2);
+    }
+
+    #[test]
+    fn baseline_downgrades_pre_existing_only_errors_for_non_strict_but_not_strict() {
+        let source = EpubCheckReport {
+            ran: true,
+            version: Some("5.3.0".to_string()),
+            status: "errors".to_string(),
+            messages: vec![ValidationMessage {
+                severity: "error".to_string(),
+                code: "RSC-005".to_string(),
+                location: Some("OEBPS/ch1.xhtml(10,4)".to_string()),
+                text: "pre-existing source error".to_string(),
+            }],
+            baseline: None,
+        };
+        let mut output = EpubCheckReport {
+            ran: true,
+            version: Some("5.3.0".to_string()),
+            status: "errors".to_string(),
+            messages: vec![ValidationMessage {
+                severity: "error".to_string(),
+                code: "RSC-005".to_string(),
+                location: Some("OEBPS/ch1.xhtml(11,9)".to_string()),
+                text: "pre-existing source error".to_string(),
+            }],
+            baseline: None,
+        };
+
+        apply_source_baseline(&mut output, &source, Path::new("source.epub"));
+        assert_eq!(output.status, "pre_existing_errors");
+        let baseline = output.baseline.as_ref().expect("baseline should be set");
+        assert_eq!(baseline.source_error_count, 1);
+        assert_eq!(baseline.pre_existing_error_count, 1);
+        assert_eq!(baseline.new_error_count, 0);
+        assert!(!validation_failed("valid", &output.status, false));
+        assert!(validation_failed("valid", &output.status, true));
+    }
+
+    #[test]
+    fn baseline_never_excuses_epubcheck_harness_errors() {
+        let timeout_msg = ValidationMessage {
+            severity: "error".to_string(),
+            code: "EPUBCHECK-TIMEOUT".to_string(),
+            location: None,
+            text: "EPUBCheck timed out".to_string(),
+        };
+        let source = EpubCheckReport {
+            ran: true,
+            version: Some("5.3.0".to_string()),
+            status: "errors".to_string(),
+            messages: vec![timeout_msg.clone()],
+            baseline: None,
+        };
+        let mut output = EpubCheckReport {
+            ran: true,
+            version: Some("5.3.0".to_string()),
+            status: "errors".to_string(),
+            messages: vec![timeout_msg],
+            baseline: None,
+        };
+
+        apply_source_baseline(&mut output, &source, Path::new("source.epub"));
+        assert_eq!(output.status, "errors");
+        assert!(output.baseline.is_none());
     }
 
     #[test]

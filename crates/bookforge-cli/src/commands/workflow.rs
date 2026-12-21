@@ -579,6 +579,7 @@ pub(crate) struct PublishRequest<'a> {
     pub book: &'a bookforge_core::ir::Book,
     pub segments: &'a [Segment],
     pub block_translations: &'a [BlockTranslation],
+    pub source_path: Option<&'a Path>,
     pub output_path: &'a Path,
     pub events_path: Option<&'a Path>,
     pub rebuild_options: &'a RebuildOptions,
@@ -627,6 +628,7 @@ pub(crate) fn publish_job(request: PublishRequest<'_>) -> Result<PublishOutcome>
         book,
         segments,
         block_translations,
+        source_path,
         output_path,
         events_path,
         rebuild_options,
@@ -665,11 +667,24 @@ pub(crate) fn publish_job(request: PublishRequest<'_>) -> Result<PublishOutcome>
             preserve_draft_dir_on_failure,
         } => {
             let validation_path = validate::default_report_path(output_path);
-            let failed = publication.validate(strict_epubcheck)?;
+            let outcome = publication.validate(strict_epubcheck, source_path)?;
             if print_stdout {
+                if let Some(baseline) = &outcome.report.epubcheck.baseline {
+                    if outcome.report.epubcheck.status == "pre_existing_errors" {
+                        println!(
+                            "Validation: 0 new EPUBCheck regressions ({} pre-existing error(s) in source EPUB)",
+                            baseline.pre_existing_error_count
+                        );
+                    } else if baseline.new_error_count > 0 {
+                        println!(
+                            "Validation: {} new EPUBCheck regression(s) ({} pre-existing in source EPUB)",
+                            baseline.new_error_count, baseline.pre_existing_error_count
+                        );
+                    }
+                }
                 println!("Validation report: {}", validation_path.display());
             }
-            if failed {
+            if outcome.failed {
                 if preserve_draft_dir_on_failure {
                     store.mark_job_failed(&job.id)?;
                     let recovery = publication.keep_failed();
@@ -1526,6 +1541,7 @@ mod tests {
             book: &preflight.book,
             segments: &preflight.segments,
             block_translations: &block_translations,
+            source_path: None,
             output_path: &fixture.output_path,
             events_path: None,
             rebuild_options: &rebuild_options,
@@ -1561,6 +1577,7 @@ mod tests {
             book: &preflight.book,
             segments: &preflight.segments,
             block_translations: &block_translations,
+            source_path: None,
             output_path: &fixture.output_path,
             events_path: None,
             rebuild_options: &rebuild_options,
@@ -1618,6 +1635,7 @@ mod tests {
             book: &preflight.book,
             segments: &preflight.segments,
             block_translations: &merged_blocks,
+            source_path: None,
             output_path: &fixture.output_path,
             events_path: None,
             rebuild_options: &rebuild_options,

@@ -1804,20 +1804,36 @@ function sevRank(s) { return s === "fatal" || s === "error" ? "bad" : s === "war
 function sevGlyph(cls) { return cls === "bad" ? "✗" : cls === "warn" ? "!" : cls === "info" ? "i" : "✓"; }
 function drawValidation(rep) {
   const ec = rep.epubcheck || {}, bf = rep.bookforge_validators || {};
-  const msgs = [...(bf.messages || []).map(m => ({ ...m, src: "BookForge" })), ...(ec.messages || []).map(m => ({ ...m, src: "EPUBCheck" }))];
-  const errors = msgs.filter(m => m.severity === "error" || m.severity === "fatal").length;
+  const bfMsgs = (bf.messages || []).map(m => ({ ...m, src: "BookForge" }));
+  const ecMsgs = (ec.messages || []).map(m => ({ ...m, src: "EPUBCheck" }));
+  const msgs = [...bfMsgs, ...ecMsgs];
+  const bfErrors = bfMsgs.filter(m => m.severity === "error" || m.severity === "fatal").length;
+  const ecErrors = ecMsgs.filter(m => m.severity === "error" || m.severity === "fatal").length;
+  const baseline = ec.baseline || null;
+  const preExistingOnly = ec.status === "pre_existing_errors" && bf.status !== "errors" && bfErrors === 0;
+  const blockingErrors = bfErrors + (preExistingOnly ? 0 : (baseline ? baseline.new_error_count : ecErrors));
   const warnings = msgs.filter(m => m.severity === "warning").length;
-  const overall = errors ? "bad" : warnings ? "warn" : "good";
-  const title = errors ? "Validation failed" : warnings ? `Passed with ${warnings} warning${warnings === 1 ? "" : "s"}` : "Passed";
+  const overall = blockingErrors ? "bad" : (preExistingOnly || warnings) ? "warn" : "good";
+  const title = blockingErrors ? "Validation failed"
+    : preExistingOnly ? "Passed (0 new EPUBCheck regressions)"
+    : warnings ? `Passed with ${warnings} warning${warnings === 1 ? "" : "s"}`
+    : "Passed";
   const ecUnavailable = ec.status === "unavailable";
-  const sub = ec.ran ? `EPUBCheck ${esc(ec.version || "")} · ${esc(ec.status)}. BookForge validators: ${esc(bf.status || "-")}.`
+  const ecStatusLabel = preExistingOnly ? "0 new regressions (pre-existing source errors only)" : (ec.status || "-");
+  const sub = ec.ran ? `EPUBCheck ${esc(ec.version || "")} · ${esc(ecStatusLabel)}. BookForge validators: ${esc(bf.status || "-")}.`
     : `EPUBCheck not run. BookForge validators: ${esc(bf.status || "-")}.`;
   const validatedAt = rep.validated_at_ms ? ` · Validated ${esc(new Date(rep.validated_at_ms).toLocaleString())}` : "";
   const outputMeta = rep.output_path ? `<div class="s">Output: ${esc(rep.output_path)}${validatedAt}</div>` : (validatedAt ? `<div class="s">${validatedAt.slice(3)}</div>` : "");
   const dlBtn = rep.download_url
     ? `<a class="btn btn-primary" id="val-download-epub" href="${esc(rep.download_url)}" download="${esc(rep.download_filename || "book.epub")}">${rep.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
     : "";
-  const note = ecUnavailable ? `<div class="val-note">EPUBCheck is unavailable — install <b>epubcheck</b> on PATH or set <b>BOOKFORGE_EPUBCHECK</b> to include the reader-compatibility pass. BookForge's own structural validators still ran.</div>` : "";
+  const note = ecUnavailable
+    ? `<div class="val-note">EPUBCheck is unavailable — install <b>epubcheck</b> on PATH or set <b>BOOKFORGE_EPUBCHECK</b> to include the reader-compatibility pass. BookForge's own structural validators still ran.</div>`
+    : (preExistingOnly && baseline)
+      ? `<div class="val-note">0 new EPUBCheck regressions introduced. All ${esc(baseline.pre_existing_error_count)} EPUBCheck error${baseline.pre_existing_error_count === 1 ? "" : "s"} below already existed in the source EPUB. BookForge's structural validators passed.</div>`
+      : (baseline && baseline.new_error_count > 0)
+        ? `<div class="val-note">${esc(baseline.new_error_count)} new EPUBCheck regression${baseline.new_error_count === 1 ? "" : "s"} detected (${esc(baseline.pre_existing_error_count)} pre-existing error${baseline.pre_existing_error_count === 1 ? "" : "s"} in source EPUB).</div>`
+        : "";
   const rows = msgs.length ? msgs.map(m => {
     const cls = sevRank(m.severity);
     return `<div class="val-item"><span class="val-dot ${cls}">${sevGlyph(cls)}</span>
@@ -1831,7 +1847,7 @@ function drawValidation(rep) {
       <button class="btn btn-ghost" onclick="bfRevalidate()">Re-run check</button></div>
     ${note}
     <div class="val-stats">
-      <div class="val-stat"><div class="v ${errors ? "bad" : "good"}">${errors}</div><div class="l">Errors</div></div>
+      <div class="val-stat"><div class="v ${blockingErrors ? "bad" : "good"}">${blockingErrors}</div><div class="l">${baseline ? "New errors" : "Errors"}</div></div>
       <div class="val-stat"><div class="v ${warnings ? "warn" : "good"}">${warnings}</div><div class="l">Warnings</div></div>
       <div class="val-stat"><div class="v">${bf.xml_valid ? "OK" : "—"}</div><div class="l">Structure${bf.files_checked != null ? " · " + bf.files_checked + " files" : ""}</div></div>
     </div>

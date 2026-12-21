@@ -86,10 +86,8 @@ use orchestration::human_stdout_enabled;
 pub use orchestration::run;
 use reporting::print_summary_rebuild_and_report;
 pub(crate) use reporting::{print_run_summary, rebuild_options_from_snapshot};
-use settings::{
-    apply_plan_recommendations, apply_provider_preset, resolve_settings,
-    retry_amplification_warning,
-};
+pub(crate) use settings::apply_provider_preset;
+use settings::{apply_plan_recommendations, resolve_settings, retry_amplification_warning};
 use snapshot::persist_snapshot;
 
 #[derive(Debug, Clone)]

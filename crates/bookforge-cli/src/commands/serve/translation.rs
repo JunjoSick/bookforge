@@ -405,6 +405,8 @@ async fn estimate_translate(
             model: model.as_deref(),
             pricing_path: None,
             profile,
+            provider_preset: None,
+            timeout_seconds: None,
             max_segment_tokens: None,
             context_tokens: None,
             context_window,

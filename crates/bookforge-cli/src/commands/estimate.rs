@@ -1,6 +1,6 @@
 use anyhow::Result;
 use bookforge_core::config::{
-    ContextScope, DoubleCheckMode, SegmentationConfig, TranslationProfile,
+    ContextScope, DoubleCheckMode, ProviderPreset, SegmentationConfig, TranslationProfile,
 };
 use bookforge_core::entity::{merge_scope_entities, render_entity_agreement_block};
 use bookforge_core::glossary::{GlossaryFormat, merge_scope_terms, select_glossary_for_segments};
@@ -9,8 +9,8 @@ use bookforge_core::segment::{SEGMENT_UNIT_NAME, build_segments};
 use bookforge_core::style::{merge_style_sheets, render_style_block};
 use bookforge_epub::read_epub;
 use bookforge_llm::{
-    ContextRunConfig, EntityRunConfig, GlossaryRunConfig, StyleRunConfig, TranslationRunConfig,
-    estimate_rendered_primary_requests,
+    ContextRunConfig, EngineRuntimeSettings, EntityRunConfig, GlossaryRunConfig, StyleRunConfig,
+    TranslationRunConfig, estimate_rendered_primary_requests,
 };
 use clap::Args;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,10 @@ pub struct EstimateArgs {
     /// Translation profile whose segmentation, batching, and prompts should be estimated.
     #[arg(long, value_enum, default_value_t = TranslationProfile::V1Fast)]
     pub profile: TranslationProfile,
+
+    /// Provider preset whose endpoint defaults and runtime batch/timeout limits should be modeled.
+    #[arg(long, value_enum)]
+    pub provider_preset: Option<ProviderPreset>,
 
     /// Override the profile's maximum scheduler-segment size.
     #[arg(long)]
@@ -123,6 +127,8 @@ pub(crate) struct EstimateOptions<'a> {
     pub(crate) model: Option<&'a str>,
     pub(crate) pricing_path: Option<&'a Path>,
     pub(crate) profile: TranslationProfile,
+    pub(crate) provider_preset: Option<ProviderPreset>,
+    pub(crate) timeout_seconds: Option<u64>,
     pub(crate) max_segment_tokens: Option<usize>,
     pub(crate) context_tokens: Option<usize>,
     pub(crate) context_window: usize,
@@ -182,6 +188,12 @@ pub(crate) fn estimate_epub_with_options(
 ) -> Result<EstimateResult> {
     let book = read_epub(input)?;
     let mut settings = options.profile.resolve();
+    if let Some(preset) = options.provider_preset.and_then(|preset| preset.resolve()) {
+        settings.apply_provider_preset_runtime(preset.runtime);
+    }
+    if let Some(timeout_seconds) = options.timeout_seconds {
+        settings.provider.timeout_seconds = timeout_seconds;
+    }
     settings.segmentation = resolve_estimate_segmentation(
         options.profile,
         options.target_language,
@@ -217,6 +229,8 @@ pub(crate) fn estimate_epub_with_options(
         options.target_language,
     )?;
 
+    let (_runtime_tx, runtime_rx) =
+        tokio::sync::watch::channel(EngineRuntimeSettings::from_resolved(0, &settings));
     let run_config = TranslationRunConfig {
         source_language: options.source_language.map(str::to_string),
         target_language: options.target_language.to_string(),
@@ -245,7 +259,7 @@ pub(crate) fn estimate_epub_with_options(
         style: style_run_config,
         entities: entity_run_config,
         pause_signal: None,
-        runtime_settings: None,
+        runtime_settings: Some(runtime_rx),
     };
 
     let rendered = estimate_rendered_primary_requests(&segments, &run_config, &settings.batch);
@@ -253,12 +267,15 @@ pub(crate) fn estimate_epub_with_options(
     let input_tokens = rendered.total_input_tokens;
     let prompt_overhead_tokens = input_tokens.saturating_sub(source_tokens);
 
-    let output_tokens = sizing.map_or_else(
+    let prose_output_tokens = sizing.map_or_else(
         || (source_tokens as f64 * 1.15).ceil() as u64,
         |policy| source_tokens.saturating_mul(policy.output_token_multiplier as u64),
     );
-    let output_tokens_low = ((output_tokens as f64) * OUTPUT_EXPANSION_LOW).floor() as u64;
-    let output_tokens_high = ((output_tokens as f64) * OUTPUT_EXPANSION_HIGH).ceil() as u64;
+    let output_tokens = prose_output_tokens.saturating_add(rendered.output_envelope_tokens);
+    let output_tokens_low = ((prose_output_tokens as f64) * OUTPUT_EXPANSION_LOW).floor() as u64
+        + rendered.output_envelope_tokens;
+    let output_tokens_high = ((prose_output_tokens as f64) * OUTPUT_EXPANSION_HIGH).ceil() as u64
+        + rendered.output_envelope_tokens;
 
     let pricing = load_pricing(options.pricing_path)?;
     let cost_usd = estimate_cost_usd_with_pricing(
@@ -422,13 +439,17 @@ fn resolve_estimate_segmentation(
 }
 
 pub async fn run(args: EstimateArgs) -> Result<()> {
+    let effective_provider =
+        crate::commands::translate::apply_provider_preset(&args.provider, args.provider_preset);
     let options = EstimateOptions {
         source_language: args.language.source.as_deref(),
         target_language: &args.language.target,
-        provider: &args.provider.provider,
-        model: args.provider.model.as_deref(),
+        provider: &effective_provider.provider,
+        model: effective_provider.model.as_deref(),
         pricing_path: args.pricing.as_deref(),
         profile: args.profile,
+        provider_preset: args.provider_preset,
+        timeout_seconds: effective_provider.timeout_seconds,
         max_segment_tokens: args.max_segment_tokens,
         context_tokens: args.context_tokens,
         context_window: args.context_window,
@@ -447,7 +468,7 @@ pub async fn run(args: EstimateArgs) -> Result<()> {
 
     println!("Input: {}", args.input.display());
     println!("Target: {}", args.language.target);
-    println!("Provider: {}", args.provider.provider);
+    println!("Provider: {}", effective_provider.provider);
     println!("Model: {}", result.model);
     println!("Profile: {:?}", result.profile);
     println!(
@@ -487,7 +508,7 @@ pub async fn run(args: EstimateArgs) -> Result<()> {
     );
 
     if args.pass_costs || args.qa.is_some() || args.double_check.is_some() {
-        print_pass_cost_breakdown(&args, &result)?;
+        print_pass_cost_breakdown(&args, &effective_provider.provider, &result)?;
     }
 
     Ok(())
@@ -723,7 +744,11 @@ pub(crate) fn pass_cost_surcharges(
     ))
 }
 
-fn print_pass_cost_breakdown(args: &EstimateArgs, result: &EstimateResult) -> Result<()> {
+fn print_pass_cost_breakdown(
+    args: &EstimateArgs,
+    provider: &str,
+    result: &EstimateResult,
+) -> Result<()> {
     let double_check_passes =
         double_check_passes_for_mode(result.double_check_mode, args.double_check_passes);
     let repair_share = args
@@ -734,7 +759,7 @@ fn print_pass_cost_breakdown(args: &EstimateArgs, result: &EstimateResult) -> Re
     let pricing = load_pricing(args.pricing.as_deref())?;
     let breakdown = build_pass_cost_breakdown_with_qa(
         &pricing,
-        &args.provider.provider,
+        provider,
         &result.model,
         result.input_tokens,
         result.output_tokens,
@@ -899,6 +924,8 @@ category = "object"
             model: Some("unpriced-custom"),
             pricing_path: None,
             profile: TranslationProfile::Balanced,
+            provider_preset: None,
+            timeout_seconds: None,
             max_segment_tokens: None,
             context_tokens: None,
             context_window: 0,
@@ -938,6 +965,21 @@ category = "object"
         assert!(
             full.input_tokens > compact.input_tokens,
             "non-compact prompt + glossary must increase rendered input tokens"
+        );
+        let prose_only_output = (compact.source_tokens as f64 * 1.15).ceil() as u64;
+        assert!(
+            compact.output_tokens > prose_only_output,
+            "batched estimate output tokens ({}) must exceed raw prose estimate ({prose_only_output}) due to JSON response envelope",
+            compact.output_tokens
+        );
+
+        let mut deepseek_opts = base_opts.clone();
+        deepseek_opts.provider = "deepseek";
+        deepseek_opts.model = Some("deepseek-flash");
+        let deepseek = estimate_epub_with_options(&epub, &deepseek_opts).unwrap();
+        assert!(
+            deepseek.cost_usd.is_some(),
+            "bundled pricing must price deepseek/deepseek-flash without external override"
         );
     }
 
