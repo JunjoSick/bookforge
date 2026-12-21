@@ -641,6 +641,24 @@ mod tests {
         assert_eq!(default_model_id("anything-else"), "unknown");
     }
 
+    #[test]
+    fn bundled_pricing_includes_deepseek_flash_rates() {
+        let pricing = load_pricing(None).expect("bundled pricing loads");
+        let direct = pricing
+            .token_prices("deepseek", "deepseek-flash")
+            .expect("deepseek/deepseek-flash should be priced");
+        assert!((direct.input_per_million - 0.15).abs() < 1e-12);
+        assert!((direct.output_per_million - 0.60).abs() < 1e-12);
+        assert_eq!(direct.input_cache_per_million, Some(0.003));
+
+        let openrouter = pricing
+            .token_prices("openrouter", "deepseek/deepseek-flash")
+            .expect("openrouter deepseek/deepseek-flash should be priced");
+        assert!((openrouter.input_per_million - 0.15).abs() < 1e-12);
+        assert!((openrouter.output_per_million - 0.60).abs() < 1e-12);
+        assert_eq!(openrouter.input_cache_per_million, Some(0.003));
+    }
+
     /// Packaging guard: exactly one tree copy of each catalog exists — the one
     /// embedded by this module. Re-introducing copies elsewhere breaks the
     /// single-catalog invariant auditors keep flagging (DUP §5).

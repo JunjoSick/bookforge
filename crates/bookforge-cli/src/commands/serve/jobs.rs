@@ -417,7 +417,17 @@ async fn job_validate(
                     job.output_path.display()
                 );
             }
-            let report = super::validate::validate_path(&job.output_path, false).report;
+            let source_baseline = job
+                .input_snapshot_path
+                .as_deref()
+                .filter(|path| path.is_file())
+                .or_else(|| job.input_path.is_file().then_some(job.input_path.as_path()));
+            let report = super::validate::validate_path_against_source(
+                &job.output_path,
+                source_baseline,
+                false,
+            )
+            .report;
             let export = export_info_for_job(&job, true);
             Ok(Some(ValidationEndpointPayload {
                 report,

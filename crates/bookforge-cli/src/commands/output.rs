@@ -249,12 +249,17 @@ impl<'a> Publication<'a> {
         self.dir.keep()
     }
 
-    pub fn validate(&self, strict: bool) -> Result<bool> {
-        let mut outcome = super::validate::validate_path(&self.staged, strict);
+    pub fn validate(
+        &self,
+        strict: bool,
+        source_baseline: Option<&Path>,
+    ) -> Result<super::validate::ValidationOutcome> {
+        let mut outcome =
+            super::validate::validate_path_against_source(&self.staged, source_baseline, strict);
         outcome.report.epub_path = self.target.display().to_string();
         let path = super::validate::default_report_path(&self.staged);
         write_atomic(&path, &serde_json::to_vec_pretty(&outcome.report)?)?;
-        Ok(outcome.failed)
+        Ok(outcome)
     }
 
     /// Durably publish all staged artifacts together with the SQLite job state

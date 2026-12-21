@@ -1,9 +1,14 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-06-20",
+  "updated_at": "2026-12-21",
   "providers": {
     "openrouter": {
       "models": {
+        "deepseek/deepseek-flash": {
+          "input_per_million_usd": 0.15,
+          "output_per_million_usd": 0.60,
+          "input_cache_per_million_usd": 0.003
+        },
         "deepseek/deepseek-v4-flash": {
           "input_per_million_usd": 0.14,
           "output_per_million_usd": 0.28,
@@ -68,6 +73,11 @@
     },
     "deepseek": {
       "models": {
+        "deepseek-flash": {
+          "input_per_million_usd": 0.15,
+          "output_per_million_usd": 0.60,
+          "input_cache_per_million_usd": 0.003
+        },
         "deepseek-v4-flash": {
           "input_per_million_usd": 0.14,
           "output_per_million_usd": 0.28,

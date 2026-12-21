@@ -14,9 +14,9 @@ mod validation;
 
 pub use batch::{
     BatchItemFailure, BatchItemTranslation, BatchKind, BatchMode, BatchSizer,
-    BatchTranslationResult, TranslationBatch, TranslationBatchItem,
-    account_for_batch_prompt_overhead, block_mismatch_findings, blocking_source_copy_error,
-    build_translation_batches, collect_repair_items, parse_batch_response, split_batch,
+    BatchTranslationResult, TranslationBatch, TranslationBatchItem, block_mismatch_findings,
+    blocking_source_copy_error, build_translation_batches, collect_repair_items,
+    parse_batch_response, repack_batches_for_prompt_overhead, split_batch,
     translate_batches_with_callback, translate_batches_with_control,
 };
 pub use budget::{RenderedPrimaryEstimate, estimate_rendered_primary_requests};

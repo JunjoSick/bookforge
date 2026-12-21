@@ -295,7 +295,7 @@ fn expected_output_bound_is_opt_in_and_only_splits_the_oversized_batch() {
     assert_eq!(initial.len(), 2);
 
     let without_bound =
-        account_for_batch_prompt_overhead(initial.clone(), &config, &test_run_config());
+        repack_batches_for_prompt_overhead(initial.clone(), &config, &test_run_config());
     assert_eq!(
         without_bound
             .iter()
@@ -307,7 +307,7 @@ fn expected_output_bound_is_opt_in_and_only_splits_the_oversized_batch() {
 
     let mut bounded_config = test_run_config();
     bounded_config.batch_max_output_tokens = Some(8_000);
-    let bounded = account_for_batch_prompt_overhead(initial, &config, &bounded_config);
+    let bounded = repack_batches_for_prompt_overhead(initial, &config, &bounded_config);
     assert!(
         bounded
             .iter()
@@ -1596,7 +1596,7 @@ fn batch_prompt_overhead_repacks_glossary_heavy_items() {
     }
     config.glossary.prompt_extra = Some("y".repeat(160));
 
-    let adjusted = account_for_batch_prompt_overhead(batches, &batch_config, &config);
+    let adjusted = repack_batches_for_prompt_overhead(batches, &batch_config, &config);
 
     assert_eq!(adjusted.len(), 2);
     assert!(adjusted.iter().all(|batch| batch.items.len() == 1));
@@ -1629,7 +1629,7 @@ fn glossary_does_not_multiply_fixed_corpus_batch_prompts() {
 
     let plain_config = test_run_config();
     let plain_batches =
-        account_for_batch_prompt_overhead(initial.clone(), &batch_config, &plain_config);
+        repack_batches_for_prompt_overhead(initial.clone(), &batch_config, &plain_config);
     let library = PromptLibrary::global();
     let plain_chars = plain_batches
         .iter()
@@ -1657,7 +1657,7 @@ fn glossary_does_not_multiply_fixed_corpus_batch_prompts() {
         );
     }
     let glossary_batches =
-        account_for_batch_prompt_overhead(initial, &batch_config, &glossary_config);
+        repack_batches_for_prompt_overhead(initial, &batch_config, &glossary_config);
     let glossary_chars = glossary_batches
         .iter()
         .map(|batch| {
@@ -5203,7 +5203,7 @@ fn benchmark_batch_planning() {
         for _ in 0..3 {
             let batches = initial.clone();
             let start = std::time::Instant::now();
-            let packed = account_for_batch_prompt_overhead(batches, &config, &run_config);
+            let packed = repack_batches_for_prompt_overhead(batches, &config, &run_config);
             elapsed += start.elapsed();
             assert_eq!(
                 packed.iter().map(|batch| batch.items.len()).sum::<usize>(),
@@ -5283,7 +5283,7 @@ fn repacking_preserves_limits_estimates_and_item_order() {
                     repair_invalid_items: true,
                 };
                 let parts =
-                    account_for_batch_prompt_overhead(vec![batch.clone()], &batch_config, &config);
+                    repack_batches_for_prompt_overhead(vec![batch.clone()], &batch_config, &config);
                 assert_eq!(
                     parts
                         .iter()

@@ -424,7 +424,7 @@ pub fn build_translation_batches(
     batches
 }
 
-pub fn account_for_batch_prompt_overhead(
+pub fn repack_batches_for_prompt_overhead(
     batches: Vec<TranslationBatch>,
     config: &BatchConfig,
     run_config: &TranslationRunConfig,

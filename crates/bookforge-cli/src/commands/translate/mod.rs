@@ -20,10 +20,11 @@ use bookforge_llm::{
     ContextRunConfig, EntityRunConfig, GlossaryRunConfig, LlmError, LlmProvider, MockMode,
     MockProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderCapabilities,
     ProviderRateController, QaSegmentReview, RateControllerConfig, SegmentTranslation,
-    StyleRunConfig, TelemetryLog, TranslationRunConfig, account_for_batch_prompt_overhead,
-    build_translation_batches, qa_segments_parallel_with_max_output_tokens, run_double_check,
-    telemetry_summary, translate_batches_with_callback, translate_batches_with_control,
-    translate_segments_with_callback, translate_segments_with_control,
+    StyleRunConfig, TelemetryLog, TranslationRunConfig, build_translation_batches,
+    qa_segments_parallel_with_max_output_tokens, repack_batches_for_prompt_overhead,
+    run_double_check, telemetry_summary, translate_batches_with_callback,
+    translate_batches_with_control, translate_segments_with_callback,
+    translate_segments_with_control,
 };
 use bookforge_store::{CreateJob, JobRecord, JobStore, SaveTranslation};
 use clap::Args;
@@ -86,10 +87,8 @@ use orchestration::human_stdout_enabled;
 pub use orchestration::run;
 use reporting::print_summary_rebuild_and_report;
 pub(crate) use reporting::{print_run_summary, rebuild_options_from_snapshot};
-use settings::{
-    apply_plan_recommendations, apply_provider_preset, resolve_settings,
-    retry_amplification_warning,
-};
+pub(crate) use settings::apply_provider_preset;
+use settings::{apply_plan_recommendations, resolve_settings, retry_amplification_warning};
 use snapshot::persist_snapshot;
 
 #[derive(Debug, Clone)]
@@ -675,7 +674,7 @@ where
 {
     let mut batches = build_translation_batches(segments, &settings.batch, settings.profile);
     apply_text_only_retry_guidance(&mut batches, config);
-    let batches = account_for_batch_prompt_overhead(batches, &settings.batch, config);
+    let batches = repack_batches_for_prompt_overhead(batches, &settings.batch, config);
 
     if batches.is_empty() {
         return translate_and_checkpoint(provider, segments, config, checkpoint, control).await;
