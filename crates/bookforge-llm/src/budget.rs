@@ -14,8 +14,8 @@ use bookforge_core::{
 use crate::{
     ContextRegistry, PromptLibrary, Rendered, TranslationRunConfig,
     batch::{
-        BatchMode, account_for_batch_prompt_overhead, build_translation_batches,
-        rendering::render_batch_prompt,
+        BatchMode, build_translation_batches, rendering::render_batch_prompt,
+        repack_batches_for_prompt_overhead,
     },
     scheduler::{TranslationMode, render_context_pairs, render_prompt, select_mode},
 };
@@ -102,7 +102,7 @@ pub fn estimate_rendered_primary_requests(
         // Apply the same prompt-overhead and output/latency-cap repacking that
         // `translate` runs before dispatching batches so request counts and
         // rendered input/output estimates match live execution.
-        let batches = account_for_batch_prompt_overhead(batches, batch_config, config);
+        let batches = repack_batches_for_prompt_overhead(batches, batch_config, config);
         primary_requests = batches.len();
         for batch in &batches {
             let run_tokens = if batch.mode == BatchMode::RunPreserving {

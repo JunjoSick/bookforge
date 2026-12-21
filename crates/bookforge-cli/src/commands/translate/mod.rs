@@ -20,10 +20,11 @@ use bookforge_llm::{
     ContextRunConfig, EntityRunConfig, GlossaryRunConfig, LlmError, LlmProvider, MockMode,
     MockProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderCapabilities,
     ProviderRateController, QaSegmentReview, RateControllerConfig, SegmentTranslation,
-    StyleRunConfig, TelemetryLog, TranslationRunConfig, account_for_batch_prompt_overhead,
-    build_translation_batches, qa_segments_parallel_with_max_output_tokens, run_double_check,
-    telemetry_summary, translate_batches_with_callback, translate_batches_with_control,
-    translate_segments_with_callback, translate_segments_with_control,
+    StyleRunConfig, TelemetryLog, TranslationRunConfig, build_translation_batches,
+    qa_segments_parallel_with_max_output_tokens, repack_batches_for_prompt_overhead,
+    run_double_check, telemetry_summary, translate_batches_with_callback,
+    translate_batches_with_control, translate_segments_with_callback,
+    translate_segments_with_control,
 };
 use bookforge_store::{CreateJob, JobRecord, JobStore, SaveTranslation};
 use clap::Args;
@@ -673,7 +674,7 @@ where
 {
     let mut batches = build_translation_batches(segments, &settings.batch, settings.profile);
     apply_text_only_retry_guidance(&mut batches, config);
-    let batches = account_for_batch_prompt_overhead(batches, &settings.batch, config);
+    let batches = repack_batches_for_prompt_overhead(batches, &settings.batch, config);
 
     if batches.is_empty() {
         return translate_and_checkpoint(provider, segments, config, checkpoint, control).await;

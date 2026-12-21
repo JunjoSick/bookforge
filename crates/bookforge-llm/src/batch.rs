@@ -47,13 +47,13 @@ pub use execution::{
 };
 #[cfg(test)]
 use planning::repack_batch;
-pub use planning::{account_for_batch_prompt_overhead, build_translation_batches, split_batch};
 use planning::{
     adaptive_sizer_mut, batch_prompt_estimate, configured_timeout_seconds,
     expected_batch_output_tokens, increment_batch_item_attempts, normalize_batch_for_current_sizer,
     repartition_pending_batches, set_batch_output_override, split_batch_with_config,
     take_batch_output_override, token_estimate,
 };
+pub use planning::{build_translation_batches, repack_batches_for_prompt_overhead, split_batch};
 pub use rendering::batch_item_validation_error;
 pub use rendering::blocking_source_copy_error;
 pub use rendering::parse_batch_response;
