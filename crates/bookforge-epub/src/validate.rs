@@ -67,6 +67,7 @@ pub fn validate_translated_epub(
         return report;
     }
 
+    let mut links = LinkIndex::default();
     match zip::ZipArchive::new(file) {
         Ok(mut archive) => {
             // Both the archive's declared metadata and every entry read pass
@@ -96,7 +97,9 @@ pub fn validate_translated_epub(
                             // valid either; skipping it would report a
                             // clean archive that reading systems reject.
                             Ok(bytes) => match decode_xml_resource(bytes) {
-                                Ok(content) => validate_xhtml_content(&mut report, &name, &content),
+                                Ok(content) => {
+                                    validate_xhtml_content(&mut report, &mut links, &name, &content)
+                                }
                                 Err(message) => {
                                     report.xml_valid = false;
                                     report.issues.push(EpubValidationIssue {
@@ -169,6 +172,7 @@ pub fn validate_translated_epub(
         }
     }
 
+    links.validate_targets(&mut report);
     report
         .issues
         .extend(validate_block_translations(segments, block_translations));
@@ -176,7 +180,148 @@ pub fn validate_translated_epub(
     report
 }
 
-fn validate_xhtml_content(report: &mut EpubValidationReport, href: &str, content: &str) {
+/// Only XHTML documents participate in fragment checks. Keep the index for
+/// the duration of a validation pass so forward links and backlinks can be
+/// checked without decompressing any resource twice.
+#[derive(Default)]
+struct DocumentLinks {
+    ids: std::collections::BTreeSet<String>,
+    anchors: std::collections::BTreeSet<String>,
+    has_base: bool,
+}
+
+#[derive(Default)]
+struct LinkIndex(std::collections::BTreeMap<String, DocumentLinks>);
+
+impl LinkIndex {
+    fn inspect(&mut self, report: &mut EpubValidationReport, href: &str, content: &str) {
+        use crate::util::{attr_value_unescaped, local_name};
+        use quick_xml::events::Event;
+
+        let document = self.0.entry(href.to_owned()).or_default();
+        let mut reader = quick_xml::Reader::from_str(content);
+        let mut depth = 0usize;
+        let mut navigation = None;
+        while let Ok(event) = reader.read_event() {
+            let start = matches!(event, Event::Start(_));
+            match event {
+                Event::Start(element) | Event::Empty(element) => {
+                    let tag = element.name();
+                    let name = local_name(tag.as_ref().as_bytes());
+                    let value = |key| attr_value_unescaped(&element, key).ok().flatten();
+                    if let Some(id) = value(b"id")
+                        && !document.ids.insert(id.clone())
+                    {
+                        link_error(report, href, "duplicate_id", format!("Duplicate id {id:?}"));
+                    }
+                    if matches!(name, b"a" | b"area")
+                        && let Some(link) = value(b"href")
+                        && link.contains('#')
+                    {
+                        document.anchors.insert(link);
+                    }
+                    // Relative references with an explicit document or XML
+                    // base require URI resolution beyond archive paths.
+                    if name == b"base" || value(b"base").is_some() {
+                        document.has_base = true;
+                    }
+                    if navigation == Some(depth) && name == b"p" {
+                        link_error(
+                            report,
+                            href,
+                            "navigation_paragraph",
+                            "A translated paragraph cannot be a direct child of EPUB navigation"
+                                .into(),
+                        );
+                    }
+                    if start {
+                        depth += 1;
+                        if name == b"nav"
+                            && value(b"type").is_some_and(|kind| {
+                                kind.split_ascii_whitespace()
+                                    .any(|token| matches!(token, "toc" | "landmarks" | "page-list"))
+                            })
+                        {
+                            navigation = Some(depth);
+                        }
+                    }
+                }
+                Event::End(_) => {
+                    if navigation == Some(depth) {
+                        navigation = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+
+    fn validate_targets(&self, report: &mut EpubValidationReport) {
+        use crate::util::{
+            is_xhtml_resource_name, join_epub_path, package_base_dir, percent_decode_epub_path,
+        };
+        for (origin, document) in &self.0 {
+            if document.has_base {
+                continue;
+            }
+            let base = package_base_dir(origin);
+            for link in &document.anchors {
+                let Some((path, fragment)) = link.trim().split_once('#') else {
+                    continue;
+                };
+                let path = path.split('?').next().unwrap_or_default();
+                if path.starts_with('/')
+                    || path.contains(':')
+                    || fragment.is_empty()
+                    || fragment.starts_with("epubcfi(")
+                    || fragment.eq_ignore_ascii_case("top")
+                {
+                    continue;
+                }
+                let target = if path.is_empty() {
+                    origin.clone()
+                } else {
+                    join_epub_path(&base, path)
+                };
+                if !is_xhtml_resource_name(&target) {
+                    continue;
+                }
+                let id = percent_decode_epub_path(fragment);
+                if !self
+                    .0
+                    .get(&target)
+                    .is_some_and(|dest| dest.ids.contains(&id))
+                {
+                    link_error(
+                        report,
+                        origin,
+                        "unresolved_fragment",
+                        format!("No XHTML target for {link:?}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn link_error(report: &mut EpubValidationReport, href: &str, kind: &str, message: String) {
+    report.issues.push(EpubValidationIssue {
+        severity: ValidationSeverity::Error,
+        kind: kind.into(),
+        href: Some(href.into()),
+        block_id: None,
+        message,
+    });
+}
+
+fn validate_xhtml_content(
+    report: &mut EpubValidationReport,
+    links: &mut LinkIndex,
+    href: &str,
+    content: &str,
+) {
     if has_broken_xml(content) {
         report.issues.push(EpubValidationIssue {
             severity: ValidationSeverity::Error,
@@ -186,6 +331,8 @@ fn validate_xhtml_content(report: &mut EpubValidationReport, href: &str, content
             message: format!("Malformed XHTML in {href}"),
         });
         report.xml_valid = false;
+    } else if crate::util::is_xhtml_resource_name(href) {
+        links.inspect(report, href, content);
     }
 }
 
@@ -198,7 +345,7 @@ fn is_validatable_resource_name(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, extension)| {
         matches!(
             extension.to_ascii_lowercase().as_str(),
-            "xhtml" | "html" | "opf" | "ncx" | "xml" | "svg"
+            "xhtml" | "html" | "htm" | "opf" | "ncx" | "xml" | "svg"
         )
     })
 }
@@ -367,6 +514,42 @@ pub fn validate_block_translations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_check_catches_navigation_and_id_errors_without_rejecting_backlinks() {
+        let mut report = EpubValidationReport {
+            xml_valid: true,
+            files_checked: 0,
+            issues: vec![],
+        };
+        let mut links = LinkIndex::default();
+        links.inspect(
+            &mut report,
+            "Text/chapter.xhtml",
+            r##"<html><nav epub:type="toc"><h2>Title</h2><p>Invalid</p><ol/></nav>
+            <a id="a" href="../notes.xhtml#b%20c">note</a><a href="#missing">wrong</a>
+            <br id="a"/><a href="https://example.org/#ext">web</a></html>"##,
+        );
+        links.inspect(
+            &mut report,
+            "notes.xhtml",
+            r##"<html><a id="b c" href="Text/chapter.xhtml#a">back</a></html>"##,
+        );
+        links.validate_targets(&mut report);
+        assert_eq!(
+            report
+                .issues
+                .iter()
+                .map(|issue| issue.kind.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "navigation_paragraph",
+                "duplicate_id",
+                "unresolved_fragment"
+            ]
+        );
+        assert!(report.issues[2].message.contains("#missing"));
+    }
 
     #[test]
     fn validatable_resource_names_match_case_insensitively() {

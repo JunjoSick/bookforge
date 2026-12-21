@@ -304,6 +304,51 @@ impl ContextRegistry {
     /// In strict mode this waits until every prior segment has completed.
     /// In best-effort mode (the default) it returns immediately with
     /// whatever predecessors happen to be done.
+    /// Synchronous non-strict snapshot of completed context pairs for
+    /// estimation and offline planning.
+    pub(crate) fn snapshot_context_for(
+        &self,
+        segment_id: &SegmentId,
+        config: ContextRunConfig,
+    ) -> Vec<CompletedContext> {
+        if !config.enabled() {
+            return Vec::new();
+        }
+        let Some(loc) = self.inner.segment_index.get(segment_id) else {
+            return Vec::new();
+        };
+        let prior: Vec<SegmentId> = match config.scope {
+            ContextScope::Chapter => {
+                let Some(section) = self.inner.section_order.get(&loc.section_id) else {
+                    return Vec::new();
+                };
+                prior_segments_before(section, segment_id, config.window)
+            }
+            ContextScope::Book => {
+                prior_segments_before(&self.inner.book_order, segment_id, config.window)
+            }
+        };
+        if prior.is_empty() {
+            return Vec::new();
+        }
+        let map = self
+            .inner
+            .completed
+            .lock()
+            .expect("context registry mutex poisoned");
+        let succeeded: Vec<CompletedContext> = prior
+            .iter()
+            .filter_map(|id| map.get(id).cloned())
+            .filter(|ctx| {
+                matches!(
+                    ctx.status,
+                    SegmentStatus::Succeeded | SegmentStatus::SkippedCached
+                )
+            })
+            .collect();
+        apply_context_budget(succeeded, config.budget_tokens)
+    }
+
     pub async fn await_context_for(
         &self,
         segment_id: &SegmentId,
@@ -493,7 +538,7 @@ impl SegmentTranslation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TranslationMode {
+pub(crate) enum TranslationMode {
     Plain,
     MarkerSafe,
     RunPreserving,
@@ -680,7 +725,11 @@ where
                 let translation =
                     translate_one(provider, library, segment.clone(), &config, context_pairs).await;
                 if let Some(registry) = config.context_registry.as_deref() {
-                    registry.pre_populate(&segment, &translation);
+                    if let Some(ref translated) = translation {
+                        registry.pre_populate(&segment, translated);
+                    } else {
+                        registry.pre_populate_text(&segment, String::new(), SegmentStatus::Failed);
+                    }
                 }
                 translation
             });
@@ -696,7 +745,10 @@ where
         let Some(result) = tasks.join_next().await else {
             continue;
         };
-        let translation = result.map_err(|err| LlmError::Provider(err.to_string()))?;
+        let Some(translation) = result.map_err(|err| LlmError::Provider(err.to_string()))? else {
+            stop_dispatch = true;
+            continue;
+        };
         if let Some(ref tx) = finalized_tx {
             tx.send(translation.clone())
                 .await
@@ -752,6 +804,20 @@ where
         };
         match request_qa(&provider, library, segment, translation, config).await {
             Ok(review) => reviews.push(review),
+            Err(LlmError::BudgetExceeded(reason)) => {
+                reviews.push(QaSegmentReview {
+                    segment_id: translation.segment_id.clone(),
+                    verdict: "warn".to_string(),
+                    issues: vec![QaIssue {
+                        severity: "medium".to_string(),
+                        kind: "qa_budget_exceeded".to_string(),
+                        message: format!("QA pass stopped: {reason}"),
+                        source_excerpt: None,
+                        translation_excerpt: None,
+                    }],
+                });
+                break;
+            }
             Err(error) => reviews.push(QaSegmentReview {
                 segment_id: translation.segment_id.clone(),
                 verdict: "warn".to_string(),
@@ -805,6 +871,9 @@ where
                 source_checksum: Some(segment.checksum.clone()),
                 runtime_config_revision,
                 provider_max_attempts,
+                batch_id: None,
+                segment_ids: vec![segment.id.0.clone()],
+                phase: Some(crate::AttemptPhase::Qa),
             },
         })
         .await?;
@@ -905,7 +974,7 @@ async fn translate_one<P>(
     segment: Segment,
     config: &TranslationRunConfig,
     context_pairs: Vec<CompletedContext>,
-) -> SegmentTranslation
+) -> Option<SegmentTranslation>
 where
     P: LlmProvider,
 {
@@ -928,28 +997,31 @@ where
         )
         .await
         {
-            Ok(translation) => return translation,
+            Ok(translation) => return Some(translation),
+            // Whole-job budget reached before sending: leave segment untouched
+            // so it stays queued/retry_pending for clean resume.
+            Err(LlmError::BudgetExceeded(_)) => return None,
             // Nothing was sent and no retry can fit: review, don't fail.
             Err(error @ LlmError::RequestTooLarge(_)) => {
-                return needs_review_translation_with_tokens(
+                return Some(needs_review_translation_with_tokens(
                     &segment,
                     attempt_mode,
                     error.to_string(),
                     state.usage.input,
                     state.usage.cached_input,
                     state.usage.output,
-                );
+                ));
             }
             Err(error) if is_validator_error(&error) => state.last_error = Some(error),
             Err(error) => {
-                return failed_translation_with_tokens(
+                return Some(failed_translation_with_tokens(
                     &segment,
                     attempt_mode,
                     error.to_string(),
                     state.usage.input,
                     state.usage.cached_input,
                     state.usage.output,
-                );
+                ));
             }
         }
     }
@@ -958,14 +1030,14 @@ where
         .last_error
         .map(|err| err.to_string())
         .unwrap_or_else(|| "exhausted validation retries".to_string());
-    needs_review_translation_with_tokens(
+    Some(needs_review_translation_with_tokens(
         &segment,
         final_mode,
         error_message,
         state.usage.input,
         state.usage.cached_input,
         state.usage.output,
-    )
+    ))
 }
 
 async fn context_pairs_for_segment(
@@ -989,7 +1061,7 @@ fn estimated_request_prompt_tokens(rendered: &crate::prompt::Rendered) -> usize 
     crate::budget::estimate_rendered_tokens(rendered)
 }
 
-fn select_mode(segment: &Segment) -> TranslationMode {
+pub(crate) fn select_mode(segment: &Segment) -> TranslationMode {
     if segment.source.blocks.len() <= 1 && segment.constraints.preserve_markers.is_empty() {
         TranslationMode::Plain
     } else {
@@ -1080,6 +1152,9 @@ where
             source_checksum: Some(segment.checksum.clone()),
             runtime_config_revision,
             provider_max_attempts,
+            batch_id: None,
+            segment_ids: vec![segment.id.0.clone()],
+            phase: None,
         },
     };
     let response = provider.complete(request).await?;
@@ -1219,7 +1294,7 @@ pub(crate) fn clamped_output_budget(
     )
 }
 
-fn render_prompt(
+pub(crate) fn render_prompt(
     template: &PromptTemplate,
     segment: &Segment,
     config: &TranslationRunConfig,
@@ -2839,7 +2914,8 @@ mod tests {
             &cfg,
             Vec::new(),
         )
-        .await;
+        .await
+        .expect("segment translation");
         assert_eq!(translated.status, SegmentStatus::Succeeded);
         assert_eq!(translated.input_tokens, Some(30));
         assert_eq!(translated.input_cached_tokens, Some(0));
@@ -2866,7 +2942,8 @@ mod tests {
             &cfg,
             Vec::new(),
         )
-        .await;
+        .await
+        .expect("segment translation");
         assert_eq!(translated.status, SegmentStatus::NeedsReview);
         assert_eq!(translated.input_tokens, Some(20));
         assert_eq!(translated.output_tokens, Some(40));

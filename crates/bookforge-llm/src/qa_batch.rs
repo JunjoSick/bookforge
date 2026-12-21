@@ -242,6 +242,22 @@ where
         .await
         {
             Ok(mut chunk_reviews) => reviews.append(&mut chunk_reviews),
+            Err(error) if matches!(error.error, LlmError::BudgetExceeded(_)) => {
+                let message = format!("QA pass stopped: {error}");
+                reviews.extend(
+                    chunk
+                        .iter()
+                        .map(|item| qa_error_review(item, "qa_budget_exceeded", &message)),
+                );
+                for remaining in queue.drain(..) {
+                    reviews.extend(
+                        remaining
+                            .iter()
+                            .map(|item| qa_error_review(item, "qa_budget_exceeded", &message)),
+                    );
+                }
+                break;
+            }
             Err(error) if error.should_split() && chunk.len() > 1 => {
                 let mid = chunk.len() / 2;
                 queue.push_front(chunk[mid..].to_vec());
@@ -352,6 +368,9 @@ where
                 source_checksum: None,
                 runtime_config_revision,
                 provider_max_attempts,
+                batch_id: None,
+                segment_ids: items.iter().map(|item| item.segment.id.0.clone()).collect(),
+                phase: Some(crate::AttemptPhase::Qa),
             },
         })
         .await

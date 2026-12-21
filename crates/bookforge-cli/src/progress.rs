@@ -57,34 +57,74 @@ impl UiMode {
     }
 }
 
+// Keep the event inline as in the original bounded queue. Boxing every
+// progress event for the occasional flush would add a hot-path allocation.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+enum ProgressMessage {
+    Event(ProgressEvent),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+impl ProgressMessage {
+    fn persist(self, writer: &mut JsonlFileWriter) -> Result<Option<ProgressEvent>> {
+        match self {
+            Self::Event(event) => {
+                writer.write_event(&event)?;
+                Ok(Some(event))
+            }
+            Self::Flush(ack) => {
+                writer.flush()?;
+                let _ = ack.send(());
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// A progress sink that sends events over a bounded mpsc channel using
 /// try_send. If the channel is full, events are dropped and counted.
-pub struct ChannelProgressSink {
-    tx: mpsc::Sender<ProgressEvent>,
+struct ChannelProgressSink {
+    tx: mpsc::Sender<ProgressMessage>,
     dropped: Arc<AtomicUsize>,
 }
 
 impl ChannelProgressSink {
-    pub fn new(tx: mpsc::Sender<ProgressEvent>, dropped: Arc<AtomicUsize>) -> Self {
+    fn new(tx: mpsc::Sender<ProgressMessage>, dropped: Arc<AtomicUsize>) -> Self {
         Self { tx, dropped }
     }
 }
 
 impl ProgressSink for ChannelProgressSink {
     fn emit(&self, event: ProgressEvent) {
-        match self.tx.try_send(event) {
+        match self.tx.try_send(ProgressMessage::Event(event)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) | Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
+
+    fn flush(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>> {
+        Box::pin(async {
+            let (ack, done) = tokio::sync::oneshot::channel();
+            // The barrier must wait for capacity and stay ordered with events.
+            self.tx
+                .send(ProgressMessage::Flush(ack))
+                .await
+                .map_err(|_| std::io::Error::other("progress reporter closed before flush"))?;
+            done.await
+                .map_err(|_| std::io::Error::other("progress reporter failed to flush"))
+        })
+    }
 }
 
 /// ProgressReporter spawns a background task that consumes ProgressEvents
 /// and renders a terminal dashboard (progress mode) or writes JSONL lines.
 pub struct ProgressReporter {
-    tx: mpsc::Sender<ProgressEvent>,
+    tx: mpsc::Sender<ProgressMessage>,
     join: JoinHandle<Result<()>>,
     dropped: Arc<AtomicUsize>,
 }
@@ -96,7 +136,7 @@ impl ProgressReporter {
         append: bool,
         cancel: Option<CancellationToken>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<ProgressEvent>(PROGRESS_EVENT_QUEUE_CAPACITY);
+        let (tx, rx) = mpsc::channel::<ProgressMessage>(PROGRESS_EVENT_QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicUsize::new(0));
         let dropped_clone = dropped.clone();
 
@@ -143,7 +183,7 @@ fn take_newly_dropped(dropped: &AtomicUsize, reported: &mut usize) -> Option<usi
 }
 
 async fn render_loop(
-    mut rx: mpsc::Receiver<ProgressEvent>,
+    mut rx: mpsc::Receiver<ProgressMessage>,
     ui_mode: UiMode,
     jsonl_path: Option<PathBuf>,
     append: bool,
@@ -168,8 +208,10 @@ async fn render_loop(
         };
         let mut renderer = Renderer::new(fallback)?;
         let mut reported_drops = 0usize;
-        while let Some(event) = rx.recv().await {
-            file_writer.write_event(&event)?;
+        while let Some(message) = rx.recv().await {
+            let Some(event) = message.persist(&mut file_writer)? else {
+                continue;
+            };
             renderer.handle_event(&event)?;
         }
         flush_final_dropped_events(
@@ -195,8 +237,8 @@ async fn render_loop(
     loop {
         tokio::select! {
             maybe_event = rx.recv() => {
-                let Some(event) = maybe_event else { break };
-                file_writer.write_event(&event)?;
+                let Some(message) = maybe_event else { break };
+                let Some(event) = message.persist(&mut file_writer)? else { continue };
                 renderer.handle_event(&event)?;
             }
             _ = drop_tick.tick() => {
@@ -251,7 +293,7 @@ fn flush_final_dropped_events(
 /// as they arrive. Restores the terminal on every exit path.
 #[cfg(feature = "tui")]
 async fn run_tui_attached(
-    mut rx: mpsc::Receiver<ProgressEvent>,
+    mut rx: mpsc::Receiver<ProgressMessage>,
     mut file_writer: JsonlFileWriter,
     dropped: Arc<AtomicUsize>,
     cancel: Option<CancellationToken>,
@@ -281,7 +323,7 @@ async fn run_tui_attached(
 #[cfg(feature = "tui")]
 async fn drive_attached_tui(
     app: &mut crate::tui::TuiApp,
-    rx: &mut mpsc::Receiver<ProgressEvent>,
+    rx: &mut mpsc::Receiver<ProgressMessage>,
     file_writer: &mut JsonlFileWriter,
     dropped: &AtomicUsize,
     cancel: Option<&CancellationToken>,
@@ -297,8 +339,8 @@ async fn drive_attached_tui(
         tokio::select! {
             maybe_event = rx.recv() => {
                 match maybe_event {
-                    Some(event) => {
-                        file_writer.write_event(&event)?;
+                    Some(message) => {
+                        let Some(event) = message.persist(file_writer)? else { continue };
                         app.fold(&event);
                     }
                     None => {
@@ -911,11 +953,32 @@ mod tests {
     /// With --progress-jsonl set, events are written to file regardless of
     /// quiet mode (no progress bars, no stdout).
     #[tokio::test]
+    async fn flush_makes_queued_events_readable_before_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.jsonl");
+        let reporter =
+            ProgressReporter::spawn_with_options(UiMode::Quiet, Some(path.clone()), false, None);
+        let sink = reporter.sink();
+        for index in 1..=2 {
+            sink.emit(ProgressEvent::StageStarted {
+                stage: format!("batch-{index}"),
+                timestamp_ms: index,
+            });
+            sink.flush().await.unwrap();
+            let log = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(log.lines().count(), index as usize);
+            assert!(log.contains(&format!("batch-{index}")));
+        }
+        drop(sink);
+        reporter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn progress_jsonl_writes_file_in_quiet_mode() {
         let path =
             std::env::temp_dir().join(format!("bookforge-test-quiet-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let (tx, rx) = mpsc::channel::<ProgressEvent>(16);
+        let (tx, rx) = mpsc::channel::<ProgressMessage>(16);
 
         // Spawn reporter in quiet mode with JSONL file
         let reporter_task = render_loop(
@@ -928,16 +991,16 @@ mod tests {
         );
         let handle = tokio::spawn(reporter_task);
 
-        tx.send(ProgressEvent::StageStarted {
+        tx.send(ProgressMessage::Event(ProgressEvent::StageStarted {
             stage: "test".to_string(),
             timestamp_ms: 0,
-        })
+        }))
         .await
         .unwrap();
-        tx.send(ProgressEvent::StageFinished {
+        tx.send(ProgressMessage::Event(ProgressEvent::StageFinished {
             stage: "test".to_string(),
             timestamp_ms: 0,
-        })
+        }))
         .await
         .unwrap();
         drop(tx);
@@ -994,7 +1057,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("bookforge-test-json-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let (tx, rx) = mpsc::channel::<ProgressEvent>(16);
+        let (tx, rx) = mpsc::channel::<ProgressMessage>(16);
 
         let reporter_task = render_loop(
             rx,
@@ -1006,10 +1069,10 @@ mod tests {
         );
         let handle = tokio::spawn(reporter_task);
 
-        tx.send(ProgressEvent::StageStarted {
+        tx.send(ProgressMessage::Event(ProgressEvent::StageStarted {
             stage: "json_test".to_string(),
             timestamp_ms: 0,
-        })
+        }))
         .await
         .unwrap();
         drop(tx);
@@ -1028,7 +1091,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        let (tx, rx) = mpsc::channel::<ProgressEvent>(16);
+        let (tx, rx) = mpsc::channel::<ProgressMessage>(16);
 
         let reporter_task = render_loop(
             rx,
@@ -1040,11 +1103,11 @@ mod tests {
         );
         let handle = tokio::spawn(reporter_task);
 
-        tx.send(ProgressEvent::Warning {
+        tx.send(ProgressMessage::Event(ProgressEvent::Warning {
             kind: "test".to_string(),
             message: "testing".to_string(),
             timestamp_ms: 0,
-        })
+        }))
         .await
         .unwrap();
         drop(tx);
@@ -1067,7 +1130,7 @@ mod tests {
         std::fs::write(&blocker, b"a plain file").expect("blocker writes");
         let bad_path = blocker.join("events.jsonl");
 
-        let (tx, rx) = mpsc::channel::<ProgressEvent>(16);
+        let (tx, rx) = mpsc::channel::<ProgressMessage>(16);
         let handle = tokio::spawn(render_loop(
             rx,
             UiMode::Quiet,
@@ -1077,10 +1140,10 @@ mod tests {
             None,
         ));
 
-        tx.send(ProgressEvent::StageStarted {
+        tx.send(ProgressMessage::Event(ProgressEvent::StageStarted {
             stage: "boom".to_string(),
             timestamp_ms: 0,
-        })
+        }))
         .await
         .unwrap();
         drop(tx);

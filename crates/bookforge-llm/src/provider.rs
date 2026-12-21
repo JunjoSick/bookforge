@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
@@ -34,6 +39,11 @@ pub enum LlmError {
     /// provider request was sent; splitting the request can resolve it.
     #[error("request exceeds configured budget: {0}")]
     RequestTooLarge(String),
+
+    /// Whole-job request, token, or spend budget ceiling was reached before
+    /// sending a new request. Non-retryable and non-splittable.
+    #[error("job budget exceeded: {0}")]
+    BudgetExceeded(String),
 
     #[error("provider error: {0}")]
     Provider(String),
@@ -89,6 +99,124 @@ pub enum ResponseFormat {
     Json,
 }
 
+/// Pipeline phase of an actual provider wire attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptPhase {
+    Primary,
+    Fallback,
+    Repair,
+    Qa,
+    DoubleCheck,
+}
+
+/// Terminal outcome of an actual provider wire attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireAttemptOutcome {
+    Success,
+    Failure,
+    Partial,
+    Cancelled,
+    Unknown,
+}
+
+/// Non-secret metadata recorded right before a wire send begins.
+#[derive(Debug, Clone)]
+pub struct WireAttemptStart {
+    pub provider: String,
+    pub model: String,
+    pub phase: Option<AttemptPhase>,
+    pub batch_id: Option<String>,
+    pub segment_ids: Vec<String>,
+    pub attempt_in_call: usize,
+    pub retry_reason: Option<String>,
+    pub estimated_input_tokens: u64,
+    pub max_output_tokens: Option<u32>,
+}
+
+/// Non-secret metadata recorded once an actual wire send completes, fails, or
+/// is cancelled. Never contains API keys, prompt text, or model prose.
+#[derive(Debug, Clone)]
+pub struct WireAttemptFinish {
+    pub outcome: WireAttemptOutcome,
+    pub http_status: Option<u16>,
+    pub finish_reason: Option<FinishReason>,
+    pub retry_reason: Option<String>,
+    pub latency_ms: u64,
+    pub error_summary: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub input_cached_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+/// Observer invoked once per actual provider wire send (including retries,
+/// batch splits, repairs, fallback, QA, and double-check). Returning
+/// `Err(LlmError::BudgetExceeded(..))` from `begin_attempt` prevents the send.
+pub trait WireAttemptObserver: Send + Sync + 'static {
+    fn begin_attempt<'a>(
+        &'a self,
+        start: WireAttemptStart,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
+
+    fn finish_attempt(&self, attempt_uid: &str, finish: WireAttemptFinish);
+}
+
+struct WireAttemptGuard {
+    observer: Option<Arc<dyn WireAttemptObserver>>,
+    attempt_uid: Option<String>,
+    started: Instant,
+}
+
+impl WireAttemptGuard {
+    async fn begin(
+        observer: &Option<Arc<dyn WireAttemptObserver>>,
+        start: WireAttemptStart,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        let Some(obs) = observer.as_ref() else {
+            return Ok(Self {
+                observer: None,
+                attempt_uid: None,
+                started,
+            });
+        };
+        let uid = obs.begin_attempt(start).await?;
+        Ok(Self {
+            observer: Some(Arc::clone(obs)),
+            attempt_uid: Some(uid),
+            started,
+        })
+    }
+
+    fn finish(mut self, finish: WireAttemptFinish) {
+        if let (Some(observer), Some(uid)) = (self.observer.take(), self.attempt_uid.take()) {
+            observer.finish_attempt(&uid, finish);
+        }
+    }
+}
+
+impl Drop for WireAttemptGuard {
+    fn drop(&mut self) {
+        if let (Some(observer), Some(uid)) = (self.observer.take(), self.attempt_uid.take()) {
+            observer.finish_attempt(
+                &uid,
+                WireAttemptFinish {
+                    outcome: WireAttemptOutcome::Cancelled,
+                    http_status: None,
+                    finish_reason: None,
+                    retry_reason: Some("cancelled_or_dropped".to_string()),
+                    latency_ms: self.started.elapsed().as_millis() as u64,
+                    error_summary: Some("request cancelled while in flight".to_string()),
+                    input_tokens: None,
+                    input_cached_tokens: None,
+                    output_tokens: None,
+                },
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestMetadata {
     pub segment_id: Option<String>,
@@ -105,6 +233,16 @@ pub struct RequestMetadata {
     /// Provider-internal attempt limit frozen for this complete call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_max_attempts: Option<usize>,
+    /// Optional batch identifier for multi-segment or repair/review calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    /// Real segment IDs served by this request (1 for single-segment calls,
+    /// N for batch/repair/QA/double-check calls).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segment_ids: Vec<String>,
+    /// Explicit pipeline phase when known by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<AttemptPhase>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,10 +330,21 @@ pub enum MockMode {
     WrongSegmentId,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MockProvider {
     mode: MockMode,
     target_language: String,
+    attempt_observer: Option<Arc<dyn WireAttemptObserver>>,
+    cancel_token: CancellationToken,
+}
+
+impl std::fmt::Debug for MockProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockProvider")
+            .field("mode", &self.mode)
+            .field("target_language", &self.target_language)
+            .finish()
+    }
 }
 
 impl MockProvider {
@@ -203,31 +352,141 @@ impl MockProvider {
         Self {
             mode,
             target_language: target_language.into(),
+            attempt_observer: None,
+            cancel_token: CancellationToken::new(),
         }
+    }
+
+    pub fn with_attempt_observer(mut self, observer: Arc<dyn WireAttemptObserver>) -> Self {
+        self.attempt_observer = Some(observer);
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel_token: CancellationToken) -> Self {
+        self.cancel_token = cancel_token;
+        self
+    }
+}
+
+fn resolved_segment_ids(metadata: &RequestMetadata) -> Vec<String> {
+    if !metadata.segment_ids.is_empty() {
+        return metadata.segment_ids.clone();
+    }
+    match metadata.segment_id.as_deref() {
+        Some(id) if !id.starts_with("batch_") => vec![id.to_owned()],
+        _ => Vec::new(),
+    }
+}
+
+fn resolved_attempt_phase(metadata: &RequestMetadata) -> Option<AttemptPhase> {
+    if metadata.phase.is_some() {
+        return metadata.phase;
+    }
+    match metadata.prompt_template.as_deref() {
+        Some("qa_batch" | "qa_segment") => Some(AttemptPhase::Qa),
+        Some("double_check_batch" | "correct_batch") => Some(AttemptPhase::DoubleCheck),
+        Some("batch_repair") => Some(AttemptPhase::Repair),
+        _ => None,
     }
 }
 
 impl LlmProvider for MockProvider {
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
+        if self.cancel_token.is_cancelled() {
+            return Err(LlmError::Provider("interrupted by user".to_string()));
+        }
         let started = Instant::now();
         let template = request
             .metadata
             .prompt_template
             .as_deref()
             .unwrap_or("translate_segment");
-        if let Some(delay_ms) = mock_delay_ms(template) {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        let estimated_input_tokens =
+            estimate_tokens(&request.system).saturating_add(estimate_tokens(&request.user));
+        let guard = WireAttemptGuard::begin(
+            &self.attempt_observer,
+            WireAttemptStart {
+                provider: request
+                    .metadata
+                    .provider
+                    .clone()
+                    .unwrap_or_else(|| "mock".to_string()),
+                model: request
+                    .metadata
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| format!("mock-{:?}", self.mode).to_ascii_lowercase()),
+                phase: resolved_attempt_phase(&request.metadata),
+                batch_id: request.metadata.batch_id.clone(),
+                segment_ids: resolved_segment_ids(&request.metadata),
+                attempt_in_call: 1,
+                retry_reason: None,
+                estimated_input_tokens,
+                max_output_tokens: request.max_output_tokens,
+            },
+        )
+        .await?;
+
+        if let Some(delay_ms) = mock_delay_ms(template)
+            && cancelable(
+                &self.cancel_token,
+                tokio::time::sleep(Duration::from_millis(delay_ms)),
+            )
+            .await
+            .is_err()
+        {
+            guard.finish(WireAttemptFinish {
+                outcome: WireAttemptOutcome::Cancelled,
+                http_status: None,
+                finish_reason: None,
+                retry_reason: Some("cancelled".to_string()),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error_summary: Some("cancelled while mock request in flight".to_string()),
+                input_tokens: None,
+                input_cached_tokens: None,
+                output_tokens: None,
+            });
+            return Err(LlmError::Provider("interrupted by user".to_string()));
         }
-        await_mock_release_gate().await;
+        if cancelable(&self.cancel_token, await_mock_release_gate())
+            .await
+            .is_err()
+        {
+            guard.finish(WireAttemptFinish {
+                outcome: WireAttemptOutcome::Cancelled,
+                http_status: None,
+                finish_reason: None,
+                retry_reason: Some("cancelled".to_string()),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error_summary: Some("cancelled while mock request in flight".to_string()),
+                input_tokens: None,
+                input_cached_tokens: None,
+                output_tokens: None,
+            });
+            return Err(LlmError::Provider("interrupted by user".to_string()));
+        }
 
         if self.mode == MockMode::MalformedJson {
+            let input_tokens = Some(estimate_tokens(&request.user));
+            let latency_ms = started.elapsed().as_millis() as u64;
+            guard.finish(WireAttemptFinish {
+                outcome: WireAttemptOutcome::Success,
+                http_status: None,
+                finish_reason: Some(FinishReason::Stop),
+                retry_reason: None,
+                latency_ms,
+                error_summary: None,
+                input_tokens,
+                input_cached_tokens: Some(0),
+                output_tokens: None,
+            });
             return Ok(CompletionResponse {
                 content: "{not valid json".to_string(),
-                input_tokens: Some(estimate_tokens(&request.user)),
+                input_tokens,
                 input_cached_tokens: Some(0),
                 output_tokens: None,
                 finish_reason: FinishReason::Stop,
-                provider_latency_ms: started.elapsed().as_millis() as u64,
+                provider_latency_ms: latency_ms,
                 raw: json!({"provider": "mock", "mode": "malformed_json"}),
             });
         }
@@ -449,12 +708,27 @@ impl LlmProvider for MockProvider {
             }
         };
 
-        Ok(CompletionResponse {
-            input_tokens: Some(estimate_tokens(&request.user)),
+        let input_tokens = Some(estimate_tokens(&request.user));
+        let output_tokens = Some(estimate_tokens(&content));
+        let latency_ms = started.elapsed().as_millis() as u64;
+        guard.finish(WireAttemptFinish {
+            outcome: WireAttemptOutcome::Success,
+            http_status: None,
+            finish_reason: Some(FinishReason::Stop),
+            retry_reason: None,
+            latency_ms,
+            error_summary: None,
+            input_tokens,
             input_cached_tokens: Some(0),
-            output_tokens: Some(estimate_tokens(&content)),
+            output_tokens,
+        });
+
+        Ok(CompletionResponse {
+            input_tokens,
+            input_cached_tokens: Some(0),
+            output_tokens,
             finish_reason: FinishReason::Stop,
-            provider_latency_ms: started.elapsed().as_millis() as u64,
+            provider_latency_ms: latency_ms,
             raw: json!({
                 "provider": "mock",
                 "mode": format!("{:?}", self.mode),
@@ -825,7 +1099,6 @@ impl OpenAiCompatibleConfig {
     }
 }
 
-#[derive(Debug)]
 pub struct OpenAiCompatibleProvider {
     config: OpenAiCompatibleConfig,
     client: reqwest::Client,
@@ -839,7 +1112,18 @@ pub struct OpenAiCompatibleProvider {
     thinking_warning_emitted: AtomicBool,
     collapsed_budget_warning_emitted: AtomicBool,
     timeout_extension_emitted: AtomicBool,
+    attempt_observer: Option<Arc<dyn WireAttemptObserver>>,
     pub cancel_token: CancellationToken,
+}
+
+impl std::fmt::Debug for OpenAiCompatibleProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCompatibleProvider")
+            .field("config", &self.config)
+            .field("client_timeout_seconds", &self.client_timeout_seconds)
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
+            .finish()
+    }
 }
 
 impl Clone for OpenAiCompatibleProvider {
@@ -862,6 +1146,7 @@ impl Clone for OpenAiCompatibleProvider {
             timeout_extension_emitted: AtomicBool::new(
                 self.timeout_extension_emitted.load(Ordering::Relaxed),
             ),
+            attempt_observer: self.attempt_observer.clone(),
             cancel_token: self.cancel_token.clone(),
         }
     }
@@ -904,8 +1189,14 @@ impl OpenAiCompatibleProvider {
             thinking_warning_emitted: AtomicBool::new(false),
             collapsed_budget_warning_emitted: AtomicBool::new(false),
             timeout_extension_emitted: AtomicBool::new(false),
+            attempt_observer: None,
             cancel_token,
         })
+    }
+
+    pub fn with_attempt_observer(mut self, observer: Arc<dyn WireAttemptObserver>) -> Self {
+        self.attempt_observer = Some(observer);
+        self
     }
 
     pub fn model(&self) -> &str {
@@ -1017,6 +1308,9 @@ fn reasoning_control_for_config(config: &OpenAiCompatibleConfig) -> ReasoningCon
 
 impl LlmProvider for OpenAiCompatibleProvider {
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
+        if self.cancel_token.is_cancelled() {
+            return Err(LlmError::Provider("interrupted by user".to_string()));
+        }
         let mut body = self.request_body(&request);
         let api_key = match std::env::var(&self.config.api_key_env) {
             Ok(value) => Some(value),
@@ -1070,13 +1364,51 @@ impl LlmProvider for OpenAiCompatibleProvider {
             );
         }
         let body_len = serde_json::to_string(&body).map(|s| s.len()).unwrap_or(0);
+        let estimated_input_tokens =
+            estimate_tokens(&request.system).saturating_add(estimate_tokens(&request.user));
+        let wire_provider = request
+            .metadata
+            .provider
+            .clone()
+            .unwrap_or_else(|| "openai-compatible".to_string());
+        let wire_model = request
+            .metadata
+            .model
+            .clone()
+            .unwrap_or_else(|| self.config.model.clone());
+        let wire_phase = resolved_attempt_phase(&request.metadata);
+        let wire_batch_id = request.metadata.batch_id.clone();
+        let wire_segment_ids = resolved_segment_ids(&request.metadata);
         let max_backoff = Duration::from_secs(self.config.max_backoff_seconds);
         let policy = self.config.retry_after_policy;
-        let mut raw = None;
         let mut last_error = None;
         let mut tried_response_format_fallback = false;
         let mut attempt = 0usize;
+        let mut wire_attempt_index = 0usize;
+        let mut next_retry_reason: Option<String> = None;
         while attempt < max_attempts {
+            if self.cancel_token.is_cancelled() {
+                return Err(LlmError::Provider("interrupted by user".to_string()));
+            }
+            wire_attempt_index += 1;
+            let attempt_started = Instant::now();
+            let retry_reason_for_start = next_retry_reason.take();
+            let guard = WireAttemptGuard::begin(
+                &self.attempt_observer,
+                WireAttemptStart {
+                    provider: wire_provider.clone(),
+                    model: wire_model.clone(),
+                    phase: wire_phase,
+                    batch_id: wire_batch_id.clone(),
+                    segment_ids: wire_segment_ids.clone(),
+                    attempt_in_call: wire_attempt_index,
+                    retry_reason: retry_reason_for_start.clone(),
+                    estimated_input_tokens,
+                    max_output_tokens: request.max_output_tokens,
+                },
+            )
+            .await?;
+
             // RequestBuilder::timeout overrides the client default for this
             // request only, and covers the whole cycle including the response
             // body — so slow-trickling bodies are bounded by it too.
@@ -1104,6 +1436,22 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     } else {
                         "other"
                     };
+                    let outcome = if error.is_connect() {
+                        WireAttemptOutcome::Failure
+                    } else {
+                        WireAttemptOutcome::Unknown
+                    };
+                    guard.finish(WireAttemptFinish {
+                        outcome,
+                        http_status: None,
+                        finish_reason: None,
+                        retry_reason: retry_reason_for_start,
+                        latency_ms: attempt_started.elapsed().as_millis() as u64,
+                        error_summary: Some(format!("http transport {kind}")),
+                        input_tokens: None,
+                        input_cached_tokens: None,
+                        output_tokens: None,
+                    });
                     warn!(
                         "provider: attempt {}/{} [{kind}] body={body_len}bytes: {error}",
                         attempt + 1,
@@ -1119,6 +1467,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     if attempt >= attempt_limit {
                         return Err(last_error.expect("set above"));
                     }
+                    next_retry_reason = Some(format!("transport_{kind}"));
                     apply_retry_delay(
                         &self.cancel_token,
                         policy,
@@ -1131,10 +1480,23 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     continue;
                 }
                 Err(_) => {
+                    guard.finish(WireAttemptFinish {
+                        outcome: WireAttemptOutcome::Cancelled,
+                        http_status: None,
+                        finish_reason: None,
+                        retry_reason: retry_reason_for_start
+                            .or_else(|| Some("cancelled".to_string())),
+                        latency_ms: attempt_started.elapsed().as_millis() as u64,
+                        error_summary: Some("cancelled while request in flight".to_string()),
+                        input_tokens: None,
+                        input_cached_tokens: None,
+                        output_tokens: None,
+                    });
                     return Err(LlmError::Provider("interrupted by user".to_string()));
                 }
             };
             let status = response.status();
+            let status_code = status.as_u16();
 
             if status.is_success() {
                 let response_bytes = match cancelable(
@@ -1145,6 +1507,17 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 {
                     Ok(Ok(b)) => b,
                     Ok(Err(LlmError::Http(error))) => {
+                        guard.finish(WireAttemptFinish {
+                            outcome: WireAttemptOutcome::Unknown,
+                            http_status: Some(status_code),
+                            finish_reason: None,
+                            retry_reason: retry_reason_for_start,
+                            latency_ms: attempt_started.elapsed().as_millis() as u64,
+                            error_summary: Some(format!("http {status_code} body read error")),
+                            input_tokens: None,
+                            input_cached_tokens: None,
+                            output_tokens: None,
+                        });
                         warn!(
                             "provider: attempt {}/{} body read failed (status={status:#}): {error}",
                             attempt + 1,
@@ -1160,6 +1533,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         if attempt >= attempt_limit {
                             return Err(last_error.expect("set above"));
                         }
+                        next_retry_reason = Some("body_read_error".to_string());
                         apply_retry_delay(
                             &self.cancel_token,
                             policy,
@@ -1171,17 +1545,125 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         .await?;
                         continue;
                     }
-                    Ok(Err(error)) => return Err(error),
+                    Ok(Err(error)) => {
+                        guard.finish(WireAttemptFinish {
+                            outcome: WireAttemptOutcome::Failure,
+                            http_status: Some(status_code),
+                            finish_reason: None,
+                            retry_reason: retry_reason_for_start,
+                            latency_ms: attempt_started.elapsed().as_millis() as u64,
+                            error_summary: Some(format!(
+                                "http {status_code} response body rejected"
+                            )),
+                            input_tokens: None,
+                            input_cached_tokens: None,
+                            output_tokens: None,
+                        });
+                        return Err(error);
+                    }
                     Err(_) => {
+                        guard.finish(WireAttemptFinish {
+                            outcome: WireAttemptOutcome::Cancelled,
+                            http_status: Some(status_code),
+                            finish_reason: None,
+                            retry_reason: retry_reason_for_start
+                                .or_else(|| Some("cancelled".to_string())),
+                            latency_ms: attempt_started.elapsed().as_millis() as u64,
+                            error_summary: Some(format!(
+                                "cancelled while reading http {status_code} body"
+                            )),
+                            input_tokens: None,
+                            input_cached_tokens: None,
+                            output_tokens: None,
+                        });
                         return Err(LlmError::Provider("interrupted by user".to_string()));
                     }
                 };
                 match serde_json::from_slice::<Value>(&response_bytes) {
-                    Ok(value) => {
-                        raw = Some(value);
-                        break;
+                    Ok(raw) => {
+                        let finish_reason = raw
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(Value::as_str)
+                            .map(parse_finish_reason)
+                            .unwrap_or(FinishReason::Unknown);
+                        let input_tokens =
+                            raw.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
+                        let input_cached_tokens = cached_input_tokens(&raw);
+                        let output_tokens = billable_output_tokens(&raw);
+                        let attempt_latency_ms = attempt_started.elapsed().as_millis() as u64;
+
+                        // A reasoning model can spend its entire output budget before emitting
+                        // any text. Keep that a length-finished response, with its usage, so
+                        // callers treat it as truncation and can raise the budget, instead of
+                        // a generic failure that is retried unchanged and never recorded.
+                        let content = match raw.pointer("/choices/0/message/content") {
+                            Some(Value::String(content)) => content.clone(),
+                            None | Some(Value::Null) if finish_reason == FinishReason::Length => {
+                                String::new()
+                            }
+                            _ => {
+                                guard.finish(WireAttemptFinish {
+                                    outcome: WireAttemptOutcome::Failure,
+                                    http_status: Some(status_code),
+                                    finish_reason: Some(finish_reason),
+                                    retry_reason: retry_reason_for_start,
+                                    latency_ms: attempt_latency_ms,
+                                    error_summary: Some(format!(
+                                        "http {status_code} empty_content ({finish_reason:?})"
+                                    )),
+                                    input_tokens,
+                                    input_cached_tokens,
+                                    output_tokens,
+                                });
+                                return Err(LlmError::InvalidResponse(empty_content_diagnosis(
+                                    &raw,
+                                    finish_reason,
+                                )));
+                            }
+                        };
+
+                        guard.finish(WireAttemptFinish {
+                            outcome: WireAttemptOutcome::Success,
+                            http_status: Some(status_code),
+                            finish_reason: Some(finish_reason),
+                            retry_reason: retry_reason_for_start,
+                            latency_ms: attempt_latency_ms,
+                            error_summary: None,
+                            input_tokens,
+                            input_cached_tokens,
+                            output_tokens,
+                        });
+
+                        // Detect reasoning models from their first response so subsequent
+                        // requests can use a higher max_output_tokens budget.
+                        if response_has_reasoning(&raw) {
+                            self.reasoning_detected.store(true, Ordering::Relaxed);
+                        }
+
+                        return Ok(CompletionResponse {
+                            content,
+                            input_tokens,
+                            input_cached_tokens,
+                            output_tokens,
+                            finish_reason,
+                            provider_latency_ms: started.elapsed().as_millis() as u64,
+                            raw,
+                        });
                     }
                     Err(error) => {
+                        guard.finish(WireAttemptFinish {
+                            outcome: WireAttemptOutcome::Failure,
+                            http_status: Some(status_code),
+                            finish_reason: None,
+                            retry_reason: retry_reason_for_start,
+                            latency_ms: attempt_started.elapsed().as_millis() as u64,
+                            error_summary: Some(format!(
+                                "http {status_code} invalid json response"
+                            )),
+                            input_tokens: None,
+                            input_cached_tokens: None,
+                            output_tokens: None,
+                        });
                         let preview = String::from_utf8_lossy(if response_bytes.len() > 500 {
                             &response_bytes[..500]
                         } else {
@@ -1198,6 +1680,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                                 "JSON parse failed after {max_attempts} attempts: {error}"
                             )));
                         }
+                        next_retry_reason = Some("invalid_json".to_string());
                         apply_retry_delay(
                             &self.cancel_token,
                             policy,
@@ -1212,17 +1695,34 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 }
             }
 
-            let status_code = status.as_u16();
             let retry_after = parse_retry_after(response.headers());
             let response_bytes =
                 match cancelable(&self.cancel_token, read_provider_response_body(response)).await {
                     Ok(Ok(b)) => b,
                     Ok(Err(LlmError::Http(error))) => {
+                        guard.finish(WireAttemptFinish {
+                            outcome: if status_code == 504 {
+                                WireAttemptOutcome::Unknown
+                            } else {
+                                WireAttemptOutcome::Failure
+                            },
+                            http_status: Some(status_code),
+                            finish_reason: None,
+                            retry_reason: retry_reason_for_start,
+                            latency_ms: attempt_started.elapsed().as_millis() as u64,
+                            error_summary: Some(format!(
+                                "http {status_code} error body read failed"
+                            )),
+                            input_tokens: None,
+                            input_cached_tokens: None,
+                            output_tokens: None,
+                        });
                         last_error = Some(LlmError::Http(error));
                         attempt += 1;
                         if attempt >= max_attempts {
                             return Err(last_error.expect("set above"));
                         }
+                        next_retry_reason = Some(format!("http_{status_code}"));
                         apply_retry_delay(
                             &self.cancel_token,
                             policy,
@@ -1234,8 +1734,35 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         .await?;
                         continue;
                     }
-                    Ok(Err(error)) => return Err(error),
+                    Ok(Err(error)) => {
+                        guard.finish(WireAttemptFinish {
+                            outcome: WireAttemptOutcome::Failure,
+                            http_status: Some(status_code),
+                            finish_reason: None,
+                            retry_reason: retry_reason_for_start,
+                            latency_ms: attempt_started.elapsed().as_millis() as u64,
+                            error_summary: Some(format!("http {status_code} error body rejected")),
+                            input_tokens: None,
+                            input_cached_tokens: None,
+                            output_tokens: None,
+                        });
+                        return Err(error);
+                    }
                     Err(_) => {
+                        guard.finish(WireAttemptFinish {
+                            outcome: WireAttemptOutcome::Cancelled,
+                            http_status: Some(status_code),
+                            finish_reason: None,
+                            retry_reason: retry_reason_for_start
+                                .or_else(|| Some("cancelled".to_string())),
+                            latency_ms: attempt_started.elapsed().as_millis() as u64,
+                            error_summary: Some(format!(
+                                "cancelled while reading http {status_code} error body"
+                            )),
+                            input_tokens: None,
+                            input_cached_tokens: None,
+                            output_tokens: None,
+                        });
                         return Err(LlmError::Provider("interrupted by user".to_string()));
                     }
                 };
@@ -1249,13 +1776,45 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 && use_response_format
                 && !tried_response_format_fallback
             {
+                guard.finish(WireAttemptFinish {
+                    outcome: WireAttemptOutcome::Failure,
+                    http_status: Some(status_code),
+                    finish_reason: None,
+                    retry_reason: retry_reason_for_start,
+                    latency_ms: attempt_started.elapsed().as_millis() as u64,
+                    error_summary: Some("http 400 response_format unsupported".to_string()),
+                    input_tokens: None,
+                    input_cached_tokens: None,
+                    output_tokens: None,
+                });
                 warn!("provider: response_format unsupported (400), retrying without it");
                 self.response_format_supported
                     .store(false, Ordering::Relaxed);
                 body.as_object_mut().map(|o| o.remove("response_format"));
                 tried_response_format_fallback = true;
+                next_retry_reason = Some("response_format_fallback".to_string());
                 continue; // Does not increment attempt
             }
+
+            guard.finish(WireAttemptFinish {
+                outcome: if status_code == 504 {
+                    WireAttemptOutcome::Unknown
+                } else {
+                    WireAttemptOutcome::Failure
+                },
+                http_status: Some(status_code),
+                finish_reason: None,
+                retry_reason: retry_reason_for_start,
+                latency_ms: attempt_started.elapsed().as_millis() as u64,
+                error_summary: Some(if status_code == 429 {
+                    "http 429 rate_limited".to_string()
+                } else {
+                    format!("http {status_code}")
+                }),
+                input_tokens: None,
+                input_cached_tokens: None,
+                output_tokens: None,
+            });
 
             last_error = Some(LlmError::HttpStatus {
                 status: status_code,
@@ -1270,6 +1829,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 return Err(last_error.expect("set above"));
             }
 
+            next_retry_reason = Some(if status_code == 429 {
+                "rate_limit_429".to_string()
+            } else {
+                format!("http_{status_code}")
+            });
             apply_retry_delay(
                 &self.cancel_token,
                 policy,
@@ -1280,50 +1844,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
             )
             .await?;
         }
-        let raw = raw.ok_or_else(|| {
-            last_error.unwrap_or_else(|| {
-                LlmError::Provider("OpenAI-compatible request did not run".to_string())
-            })
-        })?;
-
-        let finish_reason = raw
-            .pointer("/choices/0/finish_reason")
-            .and_then(Value::as_str)
-            .map(parse_finish_reason)
-            .unwrap_or(FinishReason::Unknown);
-        // A reasoning model can spend its entire output budget before emitting
-        // any text. Keep that a length-finished response, with its usage, so
-        // callers treat it as truncation and can raise the budget, instead of
-        // a generic failure that is retried unchanged and never recorded.
-        let content = match raw.pointer("/choices/0/message/content") {
-            Some(Value::String(content)) => content.clone(),
-            None | Some(Value::Null) if finish_reason == FinishReason::Length => String::new(),
-            _ => {
-                return Err(LlmError::InvalidResponse(empty_content_diagnosis(
-                    &raw,
-                    finish_reason,
-                )));
-            }
-        };
-        let input_tokens = raw.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
-        let input_cached_tokens = cached_input_tokens(&raw);
-        let output_tokens = billable_output_tokens(&raw);
-
-        // Detect reasoning models from their first response so subsequent
-        // requests can use a higher max_output_tokens budget.
-        if response_has_reasoning(&raw) {
-            self.reasoning_detected.store(true, Ordering::Relaxed);
-        }
-
-        Ok(CompletionResponse {
-            content,
-            input_tokens,
-            input_cached_tokens,
-            output_tokens,
-            finish_reason,
-            provider_latency_ms: started.elapsed().as_millis() as u64,
-            raw,
-        })
+        Err(last_error.unwrap_or_else(|| {
+            LlmError::Provider("OpenAI-compatible request did not run".to_string())
+        }))
     }
 
     fn is_reasoning(&self) -> bool {
@@ -2797,5 +3320,185 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn openai_provider_observer_records_response_format_fallback_and_cancellation() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct RecordingObserver {
+            starts: Mutex<Vec<WireAttemptStart>>,
+            finishes: Mutex<Vec<(String, WireAttemptFinish)>>,
+        }
+
+        impl WireAttemptObserver for RecordingObserver {
+            fn begin_attempt<'a>(
+                &'a self,
+                start: WireAttemptStart,
+            ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+                let mut starts = self.starts.lock().unwrap();
+                let uid = format!("att_{}", starts.len() + 1);
+                starts.push(start);
+                Box::pin(async move { Ok(uid) })
+            }
+
+            fn finish_attempt(&self, attempt_uid: &str, finish: WireAttemptFinish) {
+                self.finishes
+                    .lock()
+                    .unwrap()
+                    .push((attempt_uid.to_string(), finish));
+            }
+        }
+
+        // Part 1: 400 response_format fallback followed by 200 OK records BOTH sends.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let response = if idx == 0 {
+                    let body = r#"{"error":{"message":"response_format unsupported"}}"#;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = r#"{"choices":[{"message":{"content":"{\"ok\":true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":11}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let observer = Arc::new(RecordingObserver::default());
+        let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key_env: "OLLAMA_API_KEY".to_string(),
+            model: "test-model".to_string(),
+            timeout_seconds: 10,
+            provider_max_attempts: 2,
+            thinking_disabled: false,
+            retry_after_policy: RetryAfterPolicy::Fixed,
+            max_backoff_seconds: 1,
+            max_idle_per_host: 2,
+            json_mode: bookforge_core::JsonMode::Auto,
+        })
+        .unwrap()
+        .with_attempt_observer(observer.clone());
+
+        let resp = provider
+            .complete(CompletionRequest {
+                system: "sys".to_string(),
+                user: "usr".to_string(),
+                response_format: ResponseFormat::Json,
+                temperature: 0.2,
+                max_output_tokens: Some(64),
+                metadata: RequestMetadata {
+                    provider: Some("openai-compatible".to_string()),
+                    model: Some("test-model".to_string()),
+                    segment_ids: vec!["seg_1".to_string(), "seg_2".to_string()],
+                    phase: Some(AttemptPhase::Primary),
+                    ..RequestMetadata::default()
+                },
+            })
+            .await
+            .expect("fallback retry should succeed");
+        assert_eq!(resp.input_tokens, Some(42));
+        assert_eq!(resp.output_tokens, Some(11));
+        server_handle.abort();
+
+        {
+            let starts = observer.starts.lock().unwrap();
+            let finishes = observer.finishes.lock().unwrap();
+            assert_eq!(
+                starts.len(),
+                2,
+                "400 fallback + 200 retry must record 2 sends"
+            );
+            assert_eq!(finishes.len(), 2);
+            assert_eq!(starts[0].retry_reason, None);
+            assert_eq!(
+                starts[1].retry_reason.as_deref(),
+                Some("response_format_fallback")
+            );
+            assert_eq!(finishes[0].1.outcome, WireAttemptOutcome::Failure);
+            assert_eq!(finishes[0].1.http_status, Some(400));
+            assert_eq!(finishes[1].1.outcome, WireAttemptOutcome::Success);
+            assert_eq!(finishes[1].1.http_status, Some(200));
+            assert_eq!(finishes[1].1.input_tokens, Some(42));
+            assert_eq!(finishes[1].1.output_tokens, Some(11));
+        }
+
+        // Part 2: Mid-flight cancellation records `Cancelled` with no tokens.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let slow_server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = slow_listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = accepted_tx.send(());
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let cancel_token = CancellationToken::new();
+        let cancel_observer = Arc::new(RecordingObserver::default());
+        let cancel_provider = OpenAiCompatibleProvider::new_with_cancel(
+            OpenAiCompatibleConfig {
+                base_url: format!("http://{slow_addr}/v1"),
+                api_key_env: "OLLAMA_API_KEY".to_string(),
+                model: "test-model".to_string(),
+                timeout_seconds: 10,
+                provider_max_attempts: 1,
+                thinking_disabled: false,
+                retry_after_policy: RetryAfterPolicy::Fixed,
+                max_backoff_seconds: 1,
+                max_idle_per_host: 2,
+                json_mode: bookforge_core::JsonMode::PromptOnly,
+            },
+            cancel_token.clone(),
+        )
+        .unwrap()
+        .with_attempt_observer(cancel_observer.clone());
+
+        let token_clone = cancel_token.clone();
+        tokio::spawn(async move {
+            let _ = accepted_rx.await;
+            token_clone.cancel();
+        });
+
+        let err = cancel_provider
+            .complete(CompletionRequest {
+                system: "sys".to_string(),
+                user: "usr".to_string(),
+                response_format: ResponseFormat::Json,
+                temperature: 0.2,
+                max_output_tokens: Some(64),
+                metadata: RequestMetadata::default(),
+            })
+            .await
+            .expect_err("cancelled call must fail");
+        assert!(err.to_string().contains("interrupted"));
+        slow_server.abort();
+
+        let finishes = cancel_observer.finishes.lock().unwrap();
+        assert_eq!(finishes.len(), 1);
+        assert_eq!(finishes[0].1.outcome, WireAttemptOutcome::Cancelled);
+        assert_eq!(finishes[0].1.input_tokens, None);
+        assert_eq!(finishes[0].1.output_tokens, None);
     }
 }

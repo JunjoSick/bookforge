@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::workflow::{self, JobAction};
 
 /// Shared SERVE-4 guard: reject job ids that cannot legitimately name a store
 /// record or run directory before anything derives a filesystem path from
@@ -17,6 +18,7 @@ pub(super) fn routes() -> Router<AppState> {
             get(job_reconfigure).post(update_job_reconfigure),
         )
         .route("/api/jobs/{id}/events", get(job_events))
+        .route("/api/jobs/{id}/epub", get(download_job_epub))
         .route("/api/jobs/{id}/review", get(job_review))
         .route(
             "/api/jobs/{id}/segments/{segment_id}/translation",
@@ -134,18 +136,11 @@ async fn update_job_reconfigure(
         let Some(job) = store.get_job(&id)? else {
             anyhow::bail!("no such job");
         };
-        if !matches!(job.status.as_str(), "running" | "paused" | "stopped") {
-            anyhow::bail!(
-                "job '{}' is {}; runtime settings are editable only while running, paused, or stopped",
-                id,
-                job.status
-            );
-        }
+        workflow::ensure_transition(&id, &job.job_status(), JobAction::RuntimeReconfigure)?;
         if store.load_job_config_snapshot(&id)?.is_none() {
             anyhow::bail!("job '{}' has no resumable run snapshot", id);
         }
-        let (_path, written) =
-            super::reconfigure::write_merged_overrides_for_job(&id, incoming)?;
+        let (_path, written) = super::reconfigure::write_merged_overrides_for_job(&id, incoming)?;
         let mut view = runtime_settings_view(&store_path, &id, lease_stale_after)?
             .ok_or_else(|| anyhow::anyhow!("job disappeared after reconfiguration"))?;
         view.revision = written.revision;
@@ -239,6 +234,18 @@ struct ManualCorrectionRequest {
     blocks: Vec<super::correct::CorrectionBlock>,
 }
 
+#[derive(Debug, Serialize)]
+struct ManualCorrectionResponse {
+    #[serde(flatten)]
+    outcome: super::correct::CorrectionOutcome,
+    output_path: Option<String>,
+    output_exists: bool,
+    output_is_draft: bool,
+    download_url: Option<String>,
+    download_filename: Option<String>,
+    output_sha256: Option<String>,
+}
+
 async fn save_manual_translation(
     AxumPath((id, segment_id)): AxumPath<(String, String)>,
     State(state): State<AppState>,
@@ -265,14 +272,25 @@ async fn save_manual_translation(
     let evict_job_id = id.clone();
     let outcome = {
         let _guard = lock.lock().await;
-        tokio::task::spawn_blocking(move || -> Result<_> {
+        tokio::task::spawn_blocking(move || -> Result<ManualCorrectionResponse> {
             let store = JobStore::open(store_path)?;
-            super::correct::correct_job_segment(
+            let outcome = super::correct::correct_job_segment(
                 &store,
                 &id,
                 &segment_id,
                 super::correct::CorrectionPayload::Blocks(request.blocks),
-            )
+            )?;
+            let job = store.get_job(&id)?;
+            let export = job.as_ref().map(|j| export_info_for_job(j, true));
+            Ok(ManualCorrectionResponse {
+                outcome,
+                output_path: job.map(|j| j.output_path.display().to_string()),
+                output_exists: export.as_ref().is_some_and(|e| e.exists),
+                output_is_draft: export.as_ref().is_some_and(|e| e.is_draft),
+                download_url: export.as_ref().and_then(|e| e.download_url.clone()),
+                download_filename: export.as_ref().map(|e| e.download_filename.clone()),
+                output_sha256: export.and_then(|e| e.sha256),
+            })
         })
         .await?
     };
@@ -344,14 +362,27 @@ async fn retry_segment_with_guidance(
         return Ok(response);
     }
     let store_path = state.store_path.clone();
-    let outcome = tokio::task::spawn_blocking(move || -> Result<()> {
+    let outcome = tokio::task::spawn_blocking(move || -> Result<(usize, usize, String)> {
         let store = JobStore::open(store_path)?;
+        let Some(job) = store.get_job(&id)? else {
+            anyhow::bail!("job '{id}' was not found");
+        };
+        workflow::ensure_transition(&id, &job.job_status(), JobAction::QueueRetry)?;
+        workflow::preflight_saved_job_readonly(&store, &id)?;
         store.request_segment_retry(&id, &segment_id, request.guidance.as_deref())?;
-        Ok(())
+        let summary = store.summary(&id)?.unwrap_or_default();
+        let unresolved = summary.failed + summary.needs_review + summary.retry_pending;
+        Ok((summary.retry_pending, unresolved, summary.status))
     })
     .await?;
     match outcome {
-        Ok(()) => Ok(Json(json!({ "retry_pending": true })).into_response()),
+        Ok((queued_count, unresolved, job_status)) => Ok(Json(json!({
+            "retry_pending": true,
+            "queued_count": queued_count,
+            "unresolved": unresolved,
+            "job_status": job_status,
+        }))
+        .into_response()),
         Err(err) => Ok(bad_request(&err.to_string())),
     }
 }
@@ -374,8 +405,8 @@ async fn job_validate(
     }
 
     let store_path = state.store_path.clone();
-    let outcome = tokio::task::spawn_blocking(
-        move || -> Result<Option<super::validate::ValidationReport>> {
+    let outcome =
+        tokio::task::spawn_blocking(move || -> Result<Option<ValidationEndpointPayload>> {
             let store = JobStore::open(store_path)?;
             let Some(job) = store.get_job(&id)? else {
                 return Ok(None);
@@ -386,15 +417,22 @@ async fn job_validate(
                     job.output_path.display()
                 );
             }
-            Ok(Some(
-                super::validate::validate_path(&job.output_path, false).report,
-            ))
-        },
-    )
-    .await?;
+            let report = super::validate::validate_path(&job.output_path, false).report;
+            let export = export_info_for_job(&job, true);
+            Ok(Some(ValidationEndpointPayload {
+                report,
+                output_path: job.output_path.display().to_string(),
+                output_sha256: export.sha256,
+                output_is_draft: export.is_draft,
+                download_url: export.download_url,
+                download_filename: export.download_filename,
+                validated_at_ms: now_ms(),
+            }))
+        })
+        .await?;
 
     match outcome {
-        Ok(Some(report)) => Ok(Json(report).into_response()),
+        Ok(Some(payload)) => Ok(Json(payload).into_response()),
         Ok(None) => Ok((
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no such job" })),
@@ -402,6 +440,175 @@ async fn job_validate(
             .into_response()),
         Err(err) => Ok(bad_request(&err.to_string())),
     }
+}
+
+#[derive(Debug, Serialize)]
+struct ValidationEndpointPayload {
+    #[serde(flatten)]
+    report: super::validate::ValidationReport,
+    output_path: String,
+    output_sha256: Option<String>,
+    output_is_draft: bool,
+    download_url: Option<String>,
+    download_filename: String,
+    validated_at_ms: u64,
+}
+
+async fn download_job_epub(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_invalid_job_id(&id) {
+        return Ok(response);
+    }
+    let store_path = state.store_path.clone();
+    let job_id = id.clone();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<Option<(String, Vec<u8>)>> {
+        let store = JobStore::open(store_path)?;
+        let Some(job) = store.get_job(&job_id)? else {
+            return Ok(None);
+        };
+        let meta = match std::fs::symlink_metadata(&job.output_path) {
+            Ok(meta) => meta,
+            Err(_) => return Ok(None),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            anyhow::bail!("translated EPUB path is not a regular file");
+        }
+        let bytes = std::fs::read(&job.output_path)?;
+        let filename = readable_export_filename(&job);
+        Ok(Some((filename, bytes)))
+    })
+    .await?;
+
+    match outcome {
+        Ok(Some((filename, bytes))) => {
+            let disposition = format!("attachment; filename=\"{filename}\"");
+            let mut response = (
+                StatusCode::OK,
+                [
+                    (
+                        axum::http::header::CONTENT_TYPE,
+                        "application/epub+zip".to_string(),
+                    ),
+                    (axum::http::header::CONTENT_DISPOSITION, disposition),
+                    (
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        "nosniff".to_string(),
+                    ),
+                    (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
+                ],
+                bytes,
+            )
+                .into_response();
+            response.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/epub+zip"),
+            );
+            Ok(response)
+        }
+        Ok(None) => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("translated EPUB for job '{id}' is not available") })),
+        )
+            .into_response()),
+        Err(err) => Ok(bad_request(&err.to_string())),
+    }
+}
+
+struct ExportFileInfo {
+    exists: bool,
+    is_draft: bool,
+    download_url: Option<String>,
+    download_filename: String,
+    sha256: Option<String>,
+}
+
+fn export_info_for_job(job: &JobRecord, include_sha256: bool) -> ExportFileInfo {
+    let download_filename = readable_export_filename(job);
+    let is_draft = job.status != "succeeded";
+    let (exists, sha256) = match std::fs::symlink_metadata(&job.output_path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => (
+            true,
+            if include_sha256 {
+                file_sha256_hex(&job.output_path).ok()
+            } else {
+                None
+            },
+        ),
+        _ => (false, None),
+    };
+    let download_url = exists.then(|| format!("/api/jobs/{}/epub", job.id));
+    ExportFileInfo {
+        exists,
+        is_draft,
+        download_url,
+        download_filename,
+        sha256,
+    }
+}
+
+pub(super) fn readable_export_filename(job: &JobRecord) -> String {
+    let raw_stem = job
+        .input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("book");
+    // Strip the `<epoch_ms>-<seq>-` prefix generated by dashboard uploads so
+    // downloaded books carry a readable name instead of raw timestamps.
+    let cleaned_stem = strip_upload_timestamp_prefix(raw_stem);
+    let safe_stem = sanitize_component(if cleaned_stem.is_empty() {
+        "book"
+    } else {
+        cleaned_stem
+    });
+    let safe_lang = sanitize_component(&job.target_lang);
+    let suffix = if job.status == "succeeded" {
+        ""
+    } else {
+        ".draft"
+    };
+    format!("{safe_stem}.{safe_lang}{suffix}.epub")
+}
+
+fn strip_upload_timestamp_prefix(stem: &str) -> &str {
+    let Some((first, rest)) = stem.split_once('-') else {
+        return stem;
+    };
+    if first.len() >= 10 && first.chars().all(|c| c.is_ascii_digit()) {
+        if let Some((second, tail)) = rest.split_once('-')
+            && !second.is_empty()
+            && second.chars().all(|c| c.is_ascii_digit())
+            && !tail.is_empty()
+        {
+            return tail;
+        }
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    stem
+}
+
+fn file_sha256_hex(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    Ok(hex)
 }
 
 async fn retry_job(
@@ -416,19 +623,39 @@ async fn retry_job(
         return Ok(response);
     }
     let store_path = state.store_path.clone();
-    let retried = tokio::task::spawn_blocking(move || {
-        let store = JobStore::open(store_path)?;
-        store.retry_segments(&id, RetryScope::All)
-    })
-    .await?;
-    match retried {
-        Ok(retried) => Ok(Json(json!({ "retried": retried })).into_response()),
-        Err(bookforge_store::StoreError::NotFound(_)) => Ok((
+    let outcome =
+        tokio::task::spawn_blocking(move || -> Result<Option<(usize, usize, usize, String)>> {
+            let store = JobStore::open(store_path)?;
+            let Some(job) = store.get_job(&id)? else {
+                return Ok(None);
+            };
+            workflow::ensure_transition(&id, &job.job_status(), JobAction::QueueRetry)?;
+            workflow::preflight_saved_job_readonly(&store, &id)?;
+            let retried = store.retry_segments(&id, RetryScope::All)?;
+            let summary = store.summary(&id)?.unwrap_or_default();
+            let unresolved = summary.failed + summary.needs_review + summary.retry_pending;
+            Ok(Some((
+                retried,
+                unresolved,
+                summary.retry_pending,
+                summary.status,
+            )))
+        })
+        .await?;
+    match outcome {
+        Ok(Some((retried, unresolved, retry_pending, job_status))) => Ok(Json(json!({
+            "retried": retried,
+            "unresolved": unresolved,
+            "retry_pending": retry_pending,
+            "job_status": job_status,
+        }))
+        .into_response()),
+        Ok(None) => Ok((
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no such job" })),
         )
             .into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(bad_request(&error.to_string())),
     }
 }
 
@@ -468,9 +695,13 @@ async fn resume_job(
             crate::control::runtime_lease_state(&lookup, lease_stale_after),
             crate::control::RuntimeLeaseState::Fresh(_)
         );
-        let resumable = !store.resumable_segment_ids(&lookup)?.is_empty()
-            || (job_status_has_unfinished_pipeline_work(&job.status) && snapshot.is_some());
-        let force = !live && job.status == "paused";
+        let job_status = job.job_status();
+        let resumable = workflow::can_resume_without_live_worker(
+            &job_status,
+            !store.resumable_segment_ids(&lookup)?.is_empty(),
+            snapshot.is_some(),
+        );
+        let force = workflow::requires_forced_resume_when_not_live(&job_status, live);
         Ok(Some(ResumeJobAction {
             job_id: job.id,
             live,
@@ -672,10 +903,6 @@ fn missing_resume_key(provider: &str, api_key_env: Option<&str>) -> Response {
         .into_response()
 }
 
-fn job_status_has_unfinished_pipeline_work(status: &str) -> bool {
-    matches!(status, "running" | "paused" | "stopped")
-}
-
 async fn stop_job(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
@@ -700,9 +927,9 @@ async fn control_job(
     let lease_stale_after = state.runtime_lease_stale_after;
     let outcome = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
         let store = JobStore::open(store_path)?;
-        if store.get_job(&id)?.is_none() {
+        let Some(job) = store.get_job(&id)? else {
             return Ok(None);
-        }
+        };
         if !matches!(
             crate::control::runtime_lease_state(&id, lease_stale_after),
             crate::control::RuntimeLeaseState::Fresh(_)
@@ -712,6 +939,7 @@ async fn control_job(
                 command.as_str()
             );
         }
+        workflow::ensure_transition(&id, &job.job_status(), JobAction::ControlSignal)?;
         let path = crate::control::request_job_control(&id, command)?;
         Ok(Some(path.display().to_string()))
     })
@@ -796,6 +1024,11 @@ struct JobListItem {
     model: String,
     target_lang: String,
     input_path: String,
+    output_path: String,
+    output_exists: bool,
+    output_is_draft: bool,
+    download_url: Option<String>,
+    download_filename: String,
     total_segments: usize,
     done: usize,
     succeeded: usize,
@@ -811,6 +1044,7 @@ struct JobListItem {
 impl JobListItem {
     fn new(job: &JobRecord, summary: &JobSummary) -> Self {
         let done = summary.succeeded + summary.cached + summary.needs_review + summary.failed;
+        let export = export_info_for_job(job, false);
         Self {
             id: job.id.clone(),
             status: summary.status.clone(),
@@ -818,6 +1052,11 @@ impl JobListItem {
             model: job.model.clone(),
             target_lang: job.target_lang.clone(),
             input_path: job.input_path.display().to_string(),
+            output_path: job.output_path.display().to_string(),
+            output_exists: export.exists,
+            output_is_draft: export.is_draft,
+            download_url: export.download_url,
+            download_filename: export.download_filename,
             total_segments: summary.total_segments,
             done,
             succeeded: summary.succeeded,
@@ -837,6 +1076,11 @@ struct JobDetail {
     id: String,
     input_path: String,
     output_path: String,
+    output_exists: bool,
+    output_is_draft: bool,
+    download_url: Option<String>,
+    download_filename: Option<String>,
+    output_sha256: Option<String>,
     provider: String,
     model: String,
     source_lang: Option<String>,
@@ -980,9 +1224,10 @@ fn runtime_settings_view(
     // Translation is only one part of the resumable pipeline. A stopped,
     // paused, or orphaned-running job may have no pending segments while QA,
     // double-check, rebuild, validation, or reporting still remains.
+    let job_status = job.job_status();
     let resumable_work = !store.resumable_segment_ids(id)?.is_empty()
-        || job_status_has_unfinished_pipeline_work(&job.status);
-    let editable = job_status_has_unfinished_pipeline_work(&job.status) && resumable_work;
+        || workflow::job_status_has_unfinished_pipeline_work(&job_status);
+    let editable = workflow::job_status_has_unfinished_pipeline_work(&job_status) && resumable_work;
     let application_state = if !live {
         "resume_required"
     } else if revision > applied_revision {
@@ -1046,10 +1291,16 @@ impl JobDetail {
             .map(|j| j.output_path.display().to_string())
             .or_else(|| state.output_path.clone())
             .unwrap_or_default();
+        let export = job.as_ref().map(|j| export_info_for_job(j, true));
         Self {
             id,
             input_path,
             output_path,
+            output_exists: export.as_ref().is_some_and(|e| e.exists),
+            output_is_draft: export.as_ref().is_some_and(|e| e.is_draft),
+            download_url: export.as_ref().and_then(|e| e.download_url.clone()),
+            download_filename: export.as_ref().map(|e| e.download_filename.clone()),
+            output_sha256: export.and_then(|e| e.sha256),
             provider,
             model,
             source_lang: job.as_ref().and_then(|j| j.source_lang.clone()),

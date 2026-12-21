@@ -1,5 +1,52 @@
 # Changelog
 
+## [Unreleased]
+
+### Compatibility & Storage Notes
+
+- **SQLite migrations 13–14:** Adds `pending_publications` for crash-safe export
+  publication recovery and expands `translation_attempts` plus
+  `translation_attempt_segments` for per-wire-send request accounting.
+- **Job & cache isolation:** New jobs record build identity and refuse unsafe
+  cross-version rebuilds until compatibility is verified (`resume --check`).
+  `CacheIdentity` v3 includes hashed primary/fallback endpoints so switching
+  servers never silently reuses translations from a different endpoint.
+
+### Current Priorities (Now / Next / Later)
+
+- **Now:** Durable crash recovery, wire-attempt accounting, whole-job budgets,
+  aligned CLI/browser estimates, dashboard export/review reliability, EPUB
+  fidelity & language metadata, and responsive/keyboard browser access.
+- **Next:** Hosted Windows/macOS/MSRV 1.89 verification, fresh RustSec audit,
+  and supervised real-book editorial evaluation on two reference books.
+- **Later:** Further workflow-policy consolidation across CLI/serve entry points
+  and post-ledger query/scheduler tuning guided by real measurements.
+
+### Highlights since v3.0.0
+
+- **Durability & path safety:** Preflight reserves outputs, sidecars, and event
+  logs before registration, prevents source/snapshot overwrites, serializes
+  concurrent manual edits, and adds a 3-phase durable publication journal with
+  idempotent crash recovery.
+- **Accounting & whole-job budgets:** Every wire send (including retries, 429s,
+  fallbacks, timeouts, cancellations, QA, and double-check) is recorded once in
+  the attempt ledger without double-counting batches or charging cache hits.
+  Added persistent `--max-job-requests`, `--max-job-tokens`, and
+  `--max-job-cost-usd` ceilings enforced across concurrency and resume.
+- **Estimates & dashboard workflow:** CLI `estimate` and `/api/estimate` quote
+  rendered prompts with profile, context, glossary/style/entity, and review
+  settings, preserve unknown pricing as unavailable, cancel superseded browser
+  quotes, add authenticated `GET /api/jobs/{id}/epub` downloads, handle fast
+  exit-3 launches cleanly, preserve review drafts across flagging/navigation,
+  invalidate validation by output SHA-256 digest, and offer direct browser
+  retry/resume controls.
+- **EPUB fidelity & CI/maintenance:** Bilingual modes avoid duplicate IDs,
+  broken fragment links, and invalid nav paragraphs; significant spaces, inline
+  code, and `translate="no"` are preserved; Chinese variants map to
+  `zh-Hans`/`zh-Hant`; `bookforge --version` and the dashboard display the live
+  package version and git revision; `scripts/verify.sh` checks every shell
+  script individually and runs Python, Node, Rust, and browser tests.
+
 ## v3.0.0 - 2026-10-23
 
 The first release since v2.6.1. It ships the 2026-08 deep-audit remediation

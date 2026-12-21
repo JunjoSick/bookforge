@@ -17,7 +17,12 @@ pub struct StopArgs {
 
 pub async fn pause(args: PauseArgs) -> Result<()> {
     let store = JobStore::open_default()?;
-    ensure_job_exists(&store, &args.job_id)?;
+    let job = ensure_job_exists(&store, &args.job_id)?;
+    super::workflow::ensure_transition(
+        &args.job_id,
+        &job.job_status(),
+        super::workflow::JobAction::ControlSignal,
+    )?;
     let path = crate::control::request_job_control(&args.job_id, ControlCommand::Pause)?;
     println!("pause requested for {} ({})", args.job_id, path.display());
     Ok(())
@@ -25,7 +30,12 @@ pub async fn pause(args: PauseArgs) -> Result<()> {
 
 pub async fn stop(args: StopArgs) -> Result<()> {
     let store = JobStore::open_default()?;
-    ensure_job_exists(&store, &args.job_id)?;
+    let job = ensure_job_exists(&store, &args.job_id)?;
+    super::workflow::ensure_transition(
+        &args.job_id,
+        &job.job_status(),
+        super::workflow::JobAction::ControlSignal,
+    )?;
     let path = crate::control::request_job_control(&args.job_id, ControlCommand::Stop)?;
     println!("stop requested for {} ({})", args.job_id, path.display());
     Ok(())

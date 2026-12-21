@@ -17,6 +17,7 @@ use quick_xml::{
     Reader, Writer,
     events::{BytesEnd, BytesText, Event},
 };
+use serde::{Deserialize, Serialize};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
@@ -27,8 +28,8 @@ use crate::{
     util::{
         MAX_MARKER_DEPTH, attr_value_unescaped, commit_staged_output, create_sibling_work_file,
         deterministic_zip_time, is_xhtml_resource_name, join_epub_path, local_name, marker_id,
-        never_translate_element, normalize_translation_entities, package_base_dir,
-        resolve_general_ref, validate_xml,
+        normalize_translation_entities, opaque_subtree, package_base_dir, resolve_general_ref,
+        validate_xml,
     },
     xml_text::read_text_chunk,
 };
@@ -71,6 +72,42 @@ impl RebuildOptions {
     }
 }
 
+/// One block whose supplied translation could not be applied to the XHTML DOM
+/// and fell back to the original source content to protect inline structure.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RebuildBlockOutcome {
+    pub block_id: String,
+    pub section_id: String,
+    pub href: String,
+    pub reason: String,
+}
+
+/// Per-section accounting of how each extracted block was handled during EPUB
+/// rebuild: applied, skipped (inline fallback), excluded (e.g. page furniture),
+/// or left untranslated because no translation was available.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SectionRebuildCoverage {
+    pub section_id: String,
+    pub href: String,
+    pub applied_blocks: usize,
+    pub skipped_blocks: usize,
+    pub excluded_blocks: usize,
+    pub untranslated_blocks: usize,
+}
+
+/// Structured block-level rebuild accounting returned by
+/// [`rebuild_epub_with_report`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RebuildCoverageReport {
+    pub total_blocks: usize,
+    pub applied_blocks: usize,
+    pub skipped_blocks: usize,
+    pub excluded_blocks: usize,
+    pub untranslated_blocks: usize,
+    pub sections: Vec<SectionRebuildCoverage>,
+    pub skipped_details: Vec<RebuildBlockOutcome>,
+}
+
 pub fn rebuild_epub(book: &Book, translations: &[BlockTranslation], output: &Path) -> Result<()> {
     rebuild_epub_with_options(book, translations, output, &RebuildOptions::default())
 }
@@ -81,10 +118,19 @@ pub fn rebuild_epub_with_options(
     output: &Path,
     options: &RebuildOptions,
 ) -> Result<()> {
+    rebuild_epub_with_report(book, translations, output, options).map(|_| ())
+}
+
+pub fn rebuild_epub_with_report(
+    book: &Book,
+    translations: &[BlockTranslation],
+    output: &Path,
+    options: &RebuildOptions,
+) -> Result<RebuildCoverageReport> {
     let (staged, staged_file) = create_sibling_work_file(output, "tmp")?;
     let result = write_rebuilt_epub(book, translations, staged_file, options);
-    let skipped = match result {
-        Ok(skipped) => skipped,
+    let coverage = match result {
+        Ok(coverage) => coverage,
         Err(error) => {
             let _ = fs::remove_file(&staged);
             return Err(error);
@@ -95,14 +141,15 @@ pub fn rebuild_epub_with_options(
         return Err(error);
     }
 
-    if skipped > 0 {
+    if coverage.skipped_blocks > 0 {
         tracing::warn!(
-            skipped_blocks = skipped,
-            "rebuild left {skipped} block(s) untranslated to preserve inline structure"
+            skipped_blocks = coverage.skipped_blocks,
+            "rebuild left {} block(s) untranslated to preserve inline structure",
+            coverage.skipped_blocks
         );
     }
 
-    Ok(())
+    Ok(coverage)
 }
 
 fn write_rebuilt_epub(
@@ -110,7 +157,7 @@ fn write_rebuilt_epub(
     translations: &[BlockTranslation],
     output_file: File,
     options: &RebuildOptions,
-) -> Result<usize> {
+) -> Result<RebuildCoverageReport> {
     let source_path = book.source_path.as_deref().ok_or_else(|| {
         BookforgeError::InvalidInput("book IR does not include a source EPUB path".to_string())
     })?;
@@ -145,7 +192,7 @@ fn write_rebuilt_epub(
     let mut writer = ZipWriter::new(output_file);
     write_mimetype_first(&mut archive, &mut writer, &mut read_budget)?;
 
-    let mut total_skipped = 0usize;
+    let mut skipped_by_block: HashMap<String, String> = HashMap::new();
     for index in 0..archive.len() {
         // A raw (metadata-only) handle answers cheap questions — name,
         // directory-ness, declared compression — before any bytes move.
@@ -195,7 +242,9 @@ fn write_rebuilt_epub(
                 BookforgeError::InvalidInput(format!("XHTML resource '{name}' is not UTF-8: {err}"))
             })?;
             let outcome = patch_xhtml_blocks_with_options(&xhtml, file_patches, options)?;
-            total_skipped += outcome.skipped_blocks;
+            for (block_id, reason) in outcome.skipped_block_reasons {
+                skipped_by_block.insert(block_id, reason);
+            }
             let xhtml = if name == book.id.0 {
                 patch_opf_for_rebuild(
                     &outcome.xhtml,
@@ -280,7 +329,65 @@ fn write_rebuilt_epub(
 
     writer.finish()?;
 
-    Ok(total_skipped)
+    let href_by_section: HashMap<&str, &str> = book
+        .sections
+        .iter()
+        .map(|section| (section.id.0.as_str(), section.href.as_str()))
+        .collect();
+    let mut section_order: Vec<String> = Vec::new();
+    let mut section_map: HashMap<String, SectionRebuildCoverage> = HashMap::new();
+    let mut skipped_details: Vec<RebuildBlockOutcome> = Vec::new();
+    let mut applied_blocks = 0usize;
+    let mut skipped_blocks = 0usize;
+    let mut excluded_blocks = 0usize;
+    let mut untranslated_blocks = 0usize;
+
+    for block in &book.blocks {
+        let sec_id = block.section_id.0.as_str();
+        let href = href_by_section.get(sec_id).copied().unwrap_or("");
+        let entry = section_map.entry(sec_id.to_string()).or_insert_with(|| {
+            section_order.push(sec_id.to_string());
+            SectionRebuildCoverage {
+                section_id: sec_id.to_string(),
+                href: href.to_string(),
+                ..SectionRebuildCoverage::default()
+            }
+        });
+        if matches!(block.kind, bookforge_core::ir::BlockKind::PageFurniture) {
+            excluded_blocks += 1;
+            entry.excluded_blocks += 1;
+        } else if !translations_by_block.contains_key(&block.id) {
+            untranslated_blocks += 1;
+            entry.untranslated_blocks += 1;
+        } else if let Some(reason) = skipped_by_block.get(&block.id.0) {
+            skipped_blocks += 1;
+            entry.skipped_blocks += 1;
+            skipped_details.push(RebuildBlockOutcome {
+                block_id: block.id.0.clone(),
+                section_id: sec_id.to_string(),
+                href: href.to_string(),
+                reason: reason.clone(),
+            });
+        } else {
+            applied_blocks += 1;
+            entry.applied_blocks += 1;
+        }
+    }
+
+    let sections = section_order
+        .into_iter()
+        .filter_map(|id| section_map.remove(&id))
+        .collect();
+
+    Ok(RebuildCoverageReport {
+        total_blocks: book.blocks.len(),
+        applied_blocks,
+        skipped_blocks,
+        excluded_blocks,
+        untranslated_blocks,
+        sections,
+        skipped_details,
+    })
 }
 
 /// Bounded decompression of one entry to bytes (UTF-8 not required:
@@ -585,15 +692,19 @@ fn patch_opf_for_rebuild(
 
 /// Replace-mode language patch rewrites only the PRIMARY `dc:language`;
 /// secondary language tags are metadata about the book's contents and must
-/// survive translation into another language (audit EPUB-5).
+/// survive translation into another language (audit EPUB-5). For RTL target
+/// languages, it also updates `<spine page-progression-direction="rtl">` (and
+/// switches an explicit `"rtl"` spine back to `"ltr"` for LTR targets).
 fn patch_opf_language(opf: &str, target_language: &str) -> Result<String> {
     let language_tag = epub_language_tag(target_language);
+    let target_rtl = is_rtl_language_tag(&language_tag);
     let mut reader = Reader::from_str(opf);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::new());
     let mut in_language = false;
     let mut wrote_language = false;
     let mut found_language = false;
+    let mut touched_spine = false;
 
     loop {
         match reader.read_event()? {
@@ -615,6 +726,22 @@ fn patch_opf_language(opf: &str, target_language: &str) -> Result<String> {
                 writer.write_event(Event::Text(BytesText::new(&language_tag)))?;
                 writer.write_event(Event::End(element.to_end()))?;
             }
+            Event::Start(element) if local_name(element.name().as_ref().as_bytes()) == b"spine" => {
+                if let Some(updated) = rewrite_spine_progression_direction(&element, target_rtl)? {
+                    touched_spine = true;
+                    writer.write_event(Event::Start(updated))?;
+                } else {
+                    writer.write_event(Event::Start(element))?;
+                }
+            }
+            Event::Empty(element) if local_name(element.name().as_ref().as_bytes()) == b"spine" => {
+                if let Some(updated) = rewrite_spine_progression_direction(&element, target_rtl)? {
+                    touched_spine = true;
+                    writer.write_event(Event::Empty(updated))?;
+                } else {
+                    writer.write_event(Event::Empty(element))?;
+                }
+            }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) if in_language => {
                 if !wrote_language {
                     writer.write_event(Event::Text(BytesText::new(&language_tag)))?;
@@ -635,13 +762,53 @@ fn patch_opf_language(opf: &str, target_language: &str) -> Result<String> {
         }
     }
 
-    if !found_language {
+    if !found_language && !touched_spine {
         return Ok(opf.to_string());
     }
 
     String::from_utf8(writer.into_inner()).map_err(|err| {
         BookforgeError::InvalidInput(format!("patched OPF language is not valid UTF-8: {err}"))
     })
+}
+
+fn rewrite_spine_progression_direction(
+    source: &quick_xml::events::BytesStart<'_>,
+    target_rtl: bool,
+) -> Result<Option<quick_xml::events::BytesStart<'static>>> {
+    let mut existing_ppd: Option<String> = None;
+    let mut attrs = Vec::<(String, String)>::new();
+    for attr in source.attributes() {
+        let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+        let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes()).into_owned();
+        let value = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+            .into_owned();
+        if key == "page-progression-direction" {
+            existing_ppd = Some(value);
+        } else {
+            attrs.push((key, value));
+        }
+    }
+    let desired = if target_rtl {
+        Some("rtl")
+    } else if existing_ppd
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("rtl"))
+    {
+        Some("ltr")
+    } else {
+        None
+    };
+    let Some(desired) = desired else {
+        return Ok(None);
+    };
+    let name = source.name().as_ref().to_owned();
+    let mut element = quick_xml::events::BytesStart::new(name);
+    for (k, v) in &attrs {
+        element.push_attribute((k.as_str(), v.as_str()));
+    }
+    element.push_attribute(("page-progression-direction", desired));
+    Ok(Some(element))
 }
 
 fn patch_opf_bilingual_language(opf: &str, target_language: &str) -> Result<String> {
@@ -875,7 +1042,7 @@ fn write_stylesheet_manifest_item(
     Ok(())
 }
 
-fn epub_language_tag(language: &str) -> String {
+pub fn epub_language_tag(language: &str) -> String {
     let trimmed = language.trim();
     if trimmed.is_empty() {
         return trimmed.to_string();
@@ -890,23 +1057,60 @@ fn epub_language_tag(language: &str) -> String {
     }
     match lower.as_str() {
         "english" => "en",
+        "english (us)" | "american english" => "en-US",
+        "english (uk)" | "british english" => "en-GB",
         "italian" => "it",
         "french" => "fr",
+        "french (canada)" | "canadian french" => "fr-CA",
         "german" => "de",
         "spanish" => "es",
+        "spanish (latin america)" | "latin american spanish" => "es-419",
         "portuguese" => "pt",
+        "portuguese (portugal)" | "european portuguese" => "pt-PT",
         "brazilian portuguese" | "portuguese (brazil)" => "pt-BR",
         "japanese" => "ja",
         "chinese" => "zh",
+        "chinese (simplified)" | "simplified chinese" => "zh-Hans",
+        "chinese (traditional)" | "traditional chinese" => "zh-Hant",
         "korean" => "ko",
         "russian" => "ru",
+        "ukrainian" => "uk",
         "arabic" => "ar",
+        "hebrew" => "he",
+        "persian" | "farsi" => "fa",
+        "urdu" => "ur",
         "dutch" => "nl",
         "polish" => "pl",
+        "romanian" => "ro",
+        "czech" => "cs",
+        "slovak" => "sk",
+        "slovenian" => "sl",
+        "hungarian" => "hu",
+        "bulgarian" => "bg",
+        "croatian" => "hr",
+        "serbian" => "sr",
+        "catalan" => "ca",
+        "greek" => "el",
+        "turkish" => "tr",
+        "hindi" => "hi",
+        "bengali" => "bn",
+        "tamil" => "ta",
+        "telugu" => "te",
+        "indonesian" => "id",
+        "malay" => "ms",
+        "vietnamese" => "vi",
+        "thai" => "th",
+        "swahili" => "sw",
         "swedish" => "sv",
         "norwegian" => "no",
         "danish" => "da",
         "finnish" => "fi",
+        "icelandic" => "is",
+        "estonian" => "et",
+        "latvian" => "lv",
+        "lithuanian" => "lt",
+        "latin" => "la",
+        "esperanto" => "eo",
         "toki pona" => "tok",
         // Unknown language names (multi-word, non-ASCII, unmapped) cannot
         // be emitted verbatim: `lang="Haitian Creole"` is not a valid
@@ -993,14 +1197,42 @@ fn patch_xhtml_language(xhtml: &str, target_language: &str) -> Result<String> {
     let mut reader = Reader::from_str(xhtml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::new());
+    let mut source_root_primary: Option<String> = None;
+    let mut translate_no_stack: Vec<bool> = Vec::new();
 
     loop {
         match reader.read_event()? {
-            Event::Start(element) if local_name(element.name().as_ref().as_bytes()) == b"html" => {
-                write_xhtml_root_with_language(&mut writer, &element, &language_tag, false)?;
+            Event::Start(element) => {
+                let local = local_name(element.name().as_ref().as_bytes()).to_vec();
+                let is_tno = element_has_translate_no(&element)?;
+                let in_tno = translate_no_stack.last().copied().unwrap_or(false) || is_tno;
+                translate_no_stack.push(in_tno);
+                if local.as_slice() == b"html" {
+                    source_root_primary = element_primary_language(&element)?;
+                    write_xhtml_root_with_language(&mut writer, &element, &language_tag, false)?;
+                } else if !in_tno
+                    && is_language_container_tag(&local)
+                    && !language_tag.is_empty()
+                    && let Some(ref src_primary) = source_root_primary
+                    && element_primary_language(&element)?.as_deref() == Some(src_primary.as_str())
+                {
+                    let updated = rewrite_element_language_and_dir(&element, &language_tag)?;
+                    writer.write_event(Event::Start(updated))?;
+                } else {
+                    writer.write_event(Event::Start(element))?;
+                }
             }
-            Event::Empty(element) if local_name(element.name().as_ref().as_bytes()) == b"html" => {
-                write_xhtml_root_with_language(&mut writer, &element, &language_tag, true)?;
+            Event::Empty(element) => {
+                let local = local_name(element.name().as_ref().as_bytes()).to_vec();
+                if local.as_slice() == b"html" {
+                    write_xhtml_root_with_language(&mut writer, &element, &language_tag, true)?;
+                } else {
+                    writer.write_event(Event::Empty(element))?;
+                }
+            }
+            Event::End(element) => {
+                translate_no_stack.pop();
+                writer.write_event(Event::End(element))?;
             }
             Event::Eof => break,
             event => writer.write_event(event)?,
@@ -1012,16 +1244,122 @@ fn patch_xhtml_language(xhtml: &str, target_language: &str) -> Result<String> {
     })
 }
 
+fn is_language_container_tag(local: &[u8]) -> bool {
+    matches!(
+        local,
+        b"body"
+            | b"section"
+            | b"article"
+            | b"div"
+            | b"main"
+            | b"aside"
+            | b"header"
+            | b"footer"
+            | b"nav"
+    )
+}
+
+fn primary_language_subtag(tag: &str) -> Option<String> {
+    let primary = tag.trim().split('-').next()?.trim();
+    if primary.is_empty() {
+        None
+    } else {
+        Some(primary.to_ascii_lowercase())
+    }
+}
+
+fn element_primary_language(source: &quick_xml::events::BytesStart<'_>) -> Result<Option<String>> {
+    for attr in source.attributes() {
+        let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+        let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes());
+        if key == "lang" || key == "xml:lang" {
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                .into_owned();
+            if let Some(primary) = primary_language_subtag(&value) {
+                return Ok(Some(primary));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn element_has_translate_no(source: &quick_xml::events::BytesStart<'_>) -> Result<bool> {
+    for attr in source.attributes() {
+        let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+        let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes());
+        if key == "translate" {
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                .into_owned();
+            if value.trim().eq_ignore_ascii_case("no") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Update explicit `lang`, `xml:lang`, and (when present) `dir` attributes on
+/// an element whose prose was replaced into `language_tag`. Elements without
+/// explicit language or direction attributes are returned unchanged so they
+/// inherit cleanly from `<html>`.
+fn rewrite_element_language_and_dir(
+    source: &quick_xml::events::BytesStart<'_>,
+    language_tag: &str,
+) -> Result<quick_xml::events::BytesStart<'static>> {
+    if language_tag.is_empty() {
+        return Ok(source.to_owned());
+    }
+    let target_rtl = is_rtl_language_tag(language_tag);
+    let mut changed = false;
+    let mut attrs = Vec::<(String, String)>::new();
+    for attr in source.attributes() {
+        let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+        let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes()).into_owned();
+        let value = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+            .into_owned();
+        if key == "lang" || key == "xml:lang" {
+            if value != language_tag {
+                changed = true;
+            }
+            attrs.push((key, language_tag.to_string()));
+        } else if key == "dir" {
+            let desired = if target_rtl { "rtl" } else { "ltr" };
+            if !value.eq_ignore_ascii_case(desired) {
+                changed = true;
+                attrs.push((key, desired.to_string()));
+            } else {
+                attrs.push((key, value));
+            }
+        } else {
+            attrs.push((key, value));
+        }
+    }
+    if !changed {
+        return Ok(source.to_owned());
+    }
+    let name = source.name().as_ref().to_owned();
+    let mut element = quick_xml::events::BytesStart::new(name);
+    for (key, value) in &attrs {
+        element.push_attribute((key.as_str(), value.as_str()));
+    }
+    Ok(element)
+}
+
 fn write_xhtml_root_with_language(
     writer: &mut Writer<Vec<u8>>,
     source: &quick_xml::events::BytesStart<'_>,
     language_tag: &str,
     empty: bool,
 ) -> Result<()> {
+    let target_rtl = is_rtl_language_tag(language_tag);
     let source_name = source.name();
     let name = source_name.as_ref().to_owned();
     let mut element = quick_xml::events::BytesStart::new(name.as_str());
     let mut attributes = Vec::<(String, String)>::new();
+    let mut had_rtl_dir = false;
     for attr in source.attributes() {
         let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
         let key = String::from_utf8_lossy(attr.key.as_ref().as_bytes()).into_owned();
@@ -1031,6 +1369,15 @@ fn write_xhtml_root_with_language(
         let value = attr
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
             .into_owned();
+        if key == "dir" {
+            if target_rtl {
+                continue;
+            }
+            if value.trim().eq_ignore_ascii_case("rtl") {
+                had_rtl_dir = true;
+                continue;
+            }
+        }
         attributes.push((key, value));
     }
     for (key, value) in &attributes {
@@ -1039,6 +1386,11 @@ fn write_xhtml_root_with_language(
     if !language_tag.is_empty() {
         element.push_attribute(("lang", language_tag));
         element.push_attribute(("xml:lang", language_tag));
+        if target_rtl {
+            element.push_attribute(("dir", "rtl"));
+        } else if had_rtl_dir {
+            element.push_attribute(("dir", "ltr"));
+        }
     }
     if empty {
         writer.write_event(Event::Empty(element))?;
@@ -1133,7 +1485,9 @@ struct ElementFrame {
 #[derive(Debug)]
 pub(crate) struct PatchOutcome {
     pub xhtml: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub skipped_blocks: usize,
+    pub skipped_block_reasons: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -1197,7 +1551,14 @@ fn patch_xhtml_with_specs(
     let mut writer = Writer::new(Vec::new());
     let mut stack = Vec::<ElementFrame>::new();
     let mut skipped_blocks = 0usize;
+    let mut skipped_block_reasons: Vec<(String, String)> = Vec::new();
     let mut pending_event = None;
+
+    let target_lang_tag = options
+        .target_language
+        .as_deref()
+        .map(epub_language_tag)
+        .filter(|tag| !tag.is_empty());
 
     loop {
         let event = match pending_event.take() {
@@ -1208,28 +1569,45 @@ fn patch_xhtml_with_specs(
             Event::Start(element) => {
                 let name = local_name(element.name().as_ref().as_bytes()).to_vec();
                 let path = enter_element(&mut stack, &name);
-                writer.write_event(Event::Start(element.borrow()))?;
 
                 if let Some(patch) = patch_map.get(path.as_slice()).copied() {
                     matched_paths.insert(patch.dom_path.0.as_slice());
                     let buffered = buffer_until_matching_end(&mut reader)?;
-                    // <hgroup> permits only heading children: a sibling
-                    // <p> after a heading inside the group would trip
-                    // EPUBCheck RSC-005, so those patches degrade to an
-                    // inline span appended to the heading itself.
-                    let inside_hgroup = stack.iter().any(|frame| frame.name == b"hgroup");
+                    // Headings in hgroup and navigation labels cannot be
+                    // followed by arbitrary siblings. Keep their translation
+                    // inside the existing heading or link.
+                    let inline_only = stack
+                        .iter()
+                        .any(|frame| matches!(frame.name.as_slice(), b"hgroup" | b"nav"));
                     match options.mode {
                         BilingualMode::Replace => {
+                            let skipped_before = skipped_blocks;
+                            let mut body_writer = Writer::new(Vec::new());
                             write_replace_block(
-                                &mut writer,
+                                &mut body_writer,
                                 patch,
                                 &buffered,
                                 &path,
                                 &mut skipped_blocks,
+                                &mut skipped_block_reasons,
                             )?;
+                            let was_skipped = skipped_blocks > skipped_before;
+                            if !was_skipped
+                                && !element_has_translate_no(&element)?
+                                && let Some(ref lang_tag) = target_lang_tag
+                            {
+                                let updated = rewrite_element_language_and_dir(&element, lang_tag)?;
+                                writer.write_event(Event::Start(updated))?;
+                            } else {
+                                writer.write_event(Event::Start(element.borrow()))?;
+                            }
+                            writer
+                                .get_mut()
+                                .extend_from_slice(&body_writer.into_inner());
                             writer.write_event(Event::End(buffered.end.borrow()))?;
                         }
                         BilingualMode::AppendBlock | BilingualMode::AppendText => {
+                            writer.write_event(Event::Start(element.borrow()))?;
                             write_append_block(
                                 &mut writer,
                                 element.borrow(),
@@ -1238,11 +1616,14 @@ fn patch_xhtml_with_specs(
                                 options,
                                 &path,
                                 &mut skipped_blocks,
-                                inside_hgroup,
+                                &mut skipped_block_reasons,
+                                inline_only,
                             )?;
                         }
                     }
                     stack.pop();
+                } else {
+                    writer.write_event(Event::Start(element.borrow()))?;
                 }
             }
             Event::Empty(element) => {
@@ -1253,7 +1634,14 @@ fn patch_xhtml_with_specs(
                         BilingualMode::Replace => {
                             let name = element.name();
                             let name_str = name.as_ref().to_owned();
-                            writer.write_event(Event::Start(element.borrow()))?;
+                            if !element_has_translate_no(&element)?
+                                && let Some(ref lang_tag) = target_lang_tag
+                            {
+                                let updated = rewrite_element_language_and_dir(&element, lang_tag)?;
+                                writer.write_event(Event::Start(updated))?;
+                            } else {
+                                writer.write_event(Event::Start(element.borrow()))?;
+                            }
                             writer.write_event(translation_text_event(patch.translation))?;
                             writer.write_event(Event::End(BytesEnd::new(name_str)))?;
                         }
@@ -1297,6 +1685,18 @@ fn patch_xhtml_with_specs(
                             BilingualMode::Replace => {
                                 write_plain_text(&mut writer, leading)?;
                                 writer.write_event(translation_text_event(trimmed.translation))?;
+                                write_plain_text(&mut writer, trailing)?;
+                            }
+                            BilingualMode::AppendBlock
+                                if stack.iter().any(|frame| {
+                                    matches!(
+                                        frame.name.as_slice(),
+                                        b"nav" | b"a" | b"span" | b"hgroup"
+                                    )
+                                }) =>
+                            {
+                                write_events(&mut writer, &chunk.events)?;
+                                write_inline_translation_span(&mut writer, trimmed, &[], options)?;
                                 write_plain_text(&mut writer, trailing)?;
                             }
                             BilingualMode::AppendText => {
@@ -1355,6 +1755,7 @@ fn patch_xhtml_with_specs(
     Ok(PatchOutcome {
         xhtml,
         skipped_blocks,
+        skipped_block_reasons,
     })
 }
 
@@ -1401,12 +1802,25 @@ fn buffer_until_matching_end(reader: &mut Reader<&[u8]>) -> Result<BufferedBlock
     }
 }
 
+fn record_skipped_patch(
+    patch: PatchSpec<'_>,
+    skipped_blocks: &mut usize,
+    skipped_block_reasons: &mut Vec<(String, String)>,
+    reason: String,
+) {
+    *skipped_blocks += 1;
+    if let Some(block) = patch.block {
+        skipped_block_reasons.push((block.id.0.clone(), reason));
+    }
+}
+
 fn write_replace_block(
     writer: &mut Writer<Vec<u8>>,
     patch: PatchSpec<'_>,
     buffered: &BufferedBlock,
     path: &[usize],
     skipped_blocks: &mut usize,
+    skipped_block_reasons: &mut Vec<(String, String)>,
 ) -> Result<()> {
     if patch.translation.trim().is_empty() {
         write_events_without_visible_text(writer, &buffered.events)?;
@@ -1423,7 +1837,12 @@ fn write_replace_block(
                 }
             }
             Some(Err(error)) => {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    format!("inline markers could not be applied: {error}"),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     error = %error,
@@ -1432,7 +1851,12 @@ fn write_replace_block(
                 write_events(writer, &buffered.events)?;
             }
             None => {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    "inline patch did not include block marker metadata".to_string(),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     "preserving original block contents: inline patch did not include block marker metadata",
@@ -1470,7 +1894,8 @@ fn write_append_block(
     options: &RebuildOptions,
     path: &[usize],
     skipped_blocks: &mut usize,
-    inside_hgroup: bool,
+    skipped_block_reasons: &mut Vec<(String, String)>,
+    inline_only: bool,
 ) -> Result<()> {
     if !source_has_visible_text(&buffered.events) || patch.translation.trim().is_empty() {
         write_events(writer, &buffered.events)?;
@@ -1479,7 +1904,13 @@ fn write_append_block(
     }
 
     let mut action = append_action(&original_start, patch, options.mode);
-    if inside_hgroup && matches!(action, AppendAction::SiblingParagraph { .. }) {
+    if inline_only
+        && (matches!(action, AppendAction::SiblingParagraph { .. })
+            || matches!(
+                local_name(original_start.name().as_ref().as_bytes()),
+                b"a" | b"span"
+            ))
+    {
         action = AppendAction::InlineAtEnd;
     }
     match action {
@@ -1499,7 +1930,12 @@ fn write_append_block(
                 options,
             )
             .inspect_err(|error| {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    format!("appended translation could not be rendered: {error}"),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     error = %error,
@@ -1518,7 +1954,12 @@ fn write_append_block(
                 options,
             )
             .inspect_err(|error| {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    format!("nested translation could not be rendered: {error}"),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     error = %error,
@@ -1531,7 +1972,12 @@ fn write_append_block(
             write_events(writer, &buffered.events)?;
             let _ = write_inline_translation_span(writer, patch, &buffered.events, options)
                 .inspect_err(|error| {
-                    *skipped_blocks += 1;
+                    record_skipped_patch(
+                        patch,
+                        skipped_blocks,
+                        skipped_block_reasons,
+                        format!("inline translation could not be rendered: {error}"),
+                    );
                     tracing::warn!(
                         block_path = ?path,
                         error = %error,
@@ -1547,6 +1993,7 @@ fn write_append_block(
                 &buffered.events,
                 options,
                 skipped_blocks,
+                skipped_block_reasons,
                 path,
             )?;
             writer.write_event(Event::End(buffered.end.borrow()))?;
@@ -1658,6 +2105,7 @@ fn write_events_with_inline_in_last_paragraph(
     events: &[Event<'static>],
     options: &RebuildOptions,
     skipped_blocks: &mut usize,
+    skipped_block_reasons: &mut Vec<(String, String)>,
     path: &[usize],
 ) -> Result<()> {
     let insert_at = events.iter().rposition(
@@ -1669,13 +2117,18 @@ fn write_events_with_inline_in_last_paragraph(
             if index == insert_at {
                 let _ = write_inline_translation_span(writer, patch, events, options)
                     .inspect_err(|error| {
-                    *skipped_blocks += 1;
-                    tracing::warn!(
-                        block_path = ?path,
-                        error = %error,
-                        "preserving source-only block: inline translation could not be rendered",
-                    );
-                });
+                        record_skipped_patch(
+                            patch,
+                            skipped_blocks,
+                            skipped_block_reasons,
+                            format!("inline translation could not be rendered: {error}"),
+                        );
+                        tracing::warn!(
+                            block_path = ?path,
+                            error = %error,
+                            "preserving source-only block: inline translation could not be rendered",
+                        );
+                    });
             }
             writer.write_event(event.borrow())?;
         }
@@ -1683,7 +2136,12 @@ fn write_events_with_inline_in_last_paragraph(
         write_events(writer, events)?;
         let _ =
             write_inline_translation_span(writer, patch, events, options).inspect_err(|error| {
-                *skipped_blocks += 1;
+                record_skipped_patch(
+                    patch,
+                    skipped_blocks,
+                    skipped_block_reasons,
+                    format!("inline translation could not be rendered: {error}"),
+                );
                 tracing::warn!(
                     block_path = ?path,
                     error = %error,
@@ -1724,7 +2182,25 @@ fn render_translation_for_append(
 ) -> Result<Vec<Event<'static>>> {
     if let Some(_block) = patch.block {
         let rendered = marked_translation_rendered(patch.translation, original_events)?;
-        return Ok(flatten_block_level_events(rendered));
+        let mut events = flatten_block_level_events(rendered);
+        // Keep the original fragment targets and their backlinks unique.
+        // Cloned links still point at the original targets, even across files.
+        for event in &mut events {
+            if let Event::Start(element) | Event::Empty(element) = event {
+                let mut copy = element.clone();
+                copy.clear_attributes();
+                let anchor = local_name(element.name().as_ref().as_bytes()) == b"a";
+                for attr in element.attributes() {
+                    let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+                    let key = attr.key.as_ref().as_bytes();
+                    if !matches!(key, b"id" | b"xml:id") && !(anchor && key == b"name") {
+                        copy.push_attribute(attr);
+                    }
+                }
+                *element = copy;
+            }
+        }
+        return Ok(events);
     }
     Ok(vec![translation_text_event(patch.translation)])
 }
@@ -1837,13 +2313,16 @@ fn write_translation_element(
     Ok(())
 }
 
-fn is_rtl_language_tag(language_tag: &str) -> bool {
+pub fn is_rtl_language_tag(language_tag: &str) -> bool {
     let primary = language_tag
         .split('-')
         .next()
         .unwrap_or(language_tag)
         .to_ascii_lowercase();
-    matches!(primary.as_str(), "ar" | "he" | "fa")
+    matches!(
+        primary.as_str(),
+        "ar" | "he" | "fa" | "ur" | "yi" | "ps" | "sd" | "ug"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -2076,7 +2555,7 @@ fn scan_block_events(events: &[Event<'static>]) -> Result<BlockScan> {
                 let name = local_name(element.name().as_ref().as_bytes()).to_vec();
                 // Opaque subtrees are atomic reference markers (`rN`), like
                 // empty elements; ordinary children are paired (`mN`).
-                let opaque = never_translate_element(&name);
+                let opaque = opaque_subtree(element, true)?;
                 let id = marker_id(if opaque { "r" } else { "m" }, marker_ordinal);
                 marker_ordinal += 1;
                 insert_pending_boundary(
@@ -2703,6 +3182,23 @@ mod tests {
             r#"<p>Original -- <span class="bookforge-translation" lang="it">Tradotto</span></p>"#
         ));
         validate_xml(&outcome.xhtml).expect("append-text output should re-parse");
+    }
+
+    #[test]
+    fn dashboard_language_choices_have_epub_tags() {
+        for (label, tag) in [
+            ("Italian", "it"),
+            ("Spanish", "es"),
+            ("French", "fr"),
+            ("German", "de"),
+            ("Japanese", "ja"),
+            ("Korean", "ko"),
+            ("Portuguese", "pt"),
+            ("Chinese (Simplified)", "zh-Hans"),
+            ("Chinese (Traditional)", "zh-Hant"),
+        ] {
+            assert_eq!(epub_language_tag(label), tag);
+        }
     }
 
     #[test]
@@ -3669,6 +4165,65 @@ mod tests {
     }
 
     #[test]
+    fn bilingual_navigation_keeps_one_heading_and_translates_the_label_in_its_link() {
+        let heading = plain_block("h", DomPath(vec![0, 0]), BlockKind::Heading(2), "Contents");
+        let label = plain_block(
+            "a",
+            DomPath(vec![0, 1, 0, 0]),
+            BlockKind::Paragraph,
+            "Entry",
+        );
+        for mode in [BilingualMode::AppendBlock, BilingualMode::AppendText] {
+            let result = patch_xhtml_blocks_with_options(
+                r##"<nav><h2>Contents</h2><ol><li><a href="#target">Entry</a></li></ol></nav>"##,
+                &[
+                    BlockPatch {
+                        block: &heading,
+                        translation: "Indice",
+                    },
+                    BlockPatch {
+                        block: &label,
+                        translation: "Voce",
+                    },
+                ],
+                &append_options(mode),
+            )
+            .unwrap();
+            assert!(result.xhtml.contains("Indice</span></h2><ol>"));
+            assert!(result.xhtml.contains("Voce</span></a></li>"));
+            assert_eq!(result.xhtml.matches("href=").count(), 1);
+            assert!(!result.xhtml.contains("<p"));
+        }
+    }
+
+    #[test]
+    fn appended_copy_leaves_note_targets_on_the_original_and_flattens_footers() {
+        let block = plain_block("b", DomPath(vec![0, 0]), BlockKind::ListItem, "Source");
+        for mode in [BilingualMode::AppendBlock, BilingualMode::AppendText] {
+            let result = patch_xhtml_blocks_with_options(
+                r##"<ol><li><footer><a id="ref" xml:id="ref" href="#note">Back</a><br id="break"/></footer></li></ol>"##,
+                &[BlockPatch { block: &block, translation: "<m1><m2>Indietro</m2><r3/></m1>" }], &append_options(mode)).unwrap();
+            assert_eq!(result.xhtml.matches("id=\"ref\"").count(), 2);
+            assert_eq!(result.xhtml.matches("id=\"break\"").count(), 1);
+            assert_eq!(result.xhtml.matches("href=\"#note\"").count(), 2);
+            assert_eq!(result.xhtml.matches("<footer>").count(), 1);
+            assert!(result.xhtml.contains("Indietro"));
+        }
+    }
+
+    #[test]
+    fn replace_preserves_nested_protected_markup_and_code() {
+        let block = plain_block("b", DomPath(vec![0]), BlockKind::Paragraph, "Before");
+        let result = patch_xhtml_blocks(
+            r#"<p>Before <code>x + y</code> <span translate="no"><em>Exact</em> text</span> <i>tail</i></p>"#,
+            &[BlockPatch { block: &block, translation: "Prima <r1/> <r2/> <m3>dopo</m3>" }]).unwrap();
+        assert_eq!(
+            result.xhtml,
+            r#"<p>Prima <code>x + y</code> <span translate="no"><em>Exact</em> text</span> <i>dopo</i></p>"#
+        );
+    }
+
+    #[test]
     fn append_block_inside_hgroup_degrades_to_inline_span() {
         let xhtml = r#"<root><hgroup><h1>Title</h1></hgroup></root>"#;
         let block = plain_block(
@@ -3729,5 +4284,266 @@ mod tests {
             .expect_err("over-deep nesting must be rejected without recursing abortively");
 
         assert!(error.to_string().contains("deeper than"), "got: {error}");
+    }
+
+    #[test]
+    fn replace_mode_rewrites_nested_source_lang_while_preserving_foreign_quotes_and_translate_no() {
+        let xhtml = concat!(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">"#,
+            r#"<body lang="en" xml:lang="en">"#,
+            r#"<p lang="en" xml:lang="en">He said <span lang="fr">c'est la vie</span> today.</p>"#,
+            r#"<p translate="no" lang="en">Do not change me.</p>"#,
+            r#"<section lang="de"><p>Foreign container quote.</p></section>"#,
+            r#"</body></html>"#
+        );
+        let block = Block {
+            id: BlockId("b_000000".to_string()),
+            section_id: SectionId("sec_000000".to_string()),
+            kind: BlockKind::Paragraph,
+            dom_path: DomPath(vec![0, 0, 0]),
+            text_runs: vec![TextRun {
+                id: "r0".to_string(),
+                text: "He said <m1>c'est la vie</m1> today.".to_string(),
+            }],
+            inline_marks: vec![InlineMark {
+                id: "m1".to_string(),
+                kind: "span".to_string(),
+            }],
+            protected_spans: Vec::new(),
+            token_estimate: 6,
+        };
+        let options = RebuildOptions {
+            mode: BilingualMode::Replace,
+            target_language: Some("Italian".to_string()),
+            ..RebuildOptions::default()
+        };
+        let patched = patch_xhtml_blocks_with_options(
+            xhtml,
+            &[BlockPatch {
+                block: &block,
+                translation: "Ha detto <m1>c'est la vie</m1> oggi.",
+            }],
+            &options,
+        )
+        .expect("block patch should succeed");
+        let patched_xhtml = patch_xhtml_language(&patched.xhtml, "Italian")
+            .expect("document language patch should succeed");
+
+        assert!(
+            patched_xhtml
+                .contains(r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="it" xml:lang="it">"#),
+            "root html must be updated to it: {patched_xhtml}"
+        );
+        assert!(
+            patched_xhtml.contains(r#"<body lang="it" xml:lang="it">"#),
+            "body matching source lang must be updated to it: {patched_xhtml}"
+        );
+        assert!(
+            patched_xhtml.contains(r#"<p lang="it" xml:lang="it">Ha detto <span lang="fr">c&apos;est la vie</span> oggi.</p>"#),
+            "replaced paragraph must carry lang=it while preserving inline foreign span lang=fr: {patched_xhtml}"
+        );
+        assert!(
+            patched_xhtml.contains(r#"<p translate="no" lang="en">Do not change me.</p>"#),
+            "translate=no block must keep its original lang=en: {patched_xhtml}"
+        );
+        assert!(
+            patched_xhtml.contains(r#"<section lang="de">"#),
+            "foreign-language container must not be overwritten by root language rewrite: {patched_xhtml}"
+        );
+        validate_xml(&patched_xhtml).expect("nested-language XHTML must stay valid XML");
+    }
+
+    #[test]
+    fn skipped_inline_patch_preserves_original_block_language() {
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en"><body><p lang="en">Keep <em>emphasis</em> here.</p></body></html>"#;
+        let block = Block {
+            id: BlockId("b_000000".to_string()),
+            section_id: SectionId("sec_000000".to_string()),
+            kind: BlockKind::Paragraph,
+            dom_path: DomPath(vec![0, 0, 0]),
+            text_runs: vec![TextRun {
+                id: "r0".to_string(),
+                text: "Keep <m1>emphasis</m1> here.".to_string(),
+            }],
+            inline_marks: vec![InlineMark {
+                id: "m1".to_string(),
+                kind: "em".to_string(),
+            }],
+            protected_spans: Vec::new(),
+            token_estimate: 5,
+        };
+        let options = RebuildOptions {
+            mode: BilingualMode::Replace,
+            target_language: Some("Italian".to_string()),
+            ..RebuildOptions::default()
+        };
+        // Broken marker tag triggers fallback preserving source prose.
+        let outcome = patch_xhtml_blocks_with_options(
+            xhtml,
+            &[BlockPatch {
+                block: &block,
+                translation: "Testo <m99>rotto</m99>.",
+            }],
+            &options,
+        )
+        .expect("fallback should not error");
+        assert_eq!(outcome.skipped_blocks, 1);
+        assert!(
+            outcome
+                .xhtml
+                .contains(r#"<p lang="en">Keep <em>emphasis</em> here.</p>"#),
+            "untranslated fallback block must keep original lang=en: {}",
+            outcome.xhtml
+        );
+    }
+
+    #[test]
+    fn rtl_target_sets_html_dir_and_opf_spine_progression_and_reverses_back_to_ltr() {
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en"><body dir="ltr"><p>Hello</p></body></html>"#;
+        let rtl_xhtml = patch_xhtml_language(xhtml, "Arabic").expect("rtl xhtml");
+        assert!(
+            rtl_xhtml.contains(r#"lang="ar" xml:lang="ar" dir="rtl""#),
+            "Arabic target must set dir=rtl on html: {rtl_xhtml}"
+        );
+        let back_ltr = patch_xhtml_language(&rtl_xhtml, "Italian").expect("ltr xhtml");
+        assert!(
+            back_ltr.contains(r#"lang="it" xml:lang="it" dir="ltr""#),
+            "translating RTL source to LTR target must flip html dir to ltr: {back_ltr}"
+        );
+
+        let opf = r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:language>en</dc:language></metadata><spine><itemref idref="ch1"/></spine></package>"#;
+        let rtl_opf = patch_opf_language(opf, "Hebrew").expect("rtl opf");
+        assert!(
+            rtl_opf.contains("<dc:language>he</dc:language>"),
+            "{rtl_opf}"
+        );
+        assert!(
+            rtl_opf.contains(r#"page-progression-direction="rtl""#),
+            "Hebrew target must set RTL spine progression: {rtl_opf}"
+        );
+        let ltr_opf = patch_opf_language(&rtl_opf, "Italian").expect("ltr opf");
+        assert!(
+            ltr_opf.contains("<dc:language>it</dc:language>"),
+            "{ltr_opf}"
+        );
+        assert!(
+            ltr_opf.contains(r#"page-progression-direction="ltr""#),
+            "LTR target from RTL source must switch spine progression back to ltr: {ltr_opf}"
+        );
+        validate_xml(&rtl_opf).expect("rtl opf valid");
+        validate_xml(&ltr_opf).expect("ltr opf valid");
+    }
+
+    #[test]
+    fn extended_language_names_resolve_to_canonical_bcp47_tags() {
+        for (name, expected) in [
+            ("Romanian", "ro"),
+            ("Ukrainian", "uk"),
+            ("Turkish", "tr"),
+            ("Hindi", "hi"),
+            ("Greek", "el"),
+            ("Czech", "cs"),
+            ("Hungarian", "hu"),
+            ("Indonesian", "id"),
+            ("Vietnamese", "vi"),
+            ("Thai", "th"),
+            ("Hebrew", "he"),
+            ("Persian", "fa"),
+            ("Urdu", "ur"),
+        ] {
+            assert_eq!(epub_language_tag(name), expected, "for {name}");
+        }
+        assert!(is_rtl_language_tag("ar"));
+        assert!(is_rtl_language_tag("he"));
+        assert!(is_rtl_language_tag("fa"));
+        assert!(is_rtl_language_tag("ur"));
+        assert!(!is_rtl_language_tag("it"));
+    }
+
+    #[test]
+    fn rebuild_epub_with_report_accounts_for_applied_skipped_and_untranslated_blocks_by_location() {
+        let dir =
+            std::env::temp_dir().join(format!("bookforge-rebuild-coverage-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let input = dir.join("in.epub");
+        let output = dir.join("out.epub");
+        let mut zip = ZipWriter::new(File::create(&input).unwrap());
+        let opts = SimpleFileOptions::default();
+        for (name, body) in [
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            (
+                "content.opf",
+                r#"<package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">cov-test</dc:identifier><dc:title>Cov</dc:title><dc:language>en</dc:language></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#,
+            ),
+            (
+                "ch1.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en"><body><p>First plain paragraph.</p><p>Second <em>emphasized</em> paragraph.</p><p>Third untranslated paragraph.</p></body></html>"#,
+            ),
+        ] {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let book = crate::read_epub(&input).expect("read fixture epub");
+        let ch1_blocks: Vec<&Block> = book
+            .blocks
+            .iter()
+            .filter(|b| {
+                book.sections
+                    .iter()
+                    .find(|s| s.id == b.section_id)
+                    .is_some_and(|s| s.href == "ch1.xhtml")
+            })
+            .collect();
+        assert_eq!(ch1_blocks.len(), 3);
+
+        // Apply block 0 cleanly, corrupt marker on block 1 so writer skips it, omit block 2.
+        let translations = vec![
+            BlockTranslation {
+                block_id: ch1_blocks[0].id.clone(),
+                text: "Primo paragrafo semplice.".to_string(),
+            },
+            BlockTranslation {
+                block_id: ch1_blocks[1].id.clone(),
+                text: "Secondo <m99>rotto</m99> paragrafo.".to_string(),
+            },
+        ];
+        let report = rebuild_epub_with_report(
+            &book,
+            &translations,
+            &output,
+            &RebuildOptions::replace_with_target_language(Some("Italian")),
+        )
+        .expect("rebuild with report should succeed");
+
+        assert_eq!(report.applied_blocks, 1);
+        assert_eq!(report.skipped_blocks, 1);
+        assert_eq!(report.excluded_blocks, 0);
+        // Block 2 in ch1 + the synthesized OPF title block were omitted.
+        assert_eq!(
+            report.applied_blocks
+                + report.skipped_blocks
+                + report.excluded_blocks
+                + report.untranslated_blocks,
+            report.total_blocks
+        );
+        assert_eq!(report.skipped_details.len(), 1);
+        assert_eq!(report.skipped_details[0].block_id, ch1_blocks[1].id.0);
+        assert_eq!(report.skipped_details[0].href, "ch1.xhtml");
+        let ch1_cov = report
+            .sections
+            .iter()
+            .find(|s| s.href == "ch1.xhtml")
+            .expect("ch1 section coverage");
+        assert_eq!(ch1_cov.applied_blocks, 1);
+        assert_eq!(ch1_cov.skipped_blocks, 1);
+        assert_eq!(ch1_cov.untranslated_blocks, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

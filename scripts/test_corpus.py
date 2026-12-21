@@ -53,18 +53,25 @@ class SmokeGateTests(unittest.TestCase):
                 patch.object(corpus, "load_books", return_value=[{"id": "stub-book"}])
             )
             stack.enter_context(patch.object(corpus.Path, "mkdir"))
-            stack.enter_context(patch.object(corpus, "run"))
+            commands = stack.enter_context(patch.object(corpus, "run"))
             stack.enter_context(
-                patch.object(corpus, "load_report", side_effect=[source, translated])
+                patch.object(corpus, "load_report", side_effect=[source, translated, translated, translated])
             )
             stack.enter_context(
                 patch.object(corpus, "zip_metrics", return_value={"files": 7, "images": 2})
             )
             stack.enter_context(patch("builtins.print"))
             corpus.smoke("small")
+            return [call.args[0] for call in commands.call_args_list if call.args[0][1] == "translate"]
 
     def test_identity_mock_passes_when_every_count_matches(self):
-        self.run_smoke()
+        commands = self.run_smoke()
+        self.assertEqual(
+            [cmd[cmd.index("--mode") + 1] for cmd in commands],
+            ["replace", "append-block", "append-text"],
+        )
+        self.assertEqual(len({cmd[-1] for cmd in commands}), 3)
+        self.assertTrue(all("--validate-output" in cmd for cmd in commands))
 
     def test_identity_mock_must_keep_the_segmentation_count(self):
         with self.assertRaisesRegex(
@@ -73,7 +80,9 @@ class SmokeGateTests(unittest.TestCase):
             self.run_smoke(output_segments=7)
 
     def test_real_translation_may_move_segment_boundaries(self):
-        self.run_smoke(real_provider="stub-provider", output_segments=7)
+        commands = self.run_smoke(real_provider="stub-provider", output_segments=7)
+        self.assertEqual(len(commands), 1)
+        self.assertIn("replace", commands[0])
 
     def test_real_translation_must_still_keep_every_block(self):
         with self.assertRaisesRegex(SystemExit, "block_count changed 10 -> 9"):

@@ -18,6 +18,21 @@ use std::{
 /// turn path comparison into unbounded work.
 const MAX_SYMLINK_HOPS: usize = 40;
 
+/// Keys to reserve together before writing. A name must stay reserved even
+/// when publication replaces its inode. Existing hardlinks also share a key.
+/// The caller hashes these keys before using them as lock file names.
+pub fn path_lock_keys(path: &Path) -> io::Result<Vec<String>> {
+    let compared = comparison_path(path)?;
+    let mut keys = vec![format!(
+        "destination:{}",
+        compared.canonical.to_string_lossy().to_lowercase()
+    )];
+    if let Some(id) = compared.identity {
+        keys.push(format!("file-id:{}:{}", id.volume, id.index));
+    }
+    Ok(keys)
+}
+
 /// Returns `true` when `left` and `right` name the same filesystem
 /// destination, so callers can reject destructive alias writes up front.
 pub fn paths_are_aliases(left: &Path, right: &Path) -> io::Result<bool> {
@@ -134,7 +149,28 @@ fn comparison_path(path: &Path) -> io::Result<Comparison> {
                         format!("path has no file name: {}", path.display()),
                     )
                 })?;
-                let canonical = fs::canonicalize(parent)?.join(file_name);
+                // Preflight also runs before the output or database directory
+                // exists. Resolve the nearest real ancestor, including any
+                // symlink, without creating directories just to compare paths.
+                let mut ancestor = parent;
+                let mut tail = vec![file_name];
+                let mut canonical = loop {
+                    match fs::canonicalize(ancestor) {
+                        Ok(dir) => break dir,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            // Fail closed on ambiguous missing/../ paths.
+                            tail.push(ancestor.file_name().ok_or(err)?);
+                            ancestor = ancestor
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
+                for part in tail.into_iter().rev() {
+                    canonical.push(part);
+                }
                 return Ok(Comparison {
                     canonical,
                     identity: None,

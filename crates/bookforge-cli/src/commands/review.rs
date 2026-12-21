@@ -1,4 +1,3 @@
-use super::resolve_job_input;
 use std::{
     collections::HashMap,
     fs,
@@ -9,10 +8,9 @@ use std::{
 
 use anyhow::Result;
 use bookforge_core::{
-    GlossaryTerm, RunConfigSnapshot, finding::findings_from_legacy_error_text,
-    segment::build_segments, target_matches, term_matches,
+    GlossaryTerm, RunConfigSnapshot, finding::findings_from_legacy_error_text, target_matches,
+    term_matches,
 };
-use bookforge_epub::read_epub;
 use bookforge_store::{JobRecord, JobStore, QaFindingCount, StoredQaFinding};
 use clap::Args;
 use serde::Serialize;
@@ -141,20 +139,11 @@ pub(crate) struct ReviewTokens {
 /// [`ReviewDocument`]. Shared by the CLI `review` command (which then renders
 /// HTML/JSON to disk) and the web dashboard's `GET /api/jobs/{id}/review`.
 pub(crate) fn generate_review_document(store: &JobStore, job_id: &str) -> Result<ReviewDocument> {
-    let Some(job) = store.get_job(job_id)? else {
-        anyhow::bail!("job '{}' was not found", job_id);
-    };
-    let Some(snapshot) = store.load_job_config_snapshot(job_id)? else {
-        anyhow::bail!(
-            "job '{}' does not have a run configuration snapshot; review cannot be regenerated",
-            job_id
-        );
-    };
-
-    let input = resolve_job_input(&job, &snapshot)?;
-    let book = read_epub(&input)?;
-    let settings = snapshot.settings.to_settings();
-    let segments = build_segments(&book, &settings.segmentation)?;
+    let preflight = super::workflow::preflight_saved_job_readonly(store, job_id)?;
+    let job = preflight.job;
+    let snapshot = preflight.snapshot;
+    let book = preflight.book;
+    let segments = preflight.segments;
     let summary = store
         .summary(&job.id)?
         .ok_or_else(|| anyhow::anyhow!("job '{}' summary unavailable", job.id))?;

@@ -60,6 +60,59 @@ async fn launch_translate(
         None
     };
 
+    let profile = match field_value(&fields, "profile") {
+        Some(raw) => match parse_dashboard_profile(&raw) {
+            Some(_) => Some(raw),
+            None => return Ok(bad_request("unsupported profile")),
+        },
+        None => None,
+    };
+    let concurrency = match field_value(&fields, "concurrency") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if (1..=64).contains(&value) => Some(value),
+            _ => {
+                return Ok(bad_request(
+                    "concurrency must be an integer between 1 and 64",
+                ));
+            }
+        },
+        None => None,
+    };
+    let context_window = match field_value(&fields, "context_window") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if value <= 16 => Some(value),
+            _ => {
+                return Ok(bad_request(
+                    "context_window must be an integer between 0 and 16",
+                ));
+            }
+        },
+        None => None,
+    };
+    let qa = match field_value(&fields, "qa") {
+        Some(raw) => match parse_dashboard_qa(&raw) {
+            Some(_) => Some(raw),
+            None => return Ok(bad_request("unsupported qa mode")),
+        },
+        None => None,
+    };
+    let double_check = match field_value(&fields, "double_check") {
+        Some(raw) => match parse_dashboard_double_check(&raw) {
+            Some(_) => Some(raw),
+            None => return Ok(bad_request("unsupported double_check mode")),
+        },
+        None => None,
+    };
+    let no_cache = match field_value(&fields, "no_cache") {
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" => true,
+            "false" | "0" | "off" => false,
+            _ => return Ok(bad_request("invalid no_cache value")),
+        },
+        None => false,
+    };
+    let model_revision = field_value(&fields, "model_revision");
+
     let supplied_key = (provider != "mock")
         .then(|| field_value(&fields, "api_key"))
         .flatten();
@@ -119,7 +172,7 @@ async fn launch_translate(
     if let Some(model) = model {
         command.arg("--model").arg(model);
     }
-    if let Some(profile) = field_value(&fields, "profile") {
+    if let Some(profile) = profile {
         command.arg("--profile").arg(profile);
     }
     if provider == "deepseek" {
@@ -127,22 +180,23 @@ async fn launch_translate(
     }
     // Advanced tuning from the wizard, each validated before forwarding so the
     // child never receives arbitrary argv from the browser.
-    if let Some(concurrency) = field_value(&fields, "concurrency")
-        .and_then(|value| value.parse::<usize>().ok())
-        .map(|value| value.clamp(1, 16))
-    {
+    if let Some(concurrency) = concurrency {
         command.arg("--concurrency").arg(concurrency.to_string());
     }
-    if let Some(context) = field_value(&fields, "context_window")
-        .and_then(|value| value.parse::<usize>().ok())
-        .map(|value| value.min(16))
-    {
+    if let Some(context) = context_window {
         command.arg("--context-window").arg(context.to_string());
     }
-    if let Some(qa) = field_value(&fields, "qa")
-        .filter(|value| matches!(value.as_str(), "off" | "suspicious" | "all"))
-    {
+    if let Some(qa) = qa {
         command.arg("--qa").arg(qa);
+    }
+    if let Some(double_check) = double_check {
+        command.arg("--double-check").arg(double_check);
+    }
+    if no_cache {
+        command.arg("--no-cache");
+    }
+    if let Some(revision) = model_revision {
+        command.arg("--model-revision").arg(revision);
     }
     if field_value(&fields, "validate_output")
         .is_some_and(|value| matches!(value.as_str(), "true" | "on" | "1"))
@@ -178,38 +232,88 @@ async fn launch_translate(
         }
     };
     let pid = child.id();
-    let completed_immediately = if let Some(status) =
-        child_exit_status_after(&mut child, CHILD_STARTUP_CHECK).await?
-    {
-        if !status.success() {
-            let _ = std::fs::remove_file(&input_path);
-            let _ = std::fs::remove_file(&out_path);
+    let (completed_immediately, completed_with_failures) = match classify_startup_exit(
+        child_exit_status_after(&mut child, CHILD_STARTUP_CHECK).await?,
+    ) {
+        StartupExitOutcome::StillRunning => (false, false),
+        StartupExitOutcome::Succeeded => (true, false),
+        StartupExitOutcome::CompletedWithFailures => (true, true),
+        StartupExitOutcome::Failed(status) => {
+            // Only remove freshly written upload/output if no job record was
+            // created yet; once registered, keep the job's artifacts intact.
+            let registered = lookup_registered_job_id(&state.store_path, &input_path).await;
+            if registered.is_none() {
+                let _ = std::fs::remove_file(&input_path);
+                let _ = std::fs::remove_file(&out_path);
+            }
             return Err(anyhow::anyhow!(
                     "translation process exited immediately with {status}; check the serve console for details"
                 )
                 .into());
         }
-        true
-    } else {
-        false
     };
+    let job_id = lookup_registered_job_id(&state.store_path, &input_path).await;
     drop(slot);
 
     Ok(Json(json!({
         "ok": true,
+        "job_id": job_id,
         "input_path": input_path.display().to_string(),
+        "output_path": out_path.display().to_string(),
         "provider": provider,
         "pid": pid,
         "completed_immediately": completed_immediately,
+        "completed_with_failures": completed_with_failures,
     }))
     .into_response())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartupExitOutcome {
+    StillRunning,
+    Succeeded,
+    CompletedWithFailures,
+    Failed(std::process::ExitStatus),
+}
+
+pub(super) fn classify_startup_exit(
+    status: Option<std::process::ExitStatus>,
+) -> StartupExitOutcome {
+    match status {
+        None => StartupExitOutcome::StillRunning,
+        Some(status) if status.success() => StartupExitOutcome::Succeeded,
+        Some(status) if status.code() == Some(crate::exit_code::COMPLETED_WITH_FAILURES) => {
+            StartupExitOutcome::CompletedWithFailures
+        }
+        Some(status) => StartupExitOutcome::Failed(status),
+    }
+}
+
+pub(super) async fn lookup_registered_job_id(
+    store_path: &Path,
+    input_path: &Path,
+) -> Option<String> {
+    let store_path = store_path.to_path_buf();
+    let target_input = input_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let store = JobStore::open(store_path).ok()?;
+        let summaries = store.list_job_summaries().ok()?;
+        summaries
+            .into_iter()
+            .find(|(job, _)| job.input_path == target_input)
+            .map(|(job, _)| job.id)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Estimate tokens and cost for an uploaded EPUB before the user commits to a
-/// run. Shares [`estimate_epub`](super::estimate::estimate_epub) with the CLI
-/// `estimate` command. The upload lives only inside a per-request private
-/// temp directory (SERVE-5): 0700 on Unix, unpredictable name, deleted on
-/// drop whether parsing succeeds, fails, or panics.
+/// run. Shares [`estimate_epub_with_options`](super::estimate::estimate_epub_with_options)
+/// with the CLI `estimate` command so profile, context, prompt rendering, and
+/// review settings match the launched translation run. The upload lives only
+/// inside a per-request private temp directory (SERVE-5): 0700 on Unix,
+/// unpredictable name, deleted on drop whether parsing succeeds, fails, or panics.
 async fn estimate_translate(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -238,14 +342,84 @@ async fn estimate_translate(
         return Ok(bad_request("unsupported provider"));
     }
     let model = field_value(&fields, "model");
-    let target = field_value(&fields, "target").unwrap_or_else(|| "Italian".to_string());
+    let source = field_value(&fields, "source");
+    let target = if fields.contains_key("target") {
+        let Some(target) = field_value(&fields, "target") else {
+            return Ok(bad_request("target language is required"));
+        };
+        target
+    } else {
+        "Italian".to_string()
+    };
+    let profile = match field_value(&fields, "profile") {
+        Some(raw) => match parse_dashboard_profile(&raw) {
+            Some(profile) => profile,
+            None => return Ok(bad_request("unsupported profile")),
+        },
+        None => bookforge_core::TranslationProfile::V1Fast,
+    };
+    let context_window = match field_value(&fields, "context_window") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if value <= 16 => value,
+            _ => {
+                return Ok(bad_request(
+                    "context_window must be an integer between 0 and 16",
+                ));
+            }
+        },
+        None => 3,
+    };
+    let qa = match field_value(&fields, "qa") {
+        Some(raw) => match parse_dashboard_qa(&raw) {
+            Some(mode) => Some(mode),
+            None => return Ok(bad_request("unsupported qa mode")),
+        },
+        None => None,
+    };
+    let double_check = match field_value(&fields, "double_check") {
+        Some(raw) => match parse_dashboard_double_check(&raw) {
+            Some(mode) => Some(mode),
+            None => return Ok(bad_request("unsupported double_check mode")),
+        },
+        None => None,
+    };
+    let compact_prompts = match field_value(&fields, "compact_prompts") {
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" => Some(true),
+            "false" | "0" | "off" => Some(false),
+            _ => return Ok(bad_request("invalid compact_prompts value")),
+        },
+        None => None,
+    };
     let provider_for_passes = provider.clone();
+    let provider_for_json = provider.clone();
 
     let result = tokio::task::spawn_blocking(move || {
         let temp = PrivateTempDir::create().context("failed to create a private temp directory")?;
         let path = temp.path.join("book.epub");
         write_private_file(&path, &bytes)?;
-        super::estimate::estimate_epub(&path, &target, &provider, model.as_deref(), None)
+        let options = super::estimate::EstimateOptions {
+            source_language: source.as_deref(),
+            target_language: &target,
+            provider: &provider,
+            model: model.as_deref(),
+            pricing_path: None,
+            profile,
+            max_segment_tokens: None,
+            context_tokens: None,
+            context_window,
+            context_budget_tokens: 1200,
+            context_scope: bookforge_core::config::ContextScope::Chapter,
+            compact_prompts,
+            qa,
+            double_check,
+            glossary: &[],
+            glossary_budget_tokens: 800,
+            glossary_format: bookforge_core::GlossaryFormat::Json,
+            style: &[],
+            entities: &[],
+        };
+        super::estimate::estimate_epub_with_options(&path, &options)
     })
     .await?;
 
@@ -266,16 +440,68 @@ async fn estimate_translate(
         (Some(primary), Some(surcharges)) => Some(primary + surcharges),
         _ => None,
     };
+    let cost_usd_range = match (est.cost_low_usd, est.cost_high_usd) {
+        (Some(low), Some(high)) => Some(json!({ "low": low, "high": high })),
+        _ => None,
+    };
     Ok(Json(json!({
         "segments": est.segments,
+        "primary_requests": est.primary_requests,
+        "source_tokens": est.source_tokens,
+        "prompt_overhead_tokens": est.prompt_overhead_tokens,
         "input_tokens": est.input_tokens,
         "output_tokens": est.output_tokens,
+        "output_tokens_low": est.output_tokens_low,
+        "output_tokens_high": est.output_tokens_high,
+        "provider": provider_for_json,
         "model": est.model,
+        "profile": est.profile.namespace_str(),
+        "context_window": est.context_window,
+        "compact_prompts": est.compact_prompts,
+        "qa": est.qa_mode.map(|mode| mode.as_str()).unwrap_or("all"),
+        "pricing_source": est.pricing_label,
+        "pricing_updated_at": est.pricing_updated_at,
         "cost_usd": est.cost_usd,
+        "cost_usd_primary": est.cost_usd,
+        "cost_usd_range": cost_usd_range,
         "est_cost_usd_passes": est_cost_usd_passes,
+        "est_cost_usd_optional_passes": surcharge_total,
         "est_cost_usd_total": est_cost_usd_total,
     }))
     .into_response())
+}
+
+fn parse_dashboard_profile(raw: &str) -> Option<bookforge_core::TranslationProfile> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "safe" => Some(bookforge_core::TranslationProfile::Safe),
+        "balanced" => Some(bookforge_core::TranslationProfile::Balanced),
+        "fastest" => Some(bookforge_core::TranslationProfile::Fastest),
+        "free-tier" | "free_tier" => Some(bookforge_core::TranslationProfile::FreeTier),
+        "turbo-text-only" | "turbo_text_only" => {
+            Some(bookforge_core::TranslationProfile::TurboTextOnly)
+        }
+        "v1-fast" | "v1_fast" => Some(bookforge_core::TranslationProfile::V1Fast),
+        _ => None,
+    }
+}
+
+fn parse_dashboard_qa(raw: &str) -> Option<crate::QaMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(crate::QaMode::Off),
+        "suspicious" => Some(crate::QaMode::Suspicious),
+        "all" => Some(crate::QaMode::All),
+        _ => None,
+    }
+}
+
+fn parse_dashboard_double_check(raw: &str) -> Option<bookforge_core::DoubleCheckMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(bookforge_core::DoubleCheckMode::Off),
+        "formatting" => Some(bookforge_core::DoubleCheckMode::Formatting),
+        "semantic" => Some(bookforge_core::DoubleCheckMode::Semantic),
+        "full" => Some(bookforge_core::DoubleCheckMode::Full),
+        _ => None,
+    }
 }
 
 fn supported_provider(provider: &str) -> bool {

@@ -19,6 +19,7 @@ pub use batch::{
     build_translation_batches, collect_repair_items, parse_batch_response, split_batch,
     translate_batches_with_callback, translate_batches_with_control,
 };
+pub use budget::{RenderedPrimaryEstimate, estimate_rendered_primary_requests};
 pub use concurrency::{AdaptiveLimiter, PauseSignal, PauseState};
 pub use double_check::{
     CorrectionItem, CorrectionRecord, CorrectionStatus, DoubleCheckItem, run_double_check,
@@ -30,9 +31,10 @@ pub use glossary_proposal::{
 };
 pub use prompt::{PromptLibrary, PromptTemplate, Rendered, Substitutions};
 pub use provider::{
-    CompletionRequest, CompletionResponse, FinishReason, LlmError, LlmProvider, MockMode,
-    MockProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderCapabilities,
-    RequestMetadata, ResponseFormat,
+    AttemptPhase, CompletionRequest, CompletionResponse, FinishReason, LlmError, LlmProvider,
+    MockMode, MockProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderCapabilities,
+    RequestMetadata, ResponseFormat, WireAttemptFinish, WireAttemptObserver, WireAttemptOutcome,
+    WireAttemptStart,
 };
 pub use qa_batch::{qa_segments_parallel, qa_segments_parallel_with_max_output_tokens};
 pub use rate_controller::{

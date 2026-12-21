@@ -11,6 +11,14 @@ use serde::{Deserialize, Serialize};
 
 pub trait ProgressSink: Send + Sync + 'static {
     fn emit(&self, event: ProgressEvent);
+
+    /// Wait for previously accepted events to reach the log before reading it.
+    /// Synchronous and in-memory consumers have no pending writes.
+    fn flush(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 pub struct NullProgressSink;

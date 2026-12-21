@@ -1,3 +1,4 @@
+mod accounting;
 mod audio_cost;
 mod checkpoint;
 mod commands;
@@ -39,10 +40,21 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, fmt};
 
+#[cfg(feature = "serve")]
+pub(crate) fn dashboard_version_label() -> String {
+    match option_env!("BOOKFORGE_REVISION") {
+        Some(rev) if rev.len() >= 7 => {
+            format!("v{} ({})", env!("CARGO_PKG_VERSION"), &rev[..7])
+        }
+        _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "bookforge",
-    version,
+    version = env!("CARGO_PKG_VERSION"),
+    long_version = option_env!("BOOKFORGE_LONG_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     about = "EPUB-first AI book translation tool",
     after_help = exit_codes_help_text()
 )]
@@ -342,11 +354,19 @@ pub fn install_panic_hook() {
 
 #[derive(Debug, Clone, clap::Args)]
 struct LanguageArgs {
-    #[arg(long)]
+    #[arg(long, value_parser = parse_language)]
     source: Option<String>,
 
-    #[arg(long)]
+    #[arg(long, value_parser = parse_language)]
     target: String,
+}
+
+fn parse_language(value: &str) -> Result<String, String> {
+    let language = value.trim();
+    if language.is_empty() {
+        return Err("language cannot be blank".into());
+    }
+    Ok(language.to_owned())
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -514,6 +534,55 @@ mod sweep_tests {
 mod tests {
     use super::*;
     use bookforge_core::config::TranslationProfile;
+
+    #[test]
+    fn translate_rejects_blank_languages_and_zero_limits_before_startup() {
+        let base = ["bookforge", "translate", "book.epub", "--target"];
+        for blank in ["", " ", "\t\n"] {
+            assert!(Cli::try_parse_from(base.into_iter().chain([blank])).is_err());
+            assert!(
+                Cli::try_parse_from(base.into_iter().chain(["Italian", "--source", blank]))
+                    .is_err()
+            );
+        }
+        for option in [
+            "--max-output-tokens",
+            "--batch-max-output-tokens",
+            "--model-context-tokens",
+            "--concurrency",
+            "--max-segment-tokens",
+            "--batch-target-tokens",
+            "--batch-max-items",
+            "--max-attempts",
+            "--provider-max-attempts",
+            "--validation-max-attempts",
+            "--qa-concurrency",
+            "--qa-batch-target-tokens",
+            "--double-check-concurrency",
+            "--double-check-batch-target-tokens",
+        ] {
+            let error =
+                Cli::try_parse_from(base.into_iter().chain(["Italian", option, "0"])).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{option}"
+            );
+        }
+        let cli = Cli::try_parse_from(base.into_iter().chain([
+            " Italian ",
+            "--context-window",
+            "0",
+            "--context-tokens",
+            "0",
+        ]))
+        .unwrap();
+        let Some(Command::Translate(args)) = cli.command else {
+            panic!("expected translate")
+        };
+        assert_eq!(args.language.target, "Italian");
+        assert_eq!(args.context_window, 0);
+    }
 
     #[test]
     fn translate_defaults_to_v1_fast_profile() {

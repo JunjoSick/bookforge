@@ -28,7 +28,7 @@ mod capture;
 mod escalation;
 mod execution;
 mod planning;
-mod rendering;
+pub(crate) mod rendering;
 
 use capture::{capture_failed_batch_response, prompt_for_capture};
 #[cfg(test)]

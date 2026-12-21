@@ -296,7 +296,9 @@ fn provider_error_kind(error: &LlmError) -> bookforge_core::config::ProviderErro
         LlmError::Http(e) if e.is_timeout() => ProviderErrorKind::Timeout,
         LlmError::Http(_) => ProviderErrorKind::Client,
         LlmError::InvalidResponse(_) | LlmError::Json(_) => ProviderErrorKind::InvalidResponse,
-        LlmError::Provider(_) | LlmError::RequestTooLarge(_) => ProviderErrorKind::Client,
+        LlmError::Provider(_) | LlmError::RequestTooLarge(_) | LlmError::BudgetExceeded(_) => {
+            ProviderErrorKind::Client
+        }
     }
 }
 
@@ -665,6 +667,8 @@ where
     let mut retry_ledger = BatchRetryLedger::default();
     let mut completed_requests_by_batch: HashMap<String, usize> = HashMap::new();
     let mut stop_dispatch = false;
+    let mut unattempted_segment_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut runtime_sizer: Option<(u64, bool, BatchSizer)> = None;
     let mut repartitioned_revision: Option<u64> = None;
 
@@ -1077,9 +1081,22 @@ where
             drop(request_permit);
 
             let result = match result {
+                BatchWorkerResult::Provider(Err(LlmError::BudgetExceeded(_))) => {
+                    stop_dispatch = true;
+                    unattempted_segment_ids
+                        .extend(batch.items.iter().map(|item| item.segment_id.0.clone()));
+                    unblock_fence_for_batch_failure(
+                        config.context_registry.as_deref(),
+                        &segments_by_id,
+                        &batch.items,
+                    );
+                    continue;
+                }
                 BatchWorkerResult::Provider(result) => result,
                 BatchWorkerResult::StoppedUnfinished => {
                     stop_dispatch = true;
+                    unattempted_segment_ids
+                        .extend(batch.items.iter().map(|item| item.segment_id.0.clone()));
                     unblock_fence_for_batch_failure(
                         config.context_registry.as_deref(),
                         &segments_by_id,
@@ -1701,9 +1718,12 @@ where
                 }
             }
         }
-        // Requeued batches were drained inside the same dispatch/join loop
-        // above, so `pending_queue` is empty here by construction; nothing
-        // survives to a hypothetical second round.
+        // Record any remaining undispatched batches when dispatch stopped early
+        // so partial multi-batch segments stay pending for resume instead of
+        // being misclassified as NeedsReview block mismatches.
+        for batch in pending_queue.drain(..) {
+            unattempted_segment_ids.extend(batch.items.into_iter().map(|item| item.segment_id.0));
+        }
     }
 
     progress.emit(bookforge_core::ProgressEvent::Warning {
@@ -2249,6 +2269,13 @@ where
                                         source_checksum: None,
                                         runtime_config_revision,
                                         provider_max_attempts,
+                                        batch_id: Some(repair_batch.id.clone()),
+                                        segment_ids: repair_batch
+                                            .items
+                                            .iter()
+                                            .map(|item| item.segment_id.0.clone())
+                                            .collect(),
+                                        phase: Some(crate::AttemptPhase::Repair),
                                     },
                                 })
                                 .await
@@ -2364,6 +2391,10 @@ where
                     ),
                     timestamp_ms: bookforge_core::progress::now_ms(),
                 });
+                continue;
+            }
+            if matches!(result, Err(LlmError::BudgetExceeded(_))) {
+                repair_stopped = true;
                 continue;
             }
 
@@ -2551,17 +2582,27 @@ where
         });
     }
 
-    let mut translations: Vec<SegmentTranslation> = segment_translations.into_values().collect();
+    let raw_translations: Vec<SegmentTranslation> = segment_translations.into_values().collect();
+    let mut translations = Vec::with_capacity(raw_translations.len());
 
-    for translation in &mut translations {
+    for mut translation in raw_translations {
         if let Some(usage) = usage_by_segment.get(&translation.segment_id.0) {
-            usage.apply(translation);
+            usage.apply(&mut translation);
         }
         let (ordered_blocks, missing, extra, duplicate) = order_blocks_by_segment(
             &translation.block_ids,
             std::mem::take(&mut translation.blocks),
         );
         translation.blocks = ordered_blocks;
+
+        if !missing.is_empty()
+            && extra.is_empty()
+            && duplicate.is_empty()
+            && translation.status == SegmentStatus::Succeeded
+            && unattempted_segment_ids.contains(&translation.segment_id.0)
+        {
+            continue;
+        }
 
         if (!missing.is_empty() || !extra.is_empty() || !duplicate.is_empty())
             && (translation.status == SegmentStatus::Succeeded || !translation.blocks.is_empty())
@@ -2570,7 +2611,7 @@ where
             let error = format!(
                 "batch translation block mismatch: missing={missing:?}, extra={extra:?}, duplicate={duplicate:?}",
             );
-            append_translation_error(translation, &error);
+            append_translation_error(&mut translation, &error);
             // A whole-segment structural failure gets the same block-level
             // vocabulary the per-item validation failures carry: one finding
             // per affected block plus the unattributed summary line.
@@ -2578,6 +2619,7 @@ where
                 &missing, &extra, &duplicate, &error,
             ));
         }
+        translations.push(translation);
     }
 
     progress.emit(bookforge_core::ProgressEvent::Warning {
@@ -2756,6 +2798,9 @@ async fn translate_one_batch_with_evidence(
                 source_checksum: None,
                 runtime_config_revision,
                 provider_max_attempts,
+                batch_id: Some(batch.id.clone()),
+                segment_ids: batch.items.iter().map(|i| i.segment_id.0.clone()).collect(),
+                phase: None,
             },
         })
         .await;

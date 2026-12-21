@@ -46,6 +46,15 @@ use crate::{
     default_output_path,
 };
 
+pub(crate) fn producer() -> String {
+    format!(
+        "BookForge {} ({}, marker schema {})",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("BOOKFORGE_REVISION").unwrap_or("unknown revision"),
+        bookforge_core::segment::INLINE_MARKER_SCHEMA_VERSION
+    )
+}
+
 pub mod args;
 mod cache;
 mod checkpointing;
@@ -65,19 +74,18 @@ use checkpointing::finalize_writer;
 pub(crate) use engine::{CheckpointRunContext, run_checkpointed_translation};
 use engine::{record_glossary_telemetry, run_checkpointed_translation_instrumented};
 #[cfg(test)]
+pub(crate) use finalization::mark_job_finished;
+#[cfg(test)]
 use finalization::suspicious_qa_candidates;
 pub(crate) use finalization::{
-    apply_double_check_corrections, job_was_stopped, mark_job_finished,
-    persist_corrected_translations, print_stopped_resume_hint,
-    qa_reviews_for_mode_with_max_output_tokens,
+    apply_double_check_corrections, job_was_stopped, persist_corrected_translations,
+    print_stopped_resume_hint, qa_reviews_for_mode_with_max_output_tokens,
 };
 use finalization::{finish_translation_pipeline, mark_unfinished_segments_failed};
 use orchestration::human_stdout_enabled;
 pub use orchestration::run;
 use reporting::print_summary_rebuild_and_report;
-pub(crate) use reporting::{
-    print_run_summary, rebuild_options_from_snapshot, regenerate_report_after_correction,
-};
+pub(crate) use reporting::{print_run_summary, rebuild_options_from_snapshot};
 use settings::{
     apply_plan_recommendations, apply_provider_preset, resolve_settings,
     retry_amplification_warning,
@@ -860,6 +868,7 @@ pub(crate) async fn run_fallback_pass(
     primary_run_config: &TranslationRunConfig,
     control: Option<&mut crate::control::ControlFilePoller<'_>>,
     progress: Arc<dyn bookforge_core::ProgressSink>,
+    ledger: Option<&crate::accounting::JobLedgerHandle>,
     print_stdout: bool,
 ) -> Result<Vec<SegmentTranslation>> {
     let telemetry = TelemetryLog::new();
@@ -878,6 +887,7 @@ pub(crate) async fn run_fallback_pass(
         progress,
         &telemetry,
         &glossary_rules,
+        ledger,
         print_stdout,
     )
     .await
@@ -901,6 +911,7 @@ pub(crate) async fn run_fallback_pass_instrumented(
         String,
         Vec<bookforge_core::glossary::GlossarySelectionRule>,
     >,
+    ledger: Option<&crate::accounting::JobLedgerHandle>,
     print_stdout: bool,
 ) -> Result<Vec<SegmentTranslation>> {
     let Some(fallback_config) = fallback_config else {
@@ -1006,7 +1017,11 @@ pub(crate) async fn run_fallback_pass_instrumented(
 
     let translation_result = match provider_str {
         "mock" => {
-            let fallback = MockProvider::new(mock_mode(model_str), &run_config.target_language);
+            let mut fallback = MockProvider::new(mock_mode(model_str), &run_config.target_language);
+            if let Some(ledger) = ledger {
+                fallback = fallback
+                    .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Fallback));
+            }
             translate_and_checkpoint(
                 ProgressRequestProvider::new_with_prefix(fallback, progress, Some("fallback")),
                 &candidates,
@@ -1030,9 +1045,13 @@ pub(crate) async fn run_fallback_pass_instrumented(
                 settings.provider.max_idle_per_host,
                 settings.provider.json_mode,
             )?;
-            let fallback =
+            let mut fallback =
                 OpenAiCompatibleProvider::new_with_cancel(provider_config, cancel_token.clone())
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(ledger) = ledger {
+                fallback = fallback
+                    .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Fallback));
+            }
             translate_and_checkpoint(
                 ProgressRequestProvider::new_with_prefix(fallback, progress, Some("fallback")),
                 &candidates,
@@ -1417,6 +1436,7 @@ fn classify_error(e: &LlmError) -> &'static str {
         LlmError::HttpStatus { .. } => "client",
         LlmError::Provider(_) => "provider",
         LlmError::RequestTooLarge(_) => "request_budget",
+        LlmError::BudgetExceeded(_) => "job_budget",
         LlmError::InvalidResponse(_) => "invalid_response",
         LlmError::Json(_) => "json",
     }

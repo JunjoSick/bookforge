@@ -4,25 +4,26 @@ BookForge benchmarks should record both wall-clock time and the event-log counte
 
 ## Mock Smoke Benchmark
 
-Use the deterministic mock provider to verify the release path without network access:
+Run `scripts/bench-mock.sh` from a checkout with Python 3.11+, Git and Rust.
+The script builds the locked release CLI before timing it. Cargo needs its
+dependencies available. The mock provider runs locally.
 
-```bash
-scripts/bench-mock.sh
-```
+Each invocation prints a new private temporary directory containing the
+generated EPUB, job stores, event logs, output books and `benchmark.json`.
+The summary records the revision, Rust version, profile, fixture SHA-256,
+elapsed time, segment count, cache hits, request counts and latency percentiles.
 
-The script writes:
+- **Cold** starts with an empty store.
+- **Warm** repeats the same input and settings in the first store.
+- **Resume** uses a second store. The first request waits for a stop command.
+  After the worker exits, the timer measures only the resume command.
 
-```txt
-/tmp/bookforge-bench-events.jsonl
-/tmp/bookforge-bench.epub
-```
-
-By default the script uses `tests/fixtures/tiny.epub`, or `test/test.epub` when present in a local ignored workspace. Set `BOOKFORGE_BENCH_INPUT` to point at any tiny local EPUB fixture. Optional overrides:
-
-```bash
-BOOKFORGE_BENCH_EVENTS=/tmp/events.jsonl
-BOOKFORGE_BENCH_OUTPUT=/tmp/output.epub
-```
+The default fixture is deterministic. Override it with `BOOKFORGE_BENCH_INPUT`
+for a local book with several segments. Optional `BOOKFORGE_BENCH_EVENTS` and
+`BOOKFORGE_BENCH_OUTPUT` paths receive copies of the cold log and book.
+Existing files are never replaced. The temporary directory retains a copy of
+the input, so remove it when finished with private material. These measurements
+exercise local workflow overhead and cannot predict paid-provider throughput.
 
 ## Metrics To Capture
 

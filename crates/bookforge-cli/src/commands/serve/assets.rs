@@ -115,8 +115,10 @@ pub(super) fn assemble_dashboard_html(template: &str, css: &str, js: &str) -> St
     let template = template.replace("\r\n", "\n");
     let css = css.replace("\r\n", "\n");
     let js = js.replace("\r\n", "\n");
+    let version = crate::dashboard_version_label();
 
     template
+        .replace("{{BOOKFORGE_DASHBOARD_VERSION}}", &version)
         .replace("{{BOOKFORGE_DASHBOARD_CSS}}", &css)
         .replace("{{BOOKFORGE_DASHBOARD_JS}}", &js)
 }
