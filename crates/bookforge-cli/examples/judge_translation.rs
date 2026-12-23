@@ -1111,7 +1111,7 @@ fn build_text_scorer(args: &Args, endpoint: &Endpoint) -> Result<TextScorer> {
         model: endpoint.model.clone(),
         timeout_seconds: args.timeout_seconds,
         provider_max_attempts: 3,
-        thinking_disabled: true,
+        reasoning_mode: bookforge_core::ReasoningMode::Off,
         retry_after_policy: RetryAfterPolicy::JitteredExponential,
         max_backoff_seconds: 30,
         max_idle_per_host: 4,

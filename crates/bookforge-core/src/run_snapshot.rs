@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use crate::{
     BatchConfig, BilingualMode, BilingualStyle, DoubleCheckConfig, JsonMode, ProviderPreset,
-    ProviderRuntimeConfig, QaRunConfig, ResolvedRunSettings, RetryAfterPolicy, SchedulerConfig,
-    SegmentationConfig, TranslationProfile,
+    ProviderRuntimeConfig, QaRunConfig, ReasoningMode, ResolvedRunSettings, RetryAfterPolicy,
+    SchedulerConfig, SegmentationConfig, TranslationProfile,
     config::ContextScope,
     glossary::{GlossaryFormat, GlossaryTerm},
     segment::{CacheIdentity, Segment},
@@ -232,7 +232,7 @@ impl RunConfigSnapshot {
             bilingual_mode: self.bilingual_mode,
             bilingual_separator: self.bilingual_separator.clone(),
             bilingual_style: self.bilingual_style,
-            thinking_disabled: self.settings.provider.thinking_disabled,
+            reasoning_mode: self.settings.provider.effective_reasoning_mode(),
             max_output_tokens: self.settings.provider.max_output_tokens,
             batch_max_output_tokens: self.settings.provider.batch_max_output_tokens,
             json_mode: self.settings.provider.json_mode,
@@ -371,11 +371,22 @@ pub struct ProviderRuntimeConfigSnapshot {
     pub retry_after_policy: RetryAfterPolicy,
     pub max_backoff_seconds: u64,
     pub thinking_disabled: bool,
+    /// Explicit reasoning/thinking mode; absent in snapshots written before
+    /// `ReasoningMode` existed (where `thinking_disabled` determines `Off` vs `Auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_mode: Option<ReasoningMode>,
     pub model_context_tokens: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub batch_max_output_tokens: Option<u32>,
     pub json_mode: JsonMode,
     pub max_idle_per_host: usize,
+}
+
+impl ProviderRuntimeConfigSnapshot {
+    pub fn effective_reasoning_mode(&self) -> ReasoningMode {
+        self.reasoning_mode
+            .unwrap_or_else(|| ReasoningMode::from_thinking_disabled(self.thinking_disabled))
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -385,6 +396,9 @@ pub struct QaRunConfigSnapshot {
     /// Saved QA response cap; absent in snapshots written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Saved QA reasoning mode; absent in older snapshots (defaults to `Off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_mode: Option<ReasoningMode>,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub base_url: Option<String>,
@@ -430,7 +444,8 @@ impl ResolvedRunSettingsSnapshot {
                 validation_max_attempts: settings.provider.validation_max_attempts,
                 retry_after_policy: settings.provider.retry_after_policy,
                 max_backoff_seconds: settings.provider.max_backoff_seconds,
-                thinking_disabled: settings.provider.thinking_disabled,
+                thinking_disabled: settings.provider.reasoning_mode.is_disabled(),
+                reasoning_mode: Some(settings.provider.reasoning_mode),
                 model_context_tokens: settings.provider.model_context_tokens,
                 max_output_tokens: settings.provider.max_output_tokens,
                 batch_max_output_tokens: settings.provider.batch_max_output_tokens,
@@ -444,6 +459,7 @@ impl ResolvedRunSettingsSnapshot {
                 concurrency: settings.qa.concurrency,
                 batch_target_tokens: settings.qa.batch_target_tokens,
                 max_output_tokens: settings.qa.max_output_tokens,
+                reasoning_mode: settings.qa.reasoning_mode,
                 model: settings.qa.model.clone(),
                 provider: settings.qa.provider.clone(),
                 base_url: settings.qa.base_url.clone(),
@@ -488,7 +504,7 @@ impl ResolvedRunSettingsSnapshot {
                 validation_max_attempts: self.provider.validation_max_attempts,
                 retry_after_policy: self.provider.retry_after_policy,
                 max_backoff_seconds: self.provider.max_backoff_seconds,
-                thinking_disabled: self.provider.thinking_disabled,
+                reasoning_mode: self.provider.effective_reasoning_mode(),
                 model_context_tokens: self.provider.model_context_tokens,
                 max_output_tokens: self.provider.max_output_tokens,
                 batch_max_output_tokens: self.provider.batch_max_output_tokens,
@@ -502,6 +518,7 @@ impl ResolvedRunSettingsSnapshot {
                 concurrency: self.qa.concurrency,
                 batch_target_tokens: self.qa.batch_target_tokens,
                 max_output_tokens: self.qa.max_output_tokens,
+                reasoning_mode: self.qa.reasoning_mode,
                 model: self.qa.model.clone(),
                 provider: self.qa.provider.clone(),
                 base_url: self.qa.base_url.clone(),
@@ -635,6 +652,7 @@ mod tests {
                     retry_after_policy: RetryAfterPolicy::JitteredExponential,
                     max_backoff_seconds: 30,
                     thinking_disabled: false,
+                    reasoning_mode: None,
                     model_context_tokens: None,
                     max_output_tokens: None,
                     batch_max_output_tokens: None,
@@ -646,6 +664,7 @@ mod tests {
                 adaptive_concurrency: true,
                 qa: QaRunConfigSnapshot {
                     max_output_tokens: None,
+                    reasoning_mode: None,
                     concurrency: 8,
                     batch_target_tokens: 8_000,
                     model: None,
@@ -851,6 +870,59 @@ mod tests {
         // must still differ (same snapshot, different prompt inputs).
         let rendered_difference = identity(&segment, &inputs_b);
         assert_ne!(a.fingerprint(), rendered_difference.fingerprint());
+    }
+
+    #[test]
+    fn provider_snapshot_preserves_legacy_thinking_disabled_and_roundtrips_reasoning_mode() {
+        // Legacy snapshots have only `thinking_disabled` and omit `reasoning_mode`.
+        let legacy_off: ProviderRuntimeConfigSnapshot = serde_json::from_str(
+            r#"{
+                "timeout_seconds": 120,
+                "provider_max_attempts": 2,
+                "validation_max_attempts": 1,
+                "retry_after_policy": "JitteredExponential",
+                "max_backoff_seconds": 30,
+                "thinking_disabled": true,
+                "model_context_tokens": null,
+                "max_output_tokens": null,
+                "batch_max_output_tokens": null,
+                "json_mode": "Auto",
+                "max_idle_per_host": 32
+            }"#,
+        )
+        .expect("legacy snapshot with thinking_disabled=true should deserialize");
+        assert_eq!(legacy_off.effective_reasoning_mode(), ReasoningMode::Off);
+
+        let legacy_auto: ProviderRuntimeConfigSnapshot = serde_json::from_str(
+            r#"{
+                "timeout_seconds": 120,
+                "provider_max_attempts": 2,
+                "validation_max_attempts": 1,
+                "retry_after_policy": "JitteredExponential",
+                "max_backoff_seconds": 30,
+                "thinking_disabled": false,
+                "model_context_tokens": null,
+                "max_output_tokens": null,
+                "batch_max_output_tokens": null,
+                "json_mode": "Auto",
+                "max_idle_per_host": 32
+            }"#,
+        )
+        .expect("legacy snapshot with thinking_disabled=false should deserialize");
+        assert_eq!(legacy_auto.effective_reasoning_mode(), ReasoningMode::Auto);
+
+        let mut settings = crate::TranslationProfile::Balanced.resolve();
+        settings.provider.reasoning_mode = ReasoningMode::High;
+        let snap = ResolvedRunSettingsSnapshot::from_settings(&settings);
+        assert!(!snap.provider.thinking_disabled);
+        assert_eq!(snap.provider.reasoning_mode, Some(ReasoningMode::High));
+        let json = serde_json::to_string(&snap).expect("serialize snapshot");
+        let roundtripped: ResolvedRunSettingsSnapshot =
+            serde_json::from_str(&json).expect("deserialize snapshot");
+        assert_eq!(
+            roundtripped.to_settings().provider.reasoning_mode,
+            ReasoningMode::High
+        );
     }
 
     fn snapshot_fixture_settings() -> ResolvedRunSettingsSnapshot {

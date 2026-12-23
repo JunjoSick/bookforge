@@ -211,6 +211,9 @@ struct AppState {
     /// Recently fetched public voice metadata. API keys remain exclusively in
     /// `keys` (or the provider environment) and are never cached here.
     elevenlabs_voices: Arc<Mutex<Option<ElevenLabsVoiceCache>>>,
+    /// Recently fetched live model catalogs per `(provider, endpoint, has_auth)`.
+    /// Stores only public model metadata (ids, labels, context lengths, prices).
+    provider_models_cache: Arc<Mutex<HashMap<ProviderModelsCacheKey, ProviderModelsCacheEntry>>>,
     /// Browser-launched audiobook operations that can still be cancelled.
     audio_cancels: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
     /// Path to the job store's sqlite database, resolved once when the server
@@ -249,6 +252,10 @@ struct AppState {
     /// Test hook for proving spawn-failure cleanup without executing a child.
     #[cfg(test)]
     retry_fail_spawns: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Test hook overriding the upstream base URL for `/api/providers/models`
+    /// so loopback mock tests can run without weakening production HTTPS checks.
+    #[cfg(test)]
+    provider_models_base_url_override: Option<String>,
 }
 
 #[cfg(test)]
@@ -258,6 +265,21 @@ type CapturedChildEnvironment = HashMap<OsString, Option<OsString>>;
 struct ElevenLabsVoiceCache {
     fetched_at: Instant,
     voices: Vec<bookforge_audio::ElevenLabsVoice>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ProviderModelsCacheKey {
+    provider: String,
+    endpoint: String,
+    authenticated: bool,
+}
+
+#[derive(Clone)]
+struct ProviderModelsCacheEntry {
+    fetched_at: Instant,
+    fetched_at_ms: u64,
+    live_count: usize,
+    models: Vec<options::ProviderModelItem>,
 }
 
 /// The default job store path, relative to the current directory — identical
@@ -552,6 +574,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         upload_dir: PathBuf::from(UPLOAD_DIR),
         keys: Arc::new(Mutex::new(HashMap::new())),
         elevenlabs_voices: Arc::new(Mutex::new(None)),
+        provider_models_cache: Arc::new(Mutex::new(HashMap::new())),
         audio_cancels: Arc::new(Mutex::new(HashMap::new())),
         store_path: default_store_path(),
         runtime_lease_stale_after: crate::control::RUNTIME_LEASE_STALE_AFTER,
@@ -565,6 +588,8 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         retry_launches: None,
         #[cfg(test)]
         retry_fail_spawns: None,
+        #[cfg(test)]
+        provider_models_base_url_override: None,
     };
 
     let app = dashboard_router(state);

@@ -1075,7 +1075,7 @@ pub struct OpenAiCompatibleConfig {
     pub model: String,
     pub timeout_seconds: u64,
     pub provider_max_attempts: usize,
-    pub thinking_disabled: bool,
+    pub reasoning_mode: bookforge_core::ReasoningMode,
     pub retry_after_policy: RetryAfterPolicy,
     pub max_backoff_seconds: u64,
     pub max_idle_per_host: usize,
@@ -1090,7 +1090,7 @@ impl OpenAiCompatibleConfig {
             model: model.unwrap_or_else(|| "deepseek-v4-flash".to_string()),
             timeout_seconds: 120,
             provider_max_attempts: 6,
-            thinking_disabled: false,
+            reasoning_mode: bookforge_core::ReasoningMode::Auto,
             retry_after_policy: RetryAfterPolicy::JitteredExponential,
             max_backoff_seconds: 60,
             max_idle_per_host: 32,
@@ -1237,26 +1237,71 @@ impl OpenAiCompatibleProvider {
             body["max_tokens"] = json!(limit);
         }
 
-        if self.config.thinking_disabled {
-            match reasoning_control_for_config(&self.config) {
-                ReasoningControl::OpenRouter => {
-                    body["reasoning"] = json!({"enabled": false});
+        match self.config.reasoning_mode {
+            bookforge_core::ReasoningMode::Auto => {}
+            bookforge_core::ReasoningMode::Off => {
+                match reasoning_control_for_config(&self.config) {
+                    ReasoningControl::OpenRouter => {
+                        body["reasoning"] = json!({"enabled": false});
+                    }
+                    ReasoningControl::OpenAi => {
+                        body["reasoning_effort"] = json!("none");
+                    }
+                    ReasoningControl::DeepSeek => {
+                        body["thinking"] = json!({"type": "disabled"});
+                    }
+                    ReasoningControl::Unsupported => {
+                        if !self.thinking_warning_emitted.swap(true, Ordering::Relaxed) {
+                            warn!(
+                                base_url = %self.config.base_url,
+                                model = %self.config.model,
+                                "provider: thinking suppression was requested, but this \
+                                 OpenAI-compatible endpoint has no recognized suppression \
+                                 parameter; sending no thinking/reasoning field"
+                            );
+                        }
+                    }
                 }
-                ReasoningControl::OpenAi => {
-                    body["reasoning_effort"] = json!("none");
-                }
-                ReasoningControl::DeepSeek => {
-                    body["thinking"] = json!({"type": "disabled"});
-                }
-                ReasoningControl::Unsupported => {
-                    if !self.thinking_warning_emitted.swap(true, Ordering::Relaxed) {
-                        warn!(
-                            base_url = %self.config.base_url,
-                            model = %self.config.model,
-                            "provider: thinking suppression was requested, but this \
-                             OpenAI-compatible endpoint has no recognized suppression \
-                             parameter; sending no thinking/reasoning field"
-                        );
+            }
+            mode @ (bookforge_core::ReasoningMode::On
+            | bookforge_core::ReasoningMode::Low
+            | bookforge_core::ReasoningMode::Medium
+            | bookforge_core::ReasoningMode::High) => {
+                match reasoning_control_for_config(&self.config) {
+                    ReasoningControl::OpenRouter => {
+                        body["reasoning"] = match mode {
+                            bookforge_core::ReasoningMode::On => json!({"enabled": true}),
+                            bookforge_core::ReasoningMode::Low => json!({"effort": "low"}),
+                            bookforge_core::ReasoningMode::Medium => json!({"effort": "medium"}),
+                            bookforge_core::ReasoningMode::High => json!({"effort": "high"}),
+                            bookforge_core::ReasoningMode::Auto
+                            | bookforge_core::ReasoningMode::Off => unreachable!(),
+                        };
+                    }
+                    ReasoningControl::OpenAi => {
+                        body["reasoning_effort"] = match mode {
+                            bookforge_core::ReasoningMode::On
+                            | bookforge_core::ReasoningMode::Medium => json!("medium"),
+                            bookforge_core::ReasoningMode::Low => json!("low"),
+                            bookforge_core::ReasoningMode::High => json!("high"),
+                            bookforge_core::ReasoningMode::Auto
+                            | bookforge_core::ReasoningMode::Off => unreachable!(),
+                        };
+                    }
+                    ReasoningControl::DeepSeek => {
+                        body["thinking"] = json!({"type": "enabled"});
+                    }
+                    ReasoningControl::Unsupported => {
+                        if !self.thinking_warning_emitted.swap(true, Ordering::Relaxed) {
+                            warn!(
+                                base_url = %self.config.base_url,
+                                model = %self.config.model,
+                                reasoning_mode = mode.as_str(),
+                                "provider: explicit reasoning was requested, but this \
+                                 OpenAI-compatible endpoint has no recognized reasoning \
+                                 parameter; sending no thinking/reasoning field"
+                            );
+                        }
                     }
                 }
             }
@@ -2186,28 +2231,40 @@ fn parse_finish_reason(value: &str) -> FinishReason {
 /// * Dedicated reasoners (`deepseek-reasoner`-style IDs, the OpenAI
 ///   o-series) always consume output tokens for hidden reasoning, toggle or
 ///   no toggle, and keep their unconditional treatment.
-/// * DeepSeek V4 chat tiers (`v4-flash`, `v4-pro`) merely **default** to
-///   thinking per DeepSeek's published docs (api-docs.deepseek.com,
-///   "Models & Pricing" / "Thinking Mode", checked 2026-08-26), toggled via
-///   `{"thinking": {"type": ...}}`. For those the caller must confirm
-///   thinking wasn't disabled before treating the model as reasoning — see
-///   `new_with_cancel` and the BookForge presets that ship
-///   `thinking_disabled: true`.
+/// * DeepSeek V4 chat tiers (`v4-flash`, `v4.1-flash`, `v4-pro`, `v4.1-pro`)
+///   merely **default** to thinking per DeepSeek's published docs
+///   (api-docs.deepseek.com, "Models & Pricing" / "Thinking Mode", checked
+///   2026-08-26), toggled via `{"thinking": {"type": ...}}`. For those the
+///   caller must confirm thinking wasn't disabled before treating the model as
+///   reasoning — see `new_with_cancel` and the BookForge presets that ship
+///   `reasoning_mode: ReasoningMode::Off`.
 ///
-/// Gateway IDs (`deepseek/deepseek-v4-pro`, `openai/o3-mini`) are classified
-/// by their final path component. The `deepseek-flash` / `deepseek-pro`
-/// aliases and the GPT-5/GPT-6 families also default to reasoning and honor
-/// the disable toggle.
-fn model_ships_with_thinking(model: &str) -> bool {
+/// Gateway IDs (`deepseek/deepseek-v4-pro`, `deepseek/deepseek-v4.1-flash`,
+/// `openai/o3-mini`) are classified by their final path component. The
+/// `deepseek-flash` / `deepseek-pro` aliases and the GPT-5/GPT-6 families also
+/// default to reasoning and honor the disable toggle.
+pub fn model_ships_with_thinking(model: &str) -> bool {
     let lower = model.to_lowercase();
     let name = model_base_name(&lower);
     model_is_dedicated_reasoner(name)
         || lower.contains("v4-flash")
         || lower.contains("v4-pro")
-        || name.starts_with("deepseek-v4-")
+        || lower.contains("v4.1-flash")
+        || lower.contains("v4.1-pro")
+        || name
+            .strip_prefix("deepseek-v4")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || rest.starts_with('.'))
         || matches!(name, "deepseek-flash" | "deepseek-pro")
         || name.starts_with("gpt-5")
         || name.starts_with("gpt-6")
+}
+
+/// Whether a full (possibly gateway-prefixed) model ID names a dedicated
+/// reasoner whose output budget always includes reasoning regardless of a
+/// disable toggle.
+pub fn model_is_dedicated_reasoner_id(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    model_is_dedicated_reasoner(model_base_name(&lower))
 }
 
 /// Final path component of a (lowercased) model ID.
@@ -2230,11 +2287,24 @@ fn model_is_dedicated_reasoner(name: &str) -> bool {
 /// Whether the initial classification treats this config as a reasoning
 /// deployment. Dedicated reasoners ignore the disable toggle (their budget
 /// is spent regardless of whether the suppression parameter lands);
-/// default-thinking chat tiers honor it.
+/// default-thinking chat tiers honor `Off`, and explicit opt-in modes (`On`,
+/// `Low`, `Medium`, `High`) pre-classify as reasoning on supported endpoints
+/// so the first request gets the reasoning timeout floor and output budget.
 fn bootstrapped_reasoning(config: &OpenAiCompatibleConfig) -> bool {
     let lower = config.model.to_lowercase();
     let dedicated = model_is_dedicated_reasoner(model_base_name(&lower));
-    dedicated || (model_ships_with_thinking(&config.model) && !config.thinking_disabled)
+    dedicated
+        || match config.reasoning_mode {
+            bookforge_core::ReasoningMode::Off => false,
+            bookforge_core::ReasoningMode::Auto => model_ships_with_thinking(&config.model),
+            bookforge_core::ReasoningMode::On
+            | bookforge_core::ReasoningMode::Low
+            | bookforge_core::ReasoningMode::Medium
+            | bookforge_core::ReasoningMode::High => {
+                reasoning_control_for_config(config) != ReasoningControl::Unsupported
+                    || model_ships_with_thinking(&config.model)
+            }
+        }
 }
 
 fn local_api_key_is_optional(name: &str) -> bool {
@@ -2288,7 +2358,12 @@ mod tests {
     }
 
     fn offline_provider(base_url: &str, model: &str) -> OpenAiCompatibleProvider {
-        offline_provider_with_key(base_url, "BOOKFORGE_OFFLINE_TEST_API_KEY", model)
+        offline_provider_with_reasoning(
+            base_url,
+            "BOOKFORGE_OFFLINE_TEST_API_KEY",
+            model,
+            bookforge_core::ReasoningMode::Off,
+        )
     }
 
     fn offline_provider_with_key(
@@ -2296,13 +2371,27 @@ mod tests {
         api_key_env: &str,
         model: &str,
     ) -> OpenAiCompatibleProvider {
+        offline_provider_with_reasoning(
+            base_url,
+            api_key_env,
+            model,
+            bookforge_core::ReasoningMode::Off,
+        )
+    }
+
+    fn offline_provider_with_reasoning(
+        base_url: &str,
+        api_key_env: &str,
+        model: &str,
+        reasoning_mode: bookforge_core::ReasoningMode,
+    ) -> OpenAiCompatibleProvider {
         OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
             base_url: base_url.to_string(),
             api_key_env: api_key_env.to_string(),
             model: model.to_string(),
             timeout_seconds: 10,
             provider_max_attempts: 1,
-            thinking_disabled: true,
+            reasoning_mode,
             retry_after_policy: RetryAfterPolicy::None,
             max_backoff_seconds: 1,
             max_idle_per_host: 1,
@@ -2400,6 +2489,124 @@ mod tests {
         );
     }
 
+    #[test]
+    fn explicit_reasoning_modes_emit_provider_specific_payloads() {
+        use bookforge_core::ReasoningMode;
+
+        // Auto omits reasoning parameters on every provider.
+        for (url, model) in [
+            (
+                "https://openrouter.ai/api/v1",
+                "deepseek/deepseek-v4.1-flash",
+            ),
+            ("https://api.deepseek.com/v1", "deepseek-v4.1-flash"),
+            ("https://api.openai.com/v1", "gpt-5.6-terra"),
+        ] {
+            let provider = offline_provider_with_reasoning(
+                url,
+                "BOOKFORGE_OFFLINE_TEST_API_KEY",
+                model,
+                ReasoningMode::Auto,
+            );
+            let body = provider.request_body(&offline_request());
+            assert!(body.get("reasoning").is_none(), "{url}");
+            assert!(body.get("reasoning_effort").is_none(), "{url}");
+            assert!(body.get("thinking").is_none(), "{url}");
+        }
+
+        // OpenRouter supports boolean on/off and explicit effort tiers.
+        for (mode, expected) in [
+            (ReasoningMode::On, json!({"enabled": true})),
+            (ReasoningMode::Low, json!({"effort": "low"})),
+            (ReasoningMode::Medium, json!({"effort": "medium"})),
+            (ReasoningMode::High, json!({"effort": "high"})),
+        ] {
+            let provider = offline_provider_with_reasoning(
+                "https://openrouter.ai/api/v1",
+                "OPENROUTER_API_KEY",
+                "deepseek/deepseek-v4.1-flash",
+                mode,
+            );
+            assert!(
+                provider.is_reasoning(),
+                "explicit {mode:?} should bootstrap reasoning"
+            );
+            let body = provider.request_body(&offline_request());
+            assert_eq!(body["reasoning"], expected, "{mode:?}");
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(body.get("thinking").is_none());
+        }
+
+        // DeepSeek maps all explicit-on modes to `thinking.type = "enabled"`.
+        for mode in [
+            ReasoningMode::On,
+            ReasoningMode::Low,
+            ReasoningMode::Medium,
+            ReasoningMode::High,
+        ] {
+            let provider = offline_provider_with_reasoning(
+                "https://api.deepseek.com/v1",
+                "DEEPSEEK_API_KEY",
+                "deepseek-v4.1-flash",
+                mode,
+            );
+            assert!(
+                provider.is_reasoning(),
+                "explicit {mode:?} should bootstrap reasoning"
+            );
+            let body = provider.request_body(&offline_request());
+            assert_eq!(body["thinking"], json!({"type": "enabled"}), "{mode:?}");
+            assert!(body.get("reasoning").is_none());
+            assert!(body.get("reasoning_effort").is_none());
+        }
+
+        // OpenAI maps On -> medium and preserves Low/Medium/High.
+        for (mode, expected) in [
+            (ReasoningMode::On, json!("medium")),
+            (ReasoningMode::Low, json!("low")),
+            (ReasoningMode::Medium, json!("medium")),
+            (ReasoningMode::High, json!("high")),
+        ] {
+            let provider = offline_provider_with_reasoning(
+                "https://api.openai.com/v1",
+                "OPENAI_API_KEY",
+                "gpt-5.6-terra",
+                mode,
+            );
+            assert!(
+                provider.is_reasoning(),
+                "explicit {mode:?} should bootstrap reasoning"
+            );
+            let body = provider.request_body(&offline_request());
+            assert_eq!(body["reasoning_effort"], expected, "{mode:?}");
+            assert!(body.get("reasoning").is_none());
+            assert!(body.get("thinking").is_none());
+        }
+
+        // Explicit reasoning on a non-heuristic model still bootstraps reasoning on OpenRouter.
+        let custom_or = offline_provider_with_reasoning(
+            "https://openrouter.ai/api/v1",
+            "OPENROUTER_API_KEY",
+            "custom/plain-chat",
+            ReasoningMode::On,
+        );
+        assert!(custom_or.is_reasoning());
+
+        // Unsupported endpoints omit guessed parameters and emit the one-time warning.
+        let unsupported = offline_provider_with_reasoning(
+            "https://llm.example.test/v1",
+            "BOOKFORGE_OFFLINE_TEST_API_KEY",
+            "custom-model",
+            ReasoningMode::On,
+        );
+        assert!(!unsupported.is_reasoning());
+        let body = unsupported.request_body(&offline_request());
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("thinking").is_none());
+        assert!(unsupported.thinking_warning_emitted.load(Ordering::Relaxed));
+    }
+
     // ---- Audit LLM-P3c: zero-token budgets never reach the wire ------------
 
     #[test]
@@ -2474,7 +2681,7 @@ mod tests {
             model: "test-model".to_string(),
             timeout_seconds: 10,
             provider_max_attempts: 1,
-            thinking_disabled: true,
+            reasoning_mode: bookforge_core::ReasoningMode::Off,
             retry_after_policy: RetryAfterPolicy::None,
             max_backoff_seconds: 1,
             max_idle_per_host: 1,
@@ -2793,7 +3000,7 @@ mod tests {
         // With thinking allowed, the documented default applies.
         let mut enabled_config =
             OpenAiCompatibleConfig::deepseek(Some("deepseek-v4-flash".to_string()));
-        enabled_config.thinking_disabled = false;
+        enabled_config.reasoning_mode = bookforge_core::ReasoningMode::Auto;
         enabled_config.base_url = "https://api.deepseek.test/v1".to_string();
         enabled_config.timeout_seconds = 10;
         enabled_config.api_key_env = "BOOKFORGE_OFFLINE_TEST_API_KEY".to_string();
@@ -2819,6 +3026,9 @@ mod tests {
             "deepseek-flash",
             "deepseek-pro",
             "deepseek-v4-flash",
+            "deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-pro",
             "deepseek/deepseek-v4-pro",
             "openai/o3-mini",
             "o4-mini",
@@ -2915,7 +3125,7 @@ mod tests {
             model: "unknown-model".to_string(),
             timeout_seconds: 10,
             provider_max_attempts: 1,
-            thinking_disabled: false,
+            reasoning_mode: bookforge_core::ReasoningMode::Auto,
             retry_after_policy: RetryAfterPolicy::None,
             max_backoff_seconds: 1,
             max_idle_per_host: 1,
@@ -2987,7 +3197,7 @@ mod tests {
             model: "test-model".to_string(),
             timeout_seconds: 10,
             provider_max_attempts: 1,
-            thinking_disabled: true,
+            reasoning_mode: bookforge_core::ReasoningMode::Off,
             retry_after_policy: RetryAfterPolicy::None,
             max_backoff_seconds: 1,
             max_idle_per_host: 1,
@@ -3047,7 +3257,7 @@ mod tests {
             model: "test-model".to_string(),
             timeout_seconds: 2,
             provider_max_attempts: 1,
-            thinking_disabled: true,
+            reasoning_mode: bookforge_core::ReasoningMode::Off,
             retry_after_policy: RetryAfterPolicy::None,
             max_backoff_seconds: 1,
             max_idle_per_host: 1,
@@ -3126,7 +3336,7 @@ mod tests {
             model: "test-model".to_string(),
             timeout_seconds: 2,
             provider_max_attempts: 1,
-            thinking_disabled: true,
+            reasoning_mode: bookforge_core::ReasoningMode::Off,
             retry_after_policy: RetryAfterPolicy::None,
             max_backoff_seconds: 1,
             max_idle_per_host: 1,
@@ -3212,7 +3422,7 @@ mod tests {
             model: "test-model".to_string(),
             timeout_seconds: 10,
             provider_max_attempts: 1,
-            thinking_disabled: true,
+            reasoning_mode: bookforge_core::ReasoningMode::Off,
             retry_after_policy: RetryAfterPolicy::None,
             max_backoff_seconds: 30,
             max_idle_per_host: 32,
@@ -3283,7 +3493,7 @@ mod tests {
             model: "test-model".to_string(),
             timeout_seconds: 10,
             provider_max_attempts: 6,
-            thinking_disabled: true,
+            reasoning_mode: bookforge_core::ReasoningMode::Off,
             retry_after_policy: RetryAfterPolicy::RespectHeader,
             max_backoff_seconds: 1,
             max_idle_per_host: 4,
@@ -3389,7 +3599,7 @@ mod tests {
             model: "test-model".to_string(),
             timeout_seconds: 10,
             provider_max_attempts: 2,
-            thinking_disabled: false,
+            reasoning_mode: bookforge_core::ReasoningMode::Auto,
             retry_after_policy: RetryAfterPolicy::Fixed,
             max_backoff_seconds: 1,
             max_idle_per_host: 2,
@@ -3464,7 +3674,7 @@ mod tests {
                 model: "test-model".to_string(),
                 timeout_seconds: 10,
                 provider_max_attempts: 1,
-                thinking_disabled: false,
+                reasoning_mode: bookforge_core::ReasoningMode::Auto,
                 retry_after_policy: RetryAfterPolicy::Fixed,
                 max_backoff_seconds: 1,
                 max_idle_per_host: 2,

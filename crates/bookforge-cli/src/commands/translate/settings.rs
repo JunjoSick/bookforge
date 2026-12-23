@@ -1,5 +1,5 @@
 use bookforge_core::{
-    config::{DoubleCheckMode, ResolvedRunSettings, TranslationProfile},
+    config::{DoubleCheckMode, ReasoningMode, ResolvedRunSettings, TranslationProfile},
     run_snapshot::{AppliedPlanDecisionSnapshot, AppliedPlanSnapshot},
 };
 
@@ -93,8 +93,10 @@ pub fn resolve_settings(args: &TranslateArgs) -> ResolvedRunSettings {
     if let Some(v) = args.provider.timeout_seconds {
         settings.provider.timeout_seconds = v;
     }
-    if args.no_thinking {
-        settings.provider.thinking_disabled = true;
+    if let Some(mode) = args.reasoning {
+        settings.provider.reasoning_mode = mode;
+    } else if args.no_thinking {
+        settings.provider.reasoning_mode = ReasoningMode::Off;
     }
     if let Some(v) = args.model_context_tokens {
         settings.provider.model_context_tokens = Some(v);
@@ -108,7 +110,8 @@ pub fn resolve_settings(args: &TranslateArgs) -> ResolvedRunSettings {
     settings.provider.json_mode = args.json_mode;
 
     settings.qa.concurrency = args.qa_concurrency;
-    settings.qa.max_output_tokens = Some(args.qa_max_output_tokens);
+    settings.qa.max_output_tokens = args.qa_max_output_tokens;
+    settings.qa.reasoning_mode = args.qa_reasoning;
     if let Some(v) = args.qa_batch_target_tokens {
         settings.qa.batch_target_tokens = v;
     }
@@ -202,10 +205,11 @@ pub fn apply_plan_recommendations(
         );
     }
     if !args.no_thinking
+        && args.reasoning.is_none()
         && recommendations.no_thinking.value
-        && !settings.provider.thinking_disabled
+        && settings.provider.reasoning_mode == ReasoningMode::Auto
     {
-        settings.provider.thinking_disabled = true;
+        settings.provider.reasoning_mode = ReasoningMode::Off;
         push_plan_decision(
             &mut decisions,
             "thinking_disabled",

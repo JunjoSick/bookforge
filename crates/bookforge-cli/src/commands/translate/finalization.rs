@@ -50,17 +50,24 @@ where
     let qa_runtime = job_runtime_settings.borrow().clone();
     let qa_run_config =
         crate::control::freeze_run_config_for_stage(&controlled_run_config, &qa_runtime);
-    // QA honors its own provider/model/endpoint/key overrides; without any,
-    // it reuses the translation provider and its known limits.
+    // QA honors its own provider/model/endpoint/key/reasoning overrides.
+    // By default QA runs with reasoning disabled (`Off`) so JSON verdicts do
+    // not burn primary-pass chain-of-thought tokens unless `--qa-reasoning`
+    // opts in. Mock runs always reuse the primary mock provider.
     let qa_endpoint = ReviewEndpoint::qa(&qa_runtime.settings.qa);
+    let qa_reasoning = qa_runtime.settings.qa.effective_reasoning_mode();
+    let needs_dedicated_qa_provider = qa_endpoint.is_overridden()
+        || (snapshot.provider != "mock"
+            && qa_reasoning != qa_runtime.settings.provider.reasoning_mode);
     let qa_reviews = if qa_runtime.qa == QaMode::Off {
         Vec::new()
-    } else if qa_endpoint.is_overridden() {
+    } else if needs_dedicated_qa_provider {
         let (qa_provider, qa_run_config) = configured_review_provider::<P>(
             snapshot,
             &qa_runtime.settings,
             &qa_run_config,
             qa_endpoint,
+            qa_reasoning,
             cancel_token.clone(),
             ledger.observer(bookforge_llm::AttemptPhase::Qa),
         )?;
@@ -71,7 +78,7 @@ where
             &qa_run_config,
             &qa_runtime.settings.qa,
             qa_runtime.qa,
-            Some(cli_args.qa_max_output_tokens),
+            cli_args.qa_max_output_tokens,
         )
         .await
     } else {
@@ -82,7 +89,7 @@ where
             &qa_run_config,
             &qa_runtime.settings.qa,
             qa_runtime.qa,
-            Some(cli_args.qa_max_output_tokens),
+            cli_args.qa_max_output_tokens,
         )
         .await
     };
@@ -349,6 +356,7 @@ where
             settings,
             config,
             endpoint,
+            settings.provider.reasoning_mode,
             cancel_token.clone(),
             ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck),
         )?
@@ -476,11 +484,13 @@ impl<'a> ReviewEndpoint<'a> {
 /// Each unset override falls back to the job's saved translation endpoint
 /// (provider, model, base URL, key variable), so QA and double-check resolve
 /// the same way.
+#[allow(clippy::too_many_arguments)]
 fn configured_review_provider<P: LlmProvider>(
     snapshot: &RunConfigSnapshot,
     settings: &ResolvedRunSettings,
     primary: &TranslationRunConfig,
     endpoint: ReviewEndpoint<'_>,
+    reasoning_mode: bookforge_core::ReasoningMode,
     cancel_token: tokio_util::sync::CancellationToken,
     attempt_observer: Arc<dyn bookforge_llm::WireAttemptObserver>,
 ) -> Result<(ReviewProvider<P>, TranslationRunConfig)> {
@@ -499,7 +509,7 @@ fn configured_review_provider<P: LlmProvider>(
             endpoint.api_key_env.or(snapshot.api_key_env.as_deref()),
             settings.provider.timeout_seconds,
             settings.provider.provider_max_attempts,
-            settings.provider.thinking_disabled,
+            reasoning_mode,
             settings.provider.retry_after_policy,
             settings.provider.max_backoff_seconds,
             settings.provider.max_idle_per_host,
@@ -1023,6 +1033,7 @@ mod suspicious_tests {
             &test_run_config(),
             &QaRunConfig {
                 max_output_tokens: None,
+                reasoning_mode: None,
                 concurrency: 1,
                 batch_target_tokens: 10_000,
                 model: None,

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use bookforge_core::{
-    GlossaryFormat, JsonMode, ProviderPreset,
+    GlossaryFormat, JsonMode, ProviderPreset, ReasoningMode,
     config::{
         BilingualMode, BilingualStyle, ContextScope, DoubleCheckMode, FallbackScope,
         TranslationProfile,
@@ -166,12 +166,15 @@ pub struct TranslateArgs {
     #[arg(long, value_parser = positive_limit)]
     pub qa_batch_target_tokens: Option<usize>,
 
-    #[arg(
-        long,
-        default_value_t = 8_192,
-        value_parser = clap::value_parser!(u32).range(1..)
-    )]
-    pub qa_max_output_tokens: u32,
+    /// Response token cap for QA batches (defaults to 8,192, or 24,576 when
+    /// QA runs with reasoning enabled).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub qa_max_output_tokens: Option<u32>,
+
+    /// Reasoning / thinking mode for QA review (defaults to `off` so QA does
+    /// not inherit expensive primary-pass chain-of-thought unless requested).
+    #[arg(long, value_enum)]
+    pub qa_reasoning: Option<ReasoningMode>,
 
     #[arg(long)]
     pub qa_model: Option<String>,
@@ -227,9 +230,14 @@ pub struct TranslateArgs {
     #[arg(long, value_enum, default_value_t = FallbackScope::Failed)]
     pub fallback_only: FallbackScope,
 
-    /// Ask DeepSeek-family endpoints to disable thinking mode (adds the
-    /// provider-appropriate suppression parameter; ignored elsewhere).
-    #[arg(long, default_value_t = false)]
+    /// Control model reasoning / thinking mode (`auto`, `off`, `on`, `low`,
+    /// `medium`, `high`). Overrides profile and preset defaults.
+    #[arg(long, value_enum)]
+    pub reasoning: Option<ReasoningMode>,
+
+    /// Ask DeepSeek-family endpoints to disable thinking mode (equivalent to
+    /// `--reasoning off`; kept for backward compatibility).
+    #[arg(long, default_value_t = false, conflicts_with = "reasoning")]
     pub no_thinking: bool,
 
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]

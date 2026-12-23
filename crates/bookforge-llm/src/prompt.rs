@@ -174,26 +174,26 @@ fn json_escape_inner(value: &str) -> String {
     serialized[1..serialized.len() - 1].to_string()
 }
 
-const PLAIN_TEMPLATE_SOURCE: &str = include_str!("../prompts/translate_segment.v2.md");
-const MARKER_SAFE_TEMPLATE_SOURCE: &str = include_str!("../prompts/translate_marker_safe.v2.md");
+const PLAIN_TEMPLATE_SOURCE: &str = include_str!("../prompts/translate_segment.v3.md");
+const MARKER_SAFE_TEMPLATE_SOURCE: &str = include_str!("../prompts/translate_marker_safe.v3.md");
 const RUN_PRESERVING_TEMPLATE_SOURCE: &str =
-    include_str!("../prompts/translate_run_preserving.v2.md");
+    include_str!("../prompts/translate_run_preserving.v3.md");
 const QA_TEMPLATE_SOURCE: &str = include_str!("../prompts/qa_segment.v1.md");
 
-const BATCH_PLAIN_TEMPLATE_SOURCE: &str = include_str!("../prompts/translate_batch_plain.v4.md");
+const BATCH_PLAIN_TEMPLATE_SOURCE: &str = include_str!("../prompts/translate_batch_plain.v5.md");
 const BATCH_MARKER_SAFE_TEMPLATE_SOURCE: &str =
-    include_str!("../prompts/translate_batch_marker_safe.v4.md");
+    include_str!("../prompts/translate_batch_marker_safe.v5.md");
 const BATCH_RUN_PRESERVING_TEMPLATE_SOURCE: &str =
-    include_str!("../prompts/translate_batch_run_preserving.v4.md");
-const BATCH_REPAIR_TEMPLATE_SOURCE: &str = include_str!("../prompts/translate_batch_repair.v4.md");
+    include_str!("../prompts/translate_batch_run_preserving.v5.md");
+const BATCH_REPAIR_TEMPLATE_SOURCE: &str = include_str!("../prompts/translate_batch_repair.v5.md");
 const BATCH_PLAIN_COMPACT_TEMPLATE_SOURCE: &str =
-    include_str!("../prompts/translate_batch_plain_compact.v4.md");
+    include_str!("../prompts/translate_batch_plain_compact.v5.md");
 const BATCH_MARKER_SAFE_COMPACT_TEMPLATE_SOURCE: &str =
-    include_str!("../prompts/translate_batch_marker_safe_compact.v4.md");
+    include_str!("../prompts/translate_batch_marker_safe_compact.v5.md");
 const BATCH_RUN_PRESERVING_COMPACT_TEMPLATE_SOURCE: &str =
-    include_str!("../prompts/translate_batch_run_preserving_compact.v4.md");
+    include_str!("../prompts/translate_batch_run_preserving_compact.v5.md");
 const BATCH_REPAIR_COMPACT_TEMPLATE_SOURCE: &str =
-    include_str!("../prompts/translate_batch_repair_compact.v4.md");
+    include_str!("../prompts/translate_batch_repair_compact.v5.md");
 const QA_BATCH_TEMPLATE_SOURCE: &str = include_str!("../prompts/qa_batch.v1.md");
 const DOUBLE_CHECK_BATCH_TEMPLATE_SOURCE: &str =
     include_str!("../prompts/double_check_batch.v1.md");
@@ -226,14 +226,14 @@ impl PromptLibrary {
     }
 
     pub fn embedded() -> Self {
-        let plain = PromptTemplate::parse("translate_segment", "v2", PLAIN_TEMPLATE_SOURCE)
+        let plain = PromptTemplate::parse("translate_segment", "v3", PLAIN_TEMPLATE_SOURCE)
             .expect("embedded plain template must parse");
         let marker_safe =
-            PromptTemplate::parse("translate_marker_safe", "v2", MARKER_SAFE_TEMPLATE_SOURCE)
+            PromptTemplate::parse("translate_marker_safe", "v3", MARKER_SAFE_TEMPLATE_SOURCE)
                 .expect("embedded marker-safe template must parse");
         let run_preserving = PromptTemplate::parse(
             "translate_run_preserving",
-            "v2",
+            "v3",
             RUN_PRESERVING_TEMPLATE_SOURCE,
         )
         .expect("embedded run-preserving template must parse");
@@ -241,44 +241,44 @@ impl PromptLibrary {
             .expect("embedded QA template must parse");
 
         let batch_plain =
-            PromptTemplate::parse("translate_batch_plain", "v4", BATCH_PLAIN_TEMPLATE_SOURCE)
+            PromptTemplate::parse("translate_batch_plain", "v5", BATCH_PLAIN_TEMPLATE_SOURCE)
                 .expect("embedded batch plain template must parse");
         let batch_marker_safe = PromptTemplate::parse(
             "translate_batch_marker_safe",
-            "v4",
+            "v5",
             BATCH_MARKER_SAFE_TEMPLATE_SOURCE,
         )
         .expect("embedded batch marker-safe template must parse");
         let batch_run_preserving = PromptTemplate::parse(
             "translate_batch_run_preserving",
-            "v4",
+            "v5",
             BATCH_RUN_PRESERVING_TEMPLATE_SOURCE,
         )
         .expect("embedded batch run-preserving template must parse");
         let batch_repair =
-            PromptTemplate::parse("translate_batch_repair", "v4", BATCH_REPAIR_TEMPLATE_SOURCE)
+            PromptTemplate::parse("translate_batch_repair", "v5", BATCH_REPAIR_TEMPLATE_SOURCE)
                 .expect("embedded batch repair template must parse");
         let batch_plain_compact = PromptTemplate::parse(
             "translate_batch_plain_compact",
-            "v4",
+            "v5",
             BATCH_PLAIN_COMPACT_TEMPLATE_SOURCE,
         )
         .expect("embedded batch plain compact template must parse");
         let batch_marker_safe_compact = PromptTemplate::parse(
             "translate_batch_marker_safe_compact",
-            "v4",
+            "v5",
             BATCH_MARKER_SAFE_COMPACT_TEMPLATE_SOURCE,
         )
         .expect("embedded batch marker-safe compact template must parse");
         let batch_run_preserving_compact = PromptTemplate::parse(
             "translate_batch_run_preserving_compact",
-            "v4",
+            "v5",
             BATCH_RUN_PRESERVING_COMPACT_TEMPLATE_SOURCE,
         )
         .expect("embedded batch run-preserving compact template must parse");
         let batch_repair_compact = PromptTemplate::parse(
             "translate_batch_repair_compact",
-            "v4",
+            "v5",
             BATCH_REPAIR_COMPACT_TEMPLATE_SOURCE,
         )
         .expect("embedded batch repair compact template must parse");
@@ -397,7 +397,7 @@ mod tests {
     fn embedded_library_loads_all_templates() {
         let library = PromptLibrary::embedded();
         assert_eq!(library.plain.name, "translate_segment");
-        assert_eq!(library.plain.version, "v2");
+        assert_eq!(library.plain.version, "v3");
         assert!(library.plain.system.contains("Translate"));
         assert!(library.plain.user.contains("{{segment_id}}"));
         assert_eq!(library.marker_safe.name, "translate_marker_safe");
@@ -483,22 +483,23 @@ mod tests {
         // segments.prompt_version, so the core tag moves in lockstep and v3
         // output is never reused under v4 templates.
         assert_eq!(
-            bookforge_core::config::PromptVersion::BatchV4.as_str(),
-            "batch_v4"
+            bookforge_core::config::PromptVersion::BatchV5.as_str(),
+            "batch_v5"
         );
+        assert_eq!(bookforge_core::config::PromptVersion::V3.as_str(), "v3");
         let library = PromptLibrary::embedded();
-        assert_eq!(library.batch_plain.version, "v4");
-        assert_eq!(library.batch_marker_safe.version, "v4");
-        assert_eq!(library.batch_run_preserving.version, "v4");
-        assert_eq!(library.batch_plain_compact.version, "v4");
-        assert_eq!(library.batch_marker_safe_compact.version, "v4");
-        assert_eq!(library.batch_run_preserving_compact.version, "v4");
+        assert_eq!(library.batch_plain.version, "v5");
+        assert_eq!(library.batch_marker_safe.version, "v5");
+        assert_eq!(library.batch_run_preserving.version, "v5");
+        assert_eq!(library.batch_plain_compact.version, "v5");
+        assert_eq!(library.batch_marker_safe_compact.version, "v5");
+        assert_eq!(library.batch_run_preserving_compact.version, "v5");
 
-        assert_eq!(library.batch_repair.version, "v4");
-        assert_eq!(library.batch_repair_compact.version, "v4");
-        assert_eq!(library.plain.version, "v2");
-        assert_eq!(library.marker_safe.version, "v2");
-        assert_eq!(library.run_preserving.version, "v2");
+        assert_eq!(library.batch_repair.version, "v5");
+        assert_eq!(library.batch_repair_compact.version, "v5");
+        assert_eq!(library.plain.version, "v3");
+        assert_eq!(library.marker_safe.version, "v3");
+        assert_eq!(library.run_preserving.version, "v3");
         assert_eq!(library.qa.version, "v1");
     }
 

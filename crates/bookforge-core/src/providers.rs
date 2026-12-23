@@ -149,6 +149,27 @@ impl PricingCatalog {
             input_cache_per_million: pricing.input_cache_per_million_usd,
         })
     }
+
+    pub fn provider_models(&self, provider: &str) -> Vec<(String, TokenPrices)> {
+        let provider = provider.to_ascii_lowercase();
+        let Some(entry) = self.data.providers.get(&provider) else {
+            return Vec::new();
+        };
+        entry
+            .models
+            .iter()
+            .map(|(name, pricing)| {
+                (
+                    name.clone(),
+                    TokenPrices {
+                        input_per_million: pricing.input_per_million_usd,
+                        output_per_million: pricing.output_per_million_usd,
+                        input_cache_per_million: pricing.input_cache_per_million_usd,
+                    },
+                )
+            })
+            .collect()
+    }
 }
 
 /// Load the token-priced catalog: explicit path first, then

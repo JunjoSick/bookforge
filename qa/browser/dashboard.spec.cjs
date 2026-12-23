@@ -336,6 +336,34 @@ test('keyboard focus reaches all sidebar nav tabs and upload, and 390/768/1024/1
     await launchMockViaWizard(page, epubPath, 'mock-prefix-target');
     await expect(page.locator('#download-epub-btn')).toBeVisible({ timeout: 15000 });
 
+    // Verify Wizard Step 3 browse shortcut opens the searchable model picker, filters in place, and selects without manual ID entry.
+    await page.getByRole('button', { name: '+ New translation', exact: true }).first().click();
+    await page.locator('#fileinput').setInputFiles(epubPath);
+    await page.locator('#wiznext').click();
+    await page.locator('#wiznext').click();
+    await page.getByRole('button', { name: 'Browse & search all models →', exact: true }).click();
+    await expect(page.locator('#w_model_search')).toBeVisible();
+    await page.locator('.advbody .chip', { hasText: 'mock' }).click();
+    await expect(page.locator('#w_model_source')).toContainText('Built-in');
+    await page.locator('#w_model_search').click();
+    await page.locator('#w_model_search').fill('uppercase');
+    await expect(page.locator('#w_model_search')).toBeFocused();
+    await expect(page.locator('#w_model_browser .modelcard')).toHaveCount(1);
+    await page.locator('#w_model_browser .modelcard').first().click();
+    await expect(page.locator('#w_modelid')).toHaveValue('mock-uppercase');
+    await expect(page.locator('#wiz-fact-engine')).toContainText('mock · mock-uppercase');
+
+    // Verify Reasoning / thinking selector updates wire hint and summary for DeepSeek and OpenRouter.
+    await page.locator('.advbody .chip', { hasText: 'deepseek' }).first().click();
+    await page.locator('#w_reasoning_chips button[data-reasoning="on"]').click();
+    await expect(page.locator('#w_reasoning_badge')).toHaveText('on');
+    await expect(page.locator('#w_reasoning_hint')).toContainText('thinking: {"type": "enabled"}');
+    await expect(page.locator('#wiz-fact-engine')).toContainText('reasoning: on');
+    await page.locator('.advbody .chip', { hasText: 'openrouter' }).first().click();
+    await page.locator('#w_reasoning_chips button[data-reasoning="high"]').click();
+    await expect(page.locator('#w_reasoning_hint')).toContainText('reasoning: {"effort": "high"}');
+    await expect(page.locator('#wiz-fact-engine')).toContainText('reasoning: high');
+
     // Verify upload dropzone is keyboard-focusable on Wizard step 0.
     await page.getByRole('button', { name: '+ New translation', exact: true }).first().click();
     await expect(page.locator('#epub-dropzone')).toBeVisible();

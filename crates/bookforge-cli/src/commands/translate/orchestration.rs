@@ -198,9 +198,9 @@ pub(super) async fn run_mock_translation_with_store(
             provider,
             model,
             prompt_version: if settings.batch.enabled {
-                PromptVersion::BatchV4.as_str()
+                PromptVersion::BatchV5.as_str()
             } else {
-                PromptVersion::V2.as_str()
+                PromptVersion::V3.as_str()
             },
             base_url: None,
             api_key_env: None,
@@ -260,7 +260,7 @@ pub(super) async fn run_openai_compatible_translation_with_store(
         provider_args.api_key_env.as_deref(),
         settings.provider.timeout_seconds,
         settings.provider.provider_max_attempts,
-        settings.provider.thinking_disabled,
+        settings.provider.reasoning_mode,
         settings.provider.retry_after_policy,
         settings.provider.max_backoff_seconds,
         settings.provider.max_idle_per_host,
@@ -288,7 +288,8 @@ pub(super) async fn run_openai_compatible_translation_with_store(
         adaptive_batch_sizing: settings.batch.adaptive_sizing,
         adaptive_concurrency: settings.adaptive_concurrency,
         compact_prompts: settings.compact_prompts,
-        thinking_disabled: settings.provider.thinking_disabled,
+        thinking_disabled: settings.provider.reasoning_mode.is_disabled(),
+        reasoning_mode: Some(settings.provider.reasoning_mode),
         json_mode: format!("{:?}", settings.provider.json_mode),
         model_context_tokens: settings.provider.model_context_tokens,
         max_output_tokens: settings.provider.max_output_tokens,
@@ -307,9 +308,9 @@ pub(super) async fn run_openai_compatible_translation_with_store(
             provider,
             model,
             prompt_version: if settings.batch.enabled {
-                PromptVersion::BatchV4.as_str()
+                PromptVersion::BatchV5.as_str()
             } else {
-                PromptVersion::V2.as_str()
+                PromptVersion::V3.as_str()
             },
             base_url: Some(provider_config.base_url),
             api_key_env: Some(provider_config.api_key_env),

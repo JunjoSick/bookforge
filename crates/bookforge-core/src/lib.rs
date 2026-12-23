@@ -23,8 +23,8 @@ pub use config::{
     BatchConfig, BilingualMode, BilingualStyle, DoubleCheckConfig, DoubleCheckMode, FallbackScope,
     JsonMode, ModelEndpoint, PromptVersion, ProviderErrorKind, ProviderPreset,
     ProviderPresetResolved, ProviderPresetRuntimeOverrides, ProviderRequestMetric,
-    ProviderRuntimeConfig, QaRunConfig, ResolvedRunSettings, RetryAfterPolicy, SegmentationConfig,
-    TranslationConfig, TranslationProfile, cap_output_tokens,
+    ProviderRuntimeConfig, QaRunConfig, ReasoningMode, ResolvedRunSettings, RetryAfterPolicy,
+    SegmentationConfig, TranslationConfig, TranslationProfile, cap_output_tokens,
 };
 pub use control::{
     ControlCommand, clear_control_file, control_path_for_job, parse_control_command,

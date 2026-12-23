@@ -1190,6 +1190,7 @@ struct RuntimeIdentity {
     target_language: String,
     profile: String,
     prompt_version: String,
+    reasoning: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1344,6 +1345,12 @@ fn runtime_settings_view(
             target_language: snapshot.target_language,
             profile: format!("{:?}", snapshot.profile),
             prompt_version: snapshot.prompt_version,
+            reasoning: snapshot
+                .settings
+                .provider
+                .effective_reasoning_mode()
+                .as_str()
+                .to_string(),
         },
     }))
 }

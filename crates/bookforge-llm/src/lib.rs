@@ -34,7 +34,7 @@ pub use provider::{
     AttemptPhase, CompletionRequest, CompletionResponse, FinishReason, LlmError, LlmProvider,
     MockMode, MockProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderCapabilities,
     RequestMetadata, ResponseFormat, WireAttemptFinish, WireAttemptObserver, WireAttemptOutcome,
-    WireAttemptStart,
+    WireAttemptStart, model_is_dedicated_reasoner_id, model_ships_with_thinking,
 };
 pub use qa_batch::{qa_segments_parallel, qa_segments_parallel_with_max_output_tokens};
 pub use rate_controller::{

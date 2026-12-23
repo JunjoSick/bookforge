@@ -813,3 +813,179 @@ test('freshWizard aligns with balanced preset deepseek-flash, syncs wizard summa
   assert.match(stHtml, /id="st_scope"[^>]*disabled/, 'editing a style sheet must disable scope reassignment');
   assert.match(stHtml, /id="st_scope_id"[^>]*disabled/, 'editing a style sheet must disable scope ID reassignment');
 });
+
+test('live model picker loads provider catalog, supports multi-token search, tabs, and one-click selection', async () => {
+  const d = await dashboard();
+  const browserEl = { innerHTML: '', scrollTop: 32, classList: { toggle() {} } };
+  const sourceEl = { innerHTML: '' };
+  const countEl = { innerHTML: '' };
+  const tabsEl = { innerHTML: '' };
+  const noteEl = { hidden: true, textContent: '' };
+  const searchEl = { placeholder: '', value: '', focus() {} };
+  const midEl = { value: '' };
+  const engEl = { textContent: '' };
+  const sumEl = { innerHTML: '' };
+  d.nodes.set('#w_model_browser', browserEl);
+  d.nodes.set('#w_model_source', sourceEl);
+  d.nodes.set('#w_model_count', countEl);
+  d.nodes.set('#w_model_tabs', tabsEl);
+  d.nodes.set('#w_model_note', noteEl);
+  d.nodes.set('#w_model_search', searchEl);
+  d.nodes.set('#w_modelid', midEl);
+  d.nodes.set('#wiz-fact-engine', engEl);
+  d.nodes.set('#wiz-summary-m', sumEl);
+
+  d.run(`
+    App.screen = "wizard";
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.advancedOpen = true;
+    App.wizard.provider = "openrouter";
+    App.wizard.model = "openrouter/auto";
+  `);
+
+  d.respond((url, opts) => {
+    assert.equal(url, '/api/providers/models');
+    assert.equal(opts.method, 'POST');
+    return {
+      ok: true,
+      json: async () => ({
+        provider: 'openrouter',
+        source: 'live',
+        live_count: 3,
+        models: [
+          { id: 'deepseek/deepseek-flash', name: 'DeepSeek: Flash', owned_by: 'deepseek', context_length: 131072, input_per_million_usd: 0.15, output_per_million_usd: 0.6, curated: true },
+          { id: 'anthropic/claude-sonnet-4', name: 'Anthropic: Claude Sonnet 4', owned_by: 'anthropic', context_length: 200000, input_per_million_usd: 3, output_per_million_usd: 15, curated: false },
+          { id: 'google/gemini-2.5-flash', name: 'Google: Gemini 2.5 Flash', owned_by: 'google', context_length: 1000000, input_per_million_usd: 0.3, output_per_million_usd: 2.5, curated: true },
+        ],
+      }),
+    };
+  });
+
+  await d.context.loadProviderModels('openrouter', false);
+  assert.ok(sourceEl.innerHTML.includes('Live · 3 models'), sourceEl.innerHTML);
+  assert.ok(tabsEl.innerHTML.includes('Recommended (2)'), tabsEl.innerHTML);
+  assert.ok(browserEl.innerHTML.includes('Anthropic: Claude Sonnet 4'));
+  assert.ok(browserEl.innerHTML.includes('200K ctx'));
+  assert.ok(browserEl.innerHTML.includes('$3 / $15 / 1M'));
+  assert.ok(browserEl.innerHTML.includes('1M ctx'));
+
+  // Multi-token search matches across vendor and name in place.
+  d.context.bfModelSearch('anthropic sonnet');
+  assert.ok(browserEl.innerHTML.includes('anthropic/claude-sonnet-4'));
+  assert.ok(!browserEl.innerHTML.includes('deepseek/deepseek-flash'));
+  assert.ok(countEl.innerHTML.includes('Showing 1 of 3 models'));
+
+  // Pressing Enter selects the top matching model without typing into #w_modelid.
+  d.context.bfModelSearchKey({ key: 'Enter', preventDefault() {} });
+  assert.equal(d.run('App.wizard.model'), 'anthropic/claude-sonnet-4');
+  assert.equal(midEl.value, 'anthropic/claude-sonnet-4');
+  assert.equal(engEl.textContent, 'openrouter · anthropic/claude-sonnet-4 · reasoning: auto');
+
+  // Recommended tab filters to curated entries only.
+  d.context.bfClearModelSearch();
+  d.context.bfModelTab('recommended');
+  assert.ok(browserEl.innerHTML.includes('deepseek/deepseek-flash'));
+  assert.ok(!browserEl.innerHTML.includes('anthropic/claude-sonnet-4'));
+
+  // Zero-match search offers one-click custom ID fallback.
+  d.context.bfModelTab('all');
+  d.context.bfModelSearch('private/custom-novel-70b');
+  assert.ok(browserEl.innerHTML.includes('Use "private/custom-novel-70b" as model ID'));
+});
+
+test('wizard reasoning selector updates wire hints, engine summary, and forwards reasoning in launch FormData', async () => {
+  const d = await dashboard();
+  const badgeEl = { textContent: '' };
+  const hintEl = { innerHTML: '' };
+  const engEl = { textContent: '' };
+  const sumEl = { innerHTML: '' };
+  const statusEl = { textContent: '', classList: { toggle() {} } };
+  const btnEl = { disabled: false, textContent: 'Start translation' };
+  const chipStates = new Map();
+  const chipsEl = {
+    querySelectorAll() {
+      return ['auto', 'off', 'on', 'low', 'medium', 'high'].map(id => ({
+        getAttribute: attr => (attr === 'data-reasoning' ? id : null),
+        classList: { toggle: (cls, on) => chipStates.set(`${id}:${cls}`, on) },
+        setAttribute: (k, v) => chipStates.set(`${id}:${k}`, v),
+      }));
+    },
+  };
+  const costBoxEl = { innerHTML: '' };
+  d.nodes.set('#w_reasoning_badge', badgeEl);
+  d.nodes.set('#w_reasoning_hint', hintEl);
+  d.nodes.set('#w_reasoning_chips', chipsEl);
+  d.nodes.set('#wiz-fact-engine', engEl);
+  d.nodes.set('#wiz-summary-m', sumEl);
+  d.nodes.set('#costbox', costBoxEl);
+  d.nodes.set('#launchstatus', statusEl);
+  d.nodes.set('#wiznext', btnEl);
+
+  const estimateCalls = [];
+  d.respond((url, opts) => {
+    if (url === '/api/estimate') {
+      estimateCalls.push(opts.body.get('reasoning'));
+      const mode = opts.body.get('reasoning') || 'auto';
+      const mult = mode === 'high' ? 4.5 : (mode === 'on' ? 3.0 : 1.0);
+      return {
+        ok: true,
+        json: async () => ({
+          segments: 124, input_tokens: 300000, output_tokens: Math.round(130000 * mult),
+          source_tokens: 115000, prompt_overhead_tokens: 185000,
+          profile: 'safe', context_window: 5, qa: 'all',
+          reasoning: mode, reasoning_multiplier: mult, qa_reasoning: 'off',
+          cost_usd: 0.13 * mult, est_cost_usd_passes: { 'qa review': 0.075 },
+          est_cost_usd_total: 0.13 * mult + 0.075,
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  d.run(`
+    App.screen = "wizard";
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.file = new Blob(["epub"], { type: "application/epub+zip" });
+    App.wizard.fileName = "lenin.epub";
+    App.wizard.to = "Italian";
+    App.wizard.provider = "openrouter";
+    App.wizard.model = "deepseek/deepseek-v4.1-flash";
+    App.wizard.advancedOpen = true;
+  `);
+
+  d.context.bfPickReasoning('on');
+  assert.equal(d.run('App.wizard.reasoning'), 'on');
+  assert.equal(badgeEl.textContent, 'on');
+  assert.ok(hintEl.innerHTML.includes('reasoning: {"enabled": true}'), hintEl.innerHTML);
+  assert.equal(engEl.textContent, 'openrouter · deepseek/deepseek-v4.1-flash · reasoning: on');
+  assert.ok(sumEl.innerHTML.includes('reasoning on'), sumEl.innerHTML);
+  assert.equal(chipStates.get('on:aria-pressed'), 'true');
+  assert.equal(chipStates.get('auto:aria-pressed'), 'false');
+
+  d.context.bfPickReasoning('high');
+  assert.ok(hintEl.innerHTML.includes('reasoning: {"effort": "high"}'), hintEl.innerHTML);
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(estimateCalls, ['on', 'high']);
+  assert.ok(costBoxEl.innerHTML.includes('reasoning high (~4.5× out)'), costBoxEl.innerHTML);
+
+  d.run('App.wizard.provider = "deepseek"; App.wizard.model = "deepseek-v4.1-flash";');
+  d.context.updateReasoningUi();
+  assert.ok(hintEl.innerHTML.includes('thinking: {"type": "enabled"}'), hintEl.innerHTML);
+  assert.equal(engEl.textContent, 'deepseek · deepseek-v4.1-flash · reasoning: high');
+
+  let capturedFormData = null;
+  d.respond((url, opts) => {
+    if (url === '/api/translate') {
+      capturedFormData = opts.body;
+      return { ok: false, json: async () => ({ error: 'dry-run stop' }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  await d.context.launchTranslation();
+  assert.ok(capturedFormData, 'launchTranslation must post FormData to /api/translate');
+  assert.equal(capturedFormData.get('reasoning'), 'high');
+  assert.equal(capturedFormData.get('model'), 'deepseek-v4.1-flash');
+});

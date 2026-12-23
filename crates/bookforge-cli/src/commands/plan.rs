@@ -595,12 +595,7 @@ fn default_model(provider: &str) -> &'static str {
 
 // Keep this in lockstep with the current provider's offline name heuristic.
 fn model_name_is_reasoning(model: &str) -> bool {
-    let lower = model.to_lowercase();
-    lower.contains("reasoner")
-        || lower.contains("v4-flash")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
+    bookforge_llm::model_ships_with_thinking(model)
 }
 
 fn block_text(block: &Block) -> String {

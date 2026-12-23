@@ -70,6 +70,8 @@ pub enum ProgressEvent {
         adaptive_concurrency: bool,
         compact_prompts: bool,
         thinking_disabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_mode: Option<crate::ReasoningMode>,
         json_mode: String,
         model_context_tokens: Option<u32>,
         max_output_tokens: Option<u32>,

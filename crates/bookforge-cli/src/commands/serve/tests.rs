@@ -23,6 +23,7 @@ fn test_state_opt(session: &str, auth_enabled: bool) -> AppState {
         upload_dir: PathBuf::from(UPLOAD_DIR),
         keys: Arc::new(Mutex::new(HashMap::new())),
         elevenlabs_voices: Arc::new(Mutex::new(None)),
+        provider_models_cache: Arc::new(Mutex::new(HashMap::new())),
         audio_cancels: Arc::new(Mutex::new(HashMap::new())),
         store_path: default_store_path(),
         runtime_lease_stale_after: crate::control::RUNTIME_LEASE_STALE_AFTER,
@@ -32,6 +33,7 @@ fn test_state_opt(session: &str, auth_enabled: bool) -> AppState {
         resume_child_environments: None,
         retry_launches: None,
         retry_fail_spawns: None,
+        provider_models_base_url_override: None,
     }
 }
 
@@ -5503,6 +5505,11 @@ async fn translate_and_estimate_reject_invalid_preflight_settings_before_executi
             ("provider", "mock"),
             ("double_check", "bogus"),
         ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("reasoning", "turbo"),
+        ],
     ] {
         let resp = send_multipart("/api/translate", &bad_case).await;
         assert_eq!(
@@ -5522,6 +5529,11 @@ async fn translate_and_estimate_reject_invalid_preflight_settings_before_executi
             ("target", "Italian"),
             ("provider", "mock"),
             ("context_window", "99"),
+        ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("reasoning", "turbo"),
         ],
     ] {
         let resp = send_multipart("/api/estimate", &bad_est).await;
@@ -6015,5 +6027,334 @@ fn dashboard_options_include_deepseek_flash_and_csp_allows_blob_audio() {
     assert!(
         DASHBOARD_CONTENT_SECURITY_POLICY.contains("media-src 'self' blob:"),
         "CSP must allow blob: audio playback for authenticated audiobook previews"
+    );
+}
+
+#[tokio::test]
+async fn provider_models_fetches_live_catalog_enriches_curated_and_caches_until_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_route = Arc::clone(&hits);
+    let mock_app = Router::new().route(
+        "/models",
+        get(move || {
+            let hits = Arc::clone(&hits_for_route);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "data": [
+                        {
+                            "id": "deepseek/deepseek-flash",
+                            "name": "DeepSeek: Flash",
+                            "context_length": 131072,
+                            "pricing": { "prompt": "0.00000015", "completion": "0.0000006" }
+                        },
+                        {
+                            "id": "anthropic/claude-sonnet-4",
+                            "name": "Anthropic: Claude Sonnet 4",
+                            "context_length": 200000,
+                            "pricing": { "prompt": "0.000003", "completion": "0.000015" }
+                        },
+                        {
+                            "id": "meta-llama/llama-3.3-70b-instruct:free",
+                            "name": "Meta: Llama 3.3 70B (free)",
+                            "context_length": 131072,
+                            "pricing": { "prompt": "0", "completion": "0" }
+                        }
+                    ]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock models listener");
+    let addr = listener.local_addr().expect("mock models local_addr");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let mut state = test_state("models-session");
+    state.provider_models_base_url_override = Some(format!("http://{addr}"));
+    let router = dashboard_router(state);
+
+    // Unauthenticated call is rejected with 401.
+    let unauth = post_json(
+        &router,
+        "/api/providers/models",
+        None,
+        json!({ "provider": "openrouter" }),
+    )
+    .await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // First authenticated call fetches live models and enriches curated presets.
+    let first = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-session"),
+        json!({ "provider": "openrouter" }),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = response_json(first).await;
+    assert_eq!(first_body["source"], json!("live"));
+    assert_eq!(first_body["live_count"], json!(3));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let models = first_body["models"].as_array().expect("models array");
+    let ds = models
+        .iter()
+        .find(|m| m["id"] == "deepseek/deepseek-flash")
+        .expect("curated deepseek-flash present");
+    assert_eq!(ds["curated"], json!(true));
+    assert_eq!(ds["name"], json!("DeepSeek: Flash"));
+    assert_eq!(ds["context_length"], json!(131072));
+    assert_eq!(ds["input_per_million_usd"], json!(0.15));
+    assert_eq!(ds["output_per_million_usd"], json!(0.6));
+
+    let sonnet = models
+        .iter()
+        .find(|m| m["id"] == "anthropic/claude-sonnet-4")
+        .expect("live sonnet model present");
+    assert_eq!(sonnet["curated"], json!(false));
+    assert_eq!(sonnet["input_per_million_usd"], json!(3.0));
+    assert_eq!(sonnet["output_per_million_usd"], json!(15.0));
+
+    // Second call uses in-memory TTL cache without hitting upstream again.
+    let cached = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-session"),
+        json!({ "provider": "openrouter" }),
+    )
+    .await;
+    assert_eq!(cached.status(), StatusCode::OK);
+    let cached_body = response_json(cached).await;
+    assert_eq!(cached_body["source"], json!("cached"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Passing refresh: true bypasses the cache and pulls live again.
+    let refreshed = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-session"),
+        json!({ "provider": "openrouter", "refresh": true }),
+    )
+    .await;
+    assert_eq!(refreshed.status(), StatusCode::OK);
+    let refreshed_body = response_json(refreshed).await;
+    assert_eq!(refreshed_body["source"], json!("live"));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn provider_models_validates_https_base_url_and_gracefully_falls_back_on_auth_error() {
+    let router = dashboard_router(test_state("models-validate-session"));
+
+    let bad_provider = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-validate-session"),
+        json!({ "provider": "nonexistent" }),
+    )
+    .await;
+    assert_eq!(bad_provider.status(), StatusCode::BAD_REQUEST);
+
+    let mock_resp = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-validate-session"),
+        json!({ "provider": "mock" }),
+    )
+    .await;
+    assert_eq!(mock_resp.status(), StatusCode::OK);
+    let mock_body = response_json(mock_resp).await;
+    assert_eq!(mock_body["source"], json!("built-in"));
+    assert!(mock_body["models"].as_array().unwrap().len() >= 3);
+
+    // openai-compatible without base_url returns curated catalog + guidance note.
+    let no_base = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-validate-session"),
+        json!({ "provider": "openai-compatible" }),
+    )
+    .await;
+    assert_eq!(no_base.status(), StatusCode::OK);
+    let no_base_body = response_json(no_base).await;
+    assert_eq!(no_base_body["source"], json!("curated"));
+    assert!(
+        no_base_body["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("https://")
+    );
+
+    // Non-HTTPS or credential-bearing base URLs are rejected.
+    for rejected in ["http://example.com/v1", "https://user:pass@example.com/v1"] {
+        let resp = post_json(
+            &router,
+            "/api/providers/models",
+            Some("models-validate-session"),
+            json!({ "provider": "openai-compatible", "base_url": rejected }),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "must reject {rejected}"
+        );
+    }
+
+    // Upstream 401 gracefully falls back to curated catalog with clear message.
+    let reject_app = Router::new().route("/models", get(|| async { StatusCode::UNAUTHORIZED }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reject mock");
+    let addr = listener.local_addr().expect("reject local_addr");
+    let reject_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, reject_app).await;
+    });
+
+    let mut reject_state = test_state("models-reject-session");
+    reject_state.provider_models_base_url_override = Some(format!("http://{addr}"));
+    let reject_router = dashboard_router(reject_state);
+
+    let fallback = post_json(
+        &reject_router,
+        "/api/providers/models",
+        Some("models-reject-session"),
+        json!({ "provider": "deepseek", "api_key": "dummy-invalid" }),
+    )
+    .await;
+    assert_eq!(fallback.status(), StatusCode::OK);
+    let fallback_body = response_json(fallback).await;
+    assert_eq!(fallback_body["source"], json!("curated"));
+    assert!(
+        fallback_body["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rejected credentials")
+    );
+    assert!(!fallback_body["models"].as_array().unwrap().is_empty());
+
+    reject_task.abort();
+}
+
+#[tokio::test]
+async fn job_reconfigure_identity_surfaces_saved_reasoning_mode() {
+    let fixture = build_mutation_fixture();
+    clean_runtime_files(&fixture.job_id);
+    {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        let mut snapshot = store
+            .load_job_config_snapshot(&fixture.job_id)
+            .unwrap()
+            .unwrap();
+        snapshot.settings.provider.reasoning_mode = Some(bookforge_core::ReasoningMode::High);
+        snapshot.settings.provider.thinking_disabled = false;
+        store
+            .update_job_config_snapshot(&fixture.job_id, &snapshot)
+            .unwrap();
+    }
+    let router = dashboard_router(test_state_with_store(
+        &fixture.session,
+        fixture.store_path.clone(),
+    ));
+    let resp = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}/reconfigure", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["identity"]["reasoning"], json!("high"));
+}
+
+#[tokio::test]
+async fn estimate_endpoint_scales_output_and_cost_for_reasoning_modes() {
+    let temp = tempfile::tempdir().unwrap();
+    let epub_path = temp.path().join("book.epub");
+    build_fixture_epub(&epub_path);
+    let epub = std::fs::read(&epub_path).unwrap();
+    let session = "estimate-reasoning-session";
+    let router = dashboard_router(test_state(session));
+
+    let run_est = |reasoning: &str| {
+        let router = router.clone();
+        let epub = epub.clone();
+        let reasoning = reasoning.to_string();
+        async move {
+            use axum::{body::Body, http::Request};
+            use tower::ServiceExt;
+
+            let boundary = "----bf-est-reasoning-boundary";
+            let mut body = Vec::new();
+            for (name, value) in [
+                ("target", "Italian"),
+                ("provider", "deepseek"),
+                ("model", "deepseek-flash"),
+                ("profile", "safe"),
+                ("qa", "all"),
+                ("reasoning", reasoning.as_str()),
+            ] {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"book.epub\"\r\nContent-Type: application/epub+zip\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&epub);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/estimate")
+                .header("host", TEST_HOST)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header("cookie", session_cookie_value(session))
+                .body(Body::from(body))
+                .expect("request builds");
+            let resp = router.oneshot(req).await.expect("estimate responds");
+            assert_eq!(resp.status(), StatusCode::OK);
+            response_json(resp).await
+        }
+    };
+
+    let off = run_est("off").await;
+    let high = run_est("high").await;
+    assert_eq!(off["reasoning"], json!("off"));
+    assert_eq!(off["reasoning_multiplier"], json!(1.0));
+    assert_eq!(off["qa_reasoning"], json!("off"));
+    assert_eq!(high["reasoning"], json!("high"));
+    assert_eq!(high["reasoning_multiplier"], json!(4.5));
+    assert!(
+        high["output_tokens"].as_u64().unwrap() > off["output_tokens"].as_u64().unwrap() * 4,
+        "high={high}, off={off}"
+    );
+    assert!(
+        high["cost_usd"].as_f64().unwrap() > off["cost_usd"].as_f64().unwrap(),
+        "high={high}, off={off}"
+    );
+    // Non-reasoning QA keeps the QA pass surcharge identical regardless of primary reasoning.
+    assert_eq!(
+        high["est_cost_usd_passes"]["qa review"],
+        off["est_cost_usd_passes"]["qa review"]
     );
 }

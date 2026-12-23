@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 const DEFAULT_QA_MAX_OUTPUT_TOKENS: u32 = 8_192;
+const DEFAULT_REASONING_QA_MAX_OUTPUT_TOKENS: u32 = 24_576;
 
 #[derive(Debug, Deserialize)]
 struct QaBatchResponse {
@@ -126,10 +127,18 @@ where
     let provider = Arc::new(provider);
     let semaphore = Arc::new(Semaphore::new(qa_config.concurrency.max(1)));
     // An explicit per-call cap wins; otherwise the cap saved with the job
-    // (so a resume without the flag keeps it); otherwise the default.
+    // (so a resume without the flag keeps it); otherwise a reasoning-aware
+    // default (24,576 when QA runs on a reasoning provider so hidden
+    // chain-of-thought does not starve JSON verdicts, 8,192 otherwise).
     let max_output_tokens = max_output_tokens
         .or(qa_config.max_output_tokens)
-        .unwrap_or(DEFAULT_QA_MAX_OUTPUT_TOKENS)
+        .unwrap_or_else(|| {
+            if provider.is_reasoning() {
+                DEFAULT_REASONING_QA_MAX_OUTPUT_TOKENS
+            } else {
+                DEFAULT_QA_MAX_OUTPUT_TOKENS
+            }
+        })
         .max(1);
     let mut tasks = JoinSet::new();
 
@@ -762,6 +771,7 @@ mod tests {
     fn qa_config(batch_target_tokens: usize) -> QaRunConfig {
         QaRunConfig {
             max_output_tokens: None,
+            reasoning_mode: None,
             concurrency: 1,
             batch_target_tokens,
             model: None,
@@ -1301,5 +1311,94 @@ mod tests {
         assert!(requests[0].user.contains("\"id\":\"reviewable\""));
         assert!(!requests[0].user.contains("\"id\":\"empty\""));
         assert!(!requests[0].user.contains("\"id\":\"failed\""));
+    }
+
+    #[tokio::test]
+    async fn reasoning_qa_provider_raises_default_max_output_tokens_unless_overridden() {
+        struct ReasoningCaptureProvider {
+            inner: CaptureQaProvider,
+            reasoning: bool,
+        }
+        impl LlmProvider for ReasoningCaptureProvider {
+            async fn complete(
+                &self,
+                request: CompletionRequest,
+            ) -> crate::provider::Result<CompletionResponse> {
+                self.inner.complete(request).await
+            }
+            fn capabilities(&self) -> crate::ProviderCapabilities {
+                self.inner.capabilities()
+            }
+            fn is_reasoning(&self) -> bool {
+                self.reasoning
+            }
+        }
+
+        let segments = vec![segment("seg_1", 0, "Hello world")];
+        let translations = vec![translation_with_status(
+            &segments[0],
+            "Ciao mondo",
+            SegmentStatus::Succeeded,
+        )];
+        let mut cfg = run_config();
+        cfg.provider = "deepseek".to_string();
+        cfg.model = "deepseek-flash".to_string();
+
+        // Reasoning QA without explicit cap gets the raised 24,576 default.
+        let reasoning_provider = ReasoningCaptureProvider {
+            inner: CaptureQaProvider::default(),
+            reasoning: true,
+        };
+        let reqs_r = reasoning_provider.inner.requests.clone();
+        let _ = qa_segments_parallel_with_max_output_tokens(
+            reasoning_provider,
+            &segments,
+            &translations,
+            &cfg,
+            &qa_config(10_000),
+            None,
+        )
+        .await;
+        assert_eq!(
+            reqs_r.lock().unwrap()[0].max_output_tokens,
+            Some(DEFAULT_REASONING_QA_MAX_OUTPUT_TOKENS)
+        );
+
+        // Non-reasoning QA keeps the 8,192 default.
+        let plain_provider = ReasoningCaptureProvider {
+            inner: CaptureQaProvider::default(),
+            reasoning: false,
+        };
+        let reqs_p = plain_provider.inner.requests.clone();
+        let _ = qa_segments_parallel_with_max_output_tokens(
+            plain_provider,
+            &segments,
+            &translations,
+            &cfg,
+            &qa_config(10_000),
+            None,
+        )
+        .await;
+        assert_eq!(
+            reqs_p.lock().unwrap()[0].max_output_tokens,
+            Some(DEFAULT_QA_MAX_OUTPUT_TOKENS)
+        );
+
+        // Explicit cap always wins even on a reasoning provider.
+        let capped_provider = ReasoningCaptureProvider {
+            inner: CaptureQaProvider::default(),
+            reasoning: true,
+        };
+        let reqs_c = capped_provider.inner.requests.clone();
+        let _ = qa_segments_parallel_with_max_output_tokens(
+            capped_provider,
+            &segments,
+            &translations,
+            &cfg,
+            &qa_config(10_000),
+            Some(4_096),
+        )
+        .await;
+        assert_eq!(reqs_c.lock().unwrap()[0].max_output_tokens, Some(4_096));
     }
 }
