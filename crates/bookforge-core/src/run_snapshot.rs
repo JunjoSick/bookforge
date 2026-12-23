@@ -396,6 +396,9 @@ pub struct QaRunConfigSnapshot {
     /// Saved QA response cap; absent in snapshots written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Saved QA reasoning mode; absent in older snapshots (defaults to `Off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_mode: Option<ReasoningMode>,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub base_url: Option<String>,
@@ -456,6 +459,7 @@ impl ResolvedRunSettingsSnapshot {
                 concurrency: settings.qa.concurrency,
                 batch_target_tokens: settings.qa.batch_target_tokens,
                 max_output_tokens: settings.qa.max_output_tokens,
+                reasoning_mode: settings.qa.reasoning_mode,
                 model: settings.qa.model.clone(),
                 provider: settings.qa.provider.clone(),
                 base_url: settings.qa.base_url.clone(),
@@ -514,6 +518,7 @@ impl ResolvedRunSettingsSnapshot {
                 concurrency: self.qa.concurrency,
                 batch_target_tokens: self.qa.batch_target_tokens,
                 max_output_tokens: self.qa.max_output_tokens,
+                reasoning_mode: self.qa.reasoning_mode,
                 model: self.qa.model.clone(),
                 provider: self.qa.provider.clone(),
                 base_url: self.qa.base_url.clone(),
@@ -659,6 +664,7 @@ mod tests {
                 adaptive_concurrency: true,
                 qa: QaRunConfigSnapshot {
                     max_output_tokens: None,
+                    reasoning_mode: None,
                     concurrency: 8,
                     batch_target_tokens: 8_000,
                     model: None,

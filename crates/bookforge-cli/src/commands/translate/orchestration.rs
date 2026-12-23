@@ -198,9 +198,9 @@ pub(super) async fn run_mock_translation_with_store(
             provider,
             model,
             prompt_version: if settings.batch.enabled {
-                PromptVersion::BatchV4.as_str()
+                PromptVersion::BatchV5.as_str()
             } else {
-                PromptVersion::V2.as_str()
+                PromptVersion::V3.as_str()
             },
             base_url: None,
             api_key_env: None,
@@ -308,9 +308,9 @@ pub(super) async fn run_openai_compatible_translation_with_store(
             provider,
             model,
             prompt_version: if settings.batch.enabled {
-                PromptVersion::BatchV4.as_str()
+                PromptVersion::BatchV5.as_str()
             } else {
-                PromptVersion::V2.as_str()
+                PromptVersion::V3.as_str()
             },
             base_url: Some(provider_config.base_url),
             api_key_env: Some(provider_config.api_key_env),

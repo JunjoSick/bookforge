@@ -912,13 +912,36 @@ test('wizard reasoning selector updates wire hints, engine summary, and forwards
       }));
     },
   };
+  const costBoxEl = { innerHTML: '' };
   d.nodes.set('#w_reasoning_badge', badgeEl);
   d.nodes.set('#w_reasoning_hint', hintEl);
   d.nodes.set('#w_reasoning_chips', chipsEl);
   d.nodes.set('#wiz-fact-engine', engEl);
   d.nodes.set('#wiz-summary-m', sumEl);
+  d.nodes.set('#costbox', costBoxEl);
   d.nodes.set('#launchstatus', statusEl);
   d.nodes.set('#wiznext', btnEl);
+
+  const estimateCalls = [];
+  d.respond((url, opts) => {
+    if (url === '/api/estimate') {
+      estimateCalls.push(opts.body.get('reasoning'));
+      const mode = opts.body.get('reasoning') || 'auto';
+      const mult = mode === 'high' ? 4.5 : (mode === 'on' ? 3.0 : 1.0);
+      return {
+        ok: true,
+        json: async () => ({
+          segments: 124, input_tokens: 300000, output_tokens: Math.round(130000 * mult),
+          source_tokens: 115000, prompt_overhead_tokens: 185000,
+          profile: 'safe', context_window: 5, qa: 'all',
+          reasoning: mode, reasoning_multiplier: mult, qa_reasoning: 'off',
+          cost_usd: 0.13 * mult, est_cost_usd_passes: { 'qa review': 0.075 },
+          est_cost_usd_total: 0.13 * mult + 0.075,
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
 
   d.run(`
     App.screen = "wizard";
@@ -943,6 +966,9 @@ test('wizard reasoning selector updates wire hints, engine summary, and forwards
 
   d.context.bfPickReasoning('high');
   assert.ok(hintEl.innerHTML.includes('reasoning: {"effort": "high"}'), hintEl.innerHTML);
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(estimateCalls, ['on', 'high']);
+  assert.ok(costBoxEl.innerHTML.includes('reasoning high (~4.5× out)'), costBoxEl.innerHTML);
 
   d.run('App.wizard.provider = "deepseek"; App.wizard.model = "deepseek-v4.1-flash";');
   d.context.updateReasoningUi();

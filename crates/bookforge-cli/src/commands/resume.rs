@@ -126,6 +126,9 @@ pub struct ResumeArgs {
     )]
     pub qa_max_output_tokens: Option<u32>,
 
+    #[arg(long, value_enum)]
+    pub qa_reasoning: Option<bookforge_core::ReasoningMode>,
+
     #[arg(long)]
     pub qa_model: Option<String>,
 
@@ -1457,7 +1460,7 @@ async fn qa_after_resume(
             .await)
         }
         "deepseek" | "openrouter" | "openai-compatible" => {
-            let provider_config = openai_compatible_config_from_parts(
+            let mut provider_config = openai_compatible_config_from_parts(
                 provider_name,
                 model,
                 base_url,
@@ -1465,6 +1468,7 @@ async fn qa_after_resume(
                 &job.id,
                 settings,
             )?;
+            provider_config.reasoning_mode = qa_config.effective_reasoning_mode();
             let provider =
                 OpenAiCompatibleProvider::new_with_cancel(provider_config, stop_cancel_token)?
                     .with_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Qa));
@@ -1572,6 +1576,9 @@ fn apply_resume_finalize_flag_overrides(settings: &mut ResolvedRunSettings, args
     }
     if let Some(value) = args.qa_batch_target_tokens {
         settings.qa.batch_target_tokens = value;
+    }
+    if let Some(value) = args.qa_reasoning {
+        settings.qa.reasoning_mode = Some(value);
     }
     if let Some(value) = &args.qa_model {
         settings.qa.model = Some(value.clone());
@@ -3472,6 +3479,7 @@ mod tests {
             qa_concurrency: None,
             qa_batch_target_tokens: None,
             qa_max_output_tokens: None,
+            qa_reasoning: None,
             qa_model: None,
             qa_provider: None,
             qa_base_url: None,

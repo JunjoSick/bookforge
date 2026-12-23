@@ -595,25 +595,7 @@ fn default_model(provider: &str) -> &'static str {
 
 // Keep this in lockstep with the current provider's offline name heuristic.
 fn model_name_is_reasoning(model: &str) -> bool {
-    let lower = model.to_lowercase();
-    let name = lower.rsplit('/').next().unwrap_or(&lower);
-    name.contains("reasoner")
-        || lower.contains("v4-flash")
-        || lower.contains("v4-pro")
-        || lower.contains("v4.1-flash")
-        || lower.contains("v4.1-pro")
-        || name
-            .strip_prefix("deepseek-v4")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || rest.starts_with('.'))
-        || matches!(name, "deepseek-flash" | "deepseek-pro")
-        || name.starts_with("gpt-5")
-        || name.starts_with("gpt-6")
-        || ["o1", "o3", "o4"].iter().any(|prefix| {
-            name == *prefix
-                || name
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('-'))
-        })
+    bookforge_llm::model_ships_with_thinking(model)
 }
 
 fn block_text(block: &Block) -> String {

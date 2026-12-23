@@ -2243,7 +2243,7 @@ fn parse_finish_reason(value: &str) -> FinishReason {
 /// `openai/o3-mini`) are classified by their final path component. The
 /// `deepseek-flash` / `deepseek-pro` aliases and the GPT-5/GPT-6 families also
 /// default to reasoning and honor the disable toggle.
-fn model_ships_with_thinking(model: &str) -> bool {
+pub fn model_ships_with_thinking(model: &str) -> bool {
     let lower = model.to_lowercase();
     let name = model_base_name(&lower);
     model_is_dedicated_reasoner(name)
@@ -2257,6 +2257,14 @@ fn model_ships_with_thinking(model: &str) -> bool {
         || matches!(name, "deepseek-flash" | "deepseek-pro")
         || name.starts_with("gpt-5")
         || name.starts_with("gpt-6")
+}
+
+/// Whether a full (possibly gateway-prefixed) model ID names a dedicated
+/// reasoner whose output budget always includes reasoning regardless of a
+/// disable toggle.
+pub fn model_is_dedicated_reasoner_id(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    model_is_dedicated_reasoner(model_base_name(&lower))
 }
 
 /// Final path component of a (lowercased) model ID.

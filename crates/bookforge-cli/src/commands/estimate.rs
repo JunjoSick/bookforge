@@ -1,6 +1,7 @@
 use anyhow::Result;
 use bookforge_core::config::{
-    ContextScope, DoubleCheckMode, ProviderPreset, SegmentationConfig, TranslationProfile,
+    ContextScope, DoubleCheckMode, ProviderPreset, ReasoningMode, SegmentationConfig,
+    TranslationProfile,
 };
 use bookforge_core::entity::{merge_scope_entities, render_entity_agreement_block};
 use bookforge_core::glossary::{GlossaryFormat, merge_scope_terms, select_glossary_for_segments};
@@ -83,6 +84,20 @@ pub struct EstimateArgs {
     #[arg(long = "entities")]
     pub entities: Vec<PathBuf>,
 
+    /// Control model reasoning / thinking mode (`auto`, `off`, `on`, `low`,
+    /// `medium`, `high`). Scales estimated output tokens when reasoning is
+    /// active so quotes reflect hidden chain-of-thought billing.
+    #[arg(long, value_enum)]
+    pub reasoning: Option<ReasoningMode>,
+
+    /// Equivalent to `--reasoning off` (kept for parity with `translate`).
+    #[arg(long, default_value_t = false, conflicts_with = "reasoning")]
+    pub no_thinking: bool,
+
+    /// QA review reasoning / thinking mode (defaults to `off`).
+    #[arg(long, value_enum)]
+    pub qa_reasoning: Option<ReasoningMode>,
+
     /// Override the bundled JSON pricing catalog. BOOKFORGE_PRICING_PATH is
     /// used when this flag is omitted.
     #[arg(long)]
@@ -135,6 +150,8 @@ pub(crate) struct EstimateOptions<'a> {
     pub(crate) context_budget_tokens: usize,
     pub(crate) context_scope: ContextScope,
     pub(crate) compact_prompts: Option<bool>,
+    pub(crate) reasoning_mode: Option<ReasoningMode>,
+    pub(crate) qa_reasoning_mode: Option<ReasoningMode>,
     pub(crate) qa: Option<QaMode>,
     pub(crate) double_check: Option<DoubleCheckMode>,
     pub(crate) glossary: &'a [PathBuf],
@@ -158,10 +175,16 @@ pub(crate) struct EstimateResult {
     pub(crate) prompt_overhead_tokens: u64,
     /// Rendered input tokens (system + user) across planned primary requests.
     pub(crate) input_tokens: u64,
-    /// Central estimated output tokens (based on source prose + target sizing).
+    /// Central estimated output tokens (prose + reasoning overhead + envelope).
     pub(crate) output_tokens: u64,
+    /// Un-multiplied prose + envelope output tokens (used for non-reasoning QA).
+    pub(crate) prose_output_tokens: u64,
     pub(crate) output_tokens_low: u64,
     pub(crate) output_tokens_high: u64,
+    pub(crate) reasoning_mode: ReasoningMode,
+    pub(crate) reasoning_output_multiplier: f64,
+    pub(crate) qa_reasoning_mode: ReasoningMode,
+    pub(crate) qa_reasoning_output_multiplier: f64,
     pub(crate) model: String,
     pub(crate) cost_usd: Option<f64>,
     pub(crate) cost_low_usd: Option<f64>,
@@ -181,6 +204,38 @@ pub(crate) struct EstimateResult {
 const OUTPUT_EXPANSION_LOW: f64 = 0.90;
 const OUTPUT_EXPANSION_HIGH: f64 = 1.35;
 
+/// Planning multipliers modeling total billable output tokens (prose + hidden
+/// chain-of-thought reasoning tokens) relative to plain prose output.
+const REASONING_OUTPUT_MULTIPLIER_LOW: f64 = 2.0;
+const REASONING_OUTPUT_MULTIPLIER_DEFAULT: f64 = 3.0;
+const REASONING_OUTPUT_MULTIPLIER_HIGH: f64 = 4.5;
+
+pub(crate) fn reasoning_output_multiplier(provider: &str, model: &str, mode: ReasoningMode) -> f64 {
+    if provider == "mock" {
+        return 1.0;
+    }
+    if bookforge_llm::model_is_dedicated_reasoner_id(model) {
+        return match mode {
+            ReasoningMode::Low => REASONING_OUTPUT_MULTIPLIER_LOW,
+            ReasoningMode::High => REASONING_OUTPUT_MULTIPLIER_HIGH,
+            _ => REASONING_OUTPUT_MULTIPLIER_DEFAULT,
+        };
+    }
+    match mode {
+        ReasoningMode::Off => 1.0,
+        ReasoningMode::Auto => {
+            if bookforge_llm::model_ships_with_thinking(model) {
+                REASONING_OUTPUT_MULTIPLIER_DEFAULT
+            } else {
+                1.0
+            }
+        }
+        ReasoningMode::Low => REASONING_OUTPUT_MULTIPLIER_LOW,
+        ReasoningMode::On | ReasoningMode::Medium => REASONING_OUTPUT_MULTIPLIER_DEFAULT,
+        ReasoningMode::High => REASONING_OUTPUT_MULTIPLIER_HIGH,
+    }
+}
+
 /// Estimate an EPUB from the exact resolved run options.
 pub(crate) fn estimate_epub_with_options(
     input: &Path,
@@ -194,6 +249,10 @@ pub(crate) fn estimate_epub_with_options(
     if let Some(timeout_seconds) = options.timeout_seconds {
         settings.provider.timeout_seconds = timeout_seconds;
     }
+    if let Some(mode) = options.reasoning_mode {
+        settings.provider.reasoning_mode = mode;
+    }
+    settings.qa.reasoning_mode = options.qa_reasoning_mode;
     settings.segmentation = resolve_estimate_segmentation(
         options.profile,
         options.target_language,
@@ -237,9 +296,9 @@ pub(crate) fn estimate_epub_with_options(
         provider: options.provider.to_string(),
         model: model.clone(),
         prompt_version: if settings.batch.enabled {
-            bookforge_core::PromptVersion::BatchV4.as_str().to_string()
+            bookforge_core::PromptVersion::BatchV5.as_str().to_string()
         } else {
-            bookforge_core::PromptVersion::V2.as_str().to_string()
+            bookforge_core::PromptVersion::V3.as_str().to_string()
         },
         temperature: 0.2,
         scheduler: settings.scheduler.clone(),
@@ -267,14 +326,25 @@ pub(crate) fn estimate_epub_with_options(
     let input_tokens = rendered.total_input_tokens;
     let prompt_overhead_tokens = input_tokens.saturating_sub(source_tokens);
 
-    let prose_output_tokens = sizing.map_or_else(
+    let reasoning_mode = settings.provider.reasoning_mode;
+    let primary_reasoning_multiplier =
+        reasoning_output_multiplier(options.provider, &model, reasoning_mode);
+    let qa_reasoning_mode = settings.qa.effective_reasoning_mode();
+    let qa_reasoning_output_multiplier =
+        reasoning_output_multiplier(options.provider, &model, qa_reasoning_mode);
+
+    let raw_prose_output = sizing.map_or_else(
         || (source_tokens as f64 * 1.15).ceil() as u64,
         |policy| source_tokens.saturating_mul(policy.output_token_multiplier as u64),
     );
-    let output_tokens = prose_output_tokens.saturating_add(rendered.output_envelope_tokens);
-    let output_tokens_low = ((prose_output_tokens as f64) * OUTPUT_EXPANSION_LOW).floor() as u64
+    let prose_output_tokens = raw_prose_output.saturating_add(rendered.output_envelope_tokens);
+    let reasoning_scaled_prose =
+        ((raw_prose_output as f64) * primary_reasoning_multiplier).ceil() as u64;
+    let output_tokens = reasoning_scaled_prose.saturating_add(rendered.output_envelope_tokens);
+    let output_tokens_low = ((reasoning_scaled_prose as f64) * OUTPUT_EXPANSION_LOW).floor() as u64
         + rendered.output_envelope_tokens;
-    let output_tokens_high = ((prose_output_tokens as f64) * OUTPUT_EXPANSION_HIGH).ceil() as u64
+    let output_tokens_high = ((reasoning_scaled_prose as f64) * OUTPUT_EXPANSION_HIGH).ceil()
+        as u64
         + rendered.output_envelope_tokens;
 
     let pricing = load_pricing(options.pricing_path)?;
@@ -310,8 +380,13 @@ pub(crate) fn estimate_epub_with_options(
         prompt_overhead_tokens,
         input_tokens,
         output_tokens,
+        prose_output_tokens,
         output_tokens_low,
         output_tokens_high,
+        reasoning_mode,
+        reasoning_output_multiplier: primary_reasoning_multiplier,
+        qa_reasoning_mode,
+        qa_reasoning_output_multiplier,
         model,
         cost_usd,
         cost_low_usd,
@@ -441,6 +516,9 @@ fn resolve_estimate_segmentation(
 pub async fn run(args: EstimateArgs) -> Result<()> {
     let effective_provider =
         crate::commands::translate::apply_provider_preset(&args.provider, args.provider_preset);
+    let effective_reasoning = args
+        .reasoning
+        .or_else(|| args.no_thinking.then_some(ReasoningMode::Off));
     let options = EstimateOptions {
         source_language: args.language.source.as_deref(),
         target_language: &args.language.target,
@@ -456,6 +534,8 @@ pub async fn run(args: EstimateArgs) -> Result<()> {
         context_budget_tokens: args.context_budget_tokens,
         context_scope: args.context_scope,
         compact_prompts: args.compact_prompts,
+        reasoning_mode: effective_reasoning,
+        qa_reasoning_mode: args.qa_reasoning,
         qa: args.qa,
         double_check: args.double_check,
         glossary: &args.glossary,
@@ -478,6 +558,15 @@ pub async fn run(args: EstimateArgs) -> Result<()> {
     println!("Context tokens: {}", result.context_tokens);
     println!("Context window: {}", result.context_window);
     println!("Compact prompts: {}", result.compact_prompts);
+    if result.reasoning_output_multiplier > 1.0 {
+        println!(
+            "Reasoning: {} ({:.1}x estimated output tokens)",
+            result.reasoning_mode.as_str(),
+            result.reasoning_output_multiplier
+        );
+    } else {
+        println!("Reasoning: {}", result.reasoning_mode.as_str());
+    }
     println!(
         "Scheduler segments ({}): {}",
         SEGMENT_UNIT_NAME, result.segments
@@ -594,9 +683,28 @@ fn size_pass_tokens(
     )
 }
 
+#[cfg(test)]
 fn size_pass_tokens_with_qa(
     base_input_tokens: u64,
     base_output_tokens: u64,
+    qa_share: f64,
+    double_check_passes: u32,
+    repair_share: f64,
+) -> Vec<(&'static str, u64, u64)> {
+    size_pass_tokens_with_qa_and_reasoning(
+        base_input_tokens,
+        base_output_tokens,
+        base_output_tokens,
+        qa_share,
+        double_check_passes,
+        repair_share,
+    )
+}
+
+fn size_pass_tokens_with_qa_and_reasoning(
+    base_input_tokens: u64,
+    qa_base_output_tokens: u64,
+    primary_output_tokens: u64,
     qa_share: f64,
     double_check_passes: u32,
     repair_share: f64,
@@ -605,7 +713,7 @@ fn size_pass_tokens_with_qa(
     if qa_share > 0.0 {
         let qa_input = ((base_input_tokens as f64) * QA_INPUT_MULTIPLIER * qa_share).ceil() as u64;
         let qa_output =
-            ((base_output_tokens as f64) * QA_OUTPUT_MULTIPLIER * qa_share).ceil() as u64;
+            ((qa_base_output_tokens as f64) * QA_OUTPUT_MULTIPLIER * qa_share).ceil() as u64;
         if qa_input > 0 || qa_output > 0 {
             rows.push(("qa review", qa_input, qa_output));
         }
@@ -614,8 +722,8 @@ fn size_pass_tokens_with_qa(
         let passes = double_check_passes as f64;
         let input =
             ((base_input_tokens as f64) * DOUBLE_CHECK_INPUT_MULTIPLIER * passes).ceil() as u64;
-        let output =
-            ((base_output_tokens as f64) * DOUBLE_CHECK_OUTPUT_MULTIPLIER * passes).ceil() as u64;
+        let output = ((primary_output_tokens as f64) * DOUBLE_CHECK_OUTPUT_MULTIPLIER * passes)
+            .ceil() as u64;
         if input > 0 || output > 0 {
             rows.push(("double-check", input, output));
         }
@@ -623,8 +731,8 @@ fn size_pass_tokens_with_qa(
     if repair_share > 0.0 {
         let input =
             ((base_input_tokens as f64) * REPAIR_INPUT_MULTIPLIER * repair_share).round() as u64;
-        let output =
-            ((base_output_tokens as f64) * REPAIR_OUTPUT_MULTIPLIER * repair_share).round() as u64;
+        let output = ((primary_output_tokens as f64) * REPAIR_OUTPUT_MULTIPLIER * repair_share)
+            .round() as u64;
         if input > 0 || output > 0 {
             rows.push(("repair share", input, output));
         }
@@ -654,6 +762,7 @@ fn build_pass_cost_breakdown(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_pass_cost_breakdown_with_qa(
     pricing: &bookforge_core::providers::PricingCatalog,
@@ -665,9 +774,35 @@ fn build_pass_cost_breakdown_with_qa(
     double_check_passes: u32,
     repair_share: f64,
 ) -> PassCostBreakdown {
-    let sized = size_pass_tokens_with_qa(
+    build_pass_cost_breakdown_for_outputs(
+        pricing,
+        provider,
+        model,
         base_input_tokens,
         base_output_tokens,
+        base_output_tokens,
+        qa_share,
+        double_check_passes,
+        repair_share,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pass_cost_breakdown_for_outputs(
+    pricing: &bookforge_core::providers::PricingCatalog,
+    provider: &str,
+    model: &str,
+    base_input_tokens: u64,
+    qa_base_output_tokens: u64,
+    primary_output_tokens: u64,
+    qa_share: f64,
+    double_check_passes: u32,
+    repair_share: f64,
+) -> PassCostBreakdown {
+    let sized = size_pass_tokens_with_qa_and_reasoning(
+        base_input_tokens,
+        qa_base_output_tokens,
+        primary_output_tokens,
         qa_share,
         double_check_passes,
         repair_share,
@@ -724,11 +859,14 @@ pub(crate) fn pass_cost_surcharges(
     pricing_path: Option<&Path>,
 ) -> Result<(PassSurchargeList, Option<f64>)> {
     let pricing = load_pricing(pricing_path)?;
-    let breakdown = build_pass_cost_breakdown_with_qa(
+    let qa_base_output =
+        ((result.prose_output_tokens as f64) * result.qa_reasoning_output_multiplier).ceil() as u64;
+    let breakdown = build_pass_cost_breakdown_for_outputs(
         &pricing,
         provider,
         &result.model,
         result.input_tokens,
+        qa_base_output,
         result.output_tokens,
         qa_pass_share(result.qa_mode),
         double_check_passes_for_mode(result.double_check_mode, None),
@@ -757,11 +895,14 @@ fn print_pass_cost_breakdown(
         .clamp(0.0, 1.0);
     let qa_share = qa_pass_share(result.qa_mode);
     let pricing = load_pricing(args.pricing.as_deref())?;
-    let breakdown = build_pass_cost_breakdown_with_qa(
+    let qa_base_output =
+        ((result.prose_output_tokens as f64) * result.qa_reasoning_output_multiplier).ceil() as u64;
+    let breakdown = build_pass_cost_breakdown_for_outputs(
         &pricing,
         provider,
         &result.model,
         result.input_tokens,
+        qa_base_output,
         result.output_tokens,
         qa_share,
         double_check_passes,
@@ -771,11 +912,12 @@ fn print_pass_cost_breakdown(
     println!();
     println!("Pass-cost estimates (planning heuristics; not metered):");
     println!(
-        "  assumptions: {:.2} qa pass(es) @{:.2}x in/{:.2}x out | {} double-check pass(es) @\
+        "  assumptions: {:.2} qa pass(es) (reasoning: {}) @{:.2}x in/{:.2}x out | {} double-check pass(es) @\
          {:.2}x in/{:.2}x out | repair share {:.2}",
         breakdown.qa_share,
+        result.qa_reasoning_mode.as_str(),
         QA_INPUT_MULTIPLIER,
-        QA_OUTPUT_MULTIPLIER,
+        QA_OUTPUT_MULTIPLIER * result.qa_reasoning_output_multiplier,
         breakdown.double_check_passes,
         DOUBLE_CHECK_INPUT_MULTIPLIER,
         DOUBLE_CHECK_OUTPUT_MULTIPLIER,
@@ -932,6 +1074,8 @@ category = "object"
             context_budget_tokens: 1200,
             context_scope: ContextScope::Chapter,
             compact_prompts: Some(true),
+            reasoning_mode: None,
+            qa_reasoning_mode: None,
             qa: Some(QaMode::Off),
             double_check: None,
             glossary: &[],
@@ -981,6 +1125,40 @@ category = "object"
             deepseek.cost_usd.is_some(),
             "bundled pricing must price deepseek/deepseek-flash without external override"
         );
+
+        // Reasoning modes scale output tokens and cost predictably, while
+        // non-reasoning QA keeps its pass output tied to prose rather than
+        // inflating with primary-pass reasoning tokens.
+        let mut off_opts = deepseek_opts.clone();
+        off_opts.reasoning_mode = Some(ReasoningMode::Off);
+        off_opts.qa = Some(QaMode::All);
+        let est_off = estimate_epub_with_options(&epub, &off_opts).unwrap();
+
+        let mut high_opts = off_opts.clone();
+        high_opts.reasoning_mode = Some(ReasoningMode::High);
+        let est_high = estimate_epub_with_options(&epub, &high_opts).unwrap();
+
+        assert_eq!(est_off.reasoning_output_multiplier, 1.0);
+        assert_eq!(est_high.reasoning_output_multiplier, 4.5);
+        assert!(
+            est_high.output_tokens > est_off.output_tokens * 2,
+            "high={} off={}",
+            est_high.output_tokens,
+            est_off.output_tokens
+        );
+        assert!(
+            est_high.cost_usd.unwrap() > est_off.cost_usd.unwrap(),
+            "high={:?} off={:?}",
+            est_high.cost_usd,
+            est_off.cost_usd
+        );
+        assert_eq!(est_high.qa_reasoning_mode, ReasoningMode::Off);
+        assert_eq!(est_high.qa_reasoning_output_multiplier, 1.0);
+
+        let mut qa_high_opts = high_opts.clone();
+        qa_high_opts.qa_reasoning_mode = Some(ReasoningMode::High);
+        let est_qa_high = estimate_epub_with_options(&epub, &qa_high_opts).unwrap();
+        assert_eq!(est_qa_high.qa_reasoning_output_multiplier, 4.5);
     }
 
     #[test]

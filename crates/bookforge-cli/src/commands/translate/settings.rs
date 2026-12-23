@@ -110,7 +110,8 @@ pub fn resolve_settings(args: &TranslateArgs) -> ResolvedRunSettings {
     settings.provider.json_mode = args.json_mode;
 
     settings.qa.concurrency = args.qa_concurrency;
-    settings.qa.max_output_tokens = Some(args.qa_max_output_tokens);
+    settings.qa.max_output_tokens = args.qa_max_output_tokens;
+    settings.qa.reasoning_mode = args.qa_reasoning;
     if let Some(v) = args.qa_batch_target_tokens {
         settings.qa.batch_target_tokens = v;
     }

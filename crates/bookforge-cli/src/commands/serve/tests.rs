@@ -6276,3 +6276,85 @@ async fn job_reconfigure_identity_surfaces_saved_reasoning_mode() {
     let body = response_json(resp).await;
     assert_eq!(body["identity"]["reasoning"], json!("high"));
 }
+
+#[tokio::test]
+async fn estimate_endpoint_scales_output_and_cost_for_reasoning_modes() {
+    let temp = tempfile::tempdir().unwrap();
+    let epub_path = temp.path().join("book.epub");
+    build_fixture_epub(&epub_path);
+    let epub = std::fs::read(&epub_path).unwrap();
+    let session = "estimate-reasoning-session";
+    let router = dashboard_router(test_state(session));
+
+    let run_est = |reasoning: &str| {
+        let router = router.clone();
+        let epub = epub.clone();
+        let reasoning = reasoning.to_string();
+        async move {
+            use axum::{body::Body, http::Request};
+            use tower::ServiceExt;
+
+            let boundary = "----bf-est-reasoning-boundary";
+            let mut body = Vec::new();
+            for (name, value) in [
+                ("target", "Italian"),
+                ("provider", "deepseek"),
+                ("model", "deepseek-flash"),
+                ("profile", "safe"),
+                ("qa", "all"),
+                ("reasoning", reasoning.as_str()),
+            ] {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"book.epub\"\r\nContent-Type: application/epub+zip\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&epub);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/estimate")
+                .header("host", TEST_HOST)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header("cookie", session_cookie_value(session))
+                .body(Body::from(body))
+                .expect("request builds");
+            let resp = router.oneshot(req).await.expect("estimate responds");
+            assert_eq!(resp.status(), StatusCode::OK);
+            response_json(resp).await
+        }
+    };
+
+    let off = run_est("off").await;
+    let high = run_est("high").await;
+    assert_eq!(off["reasoning"], json!("off"));
+    assert_eq!(off["reasoning_multiplier"], json!(1.0));
+    assert_eq!(off["qa_reasoning"], json!("off"));
+    assert_eq!(high["reasoning"], json!("high"));
+    assert_eq!(high["reasoning_multiplier"], json!(4.5));
+    assert!(
+        high["output_tokens"].as_u64().unwrap() > off["output_tokens"].as_u64().unwrap() * 4,
+        "high={high}, off={off}"
+    );
+    assert!(
+        high["cost_usd"].as_f64().unwrap() > off["cost_usd"].as_f64().unwrap(),
+        "high={high}, off={off}"
+    );
+    // Non-reasoning QA keeps the QA pass surcharge identical regardless of primary reasoning.
+    assert_eq!(
+        high["est_cost_usd_passes"]["qa review"],
+        off["est_cost_usd_passes"]["qa review"]
+    );
+}

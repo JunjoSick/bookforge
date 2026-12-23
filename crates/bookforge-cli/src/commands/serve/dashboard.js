@@ -764,7 +764,9 @@ function bfPickReasoning(mode) {
   if (!App.wizard) return;
   syncWizInputs();
   App.wizard.reasoning = String(mode || "auto");
+  invalidateWizardEstimate();
   updateReasoningUi();
+  if (App.wizard.file) requestEstimate();
 }
 
 function renderWizBody() {
@@ -814,7 +816,7 @@ function renderWizBody() {
 
 function wizardEstimateKey(w) {
   if (!w) return "";
-  return [w.fileName || "", w.from || "", w.to || "", w.profile || "", w.provider || "", w.model || "", w.qa || "", String(w.context ?? "")].join("\u001f");
+  return [w.fileName || "", w.from || "", w.to || "", w.profile || "", w.provider || "", w.model || "", w.reasoning || "auto", w.qa || "", String(w.context ?? "")].join("\u001f");
 }
 function invalidateWizardEstimate() {
   App.estimateRequest += 1;
@@ -1153,6 +1155,10 @@ function renderEstimateSummaryHtml(est, w) {
     : "none";
   const totalLabel = est.est_cost_usd_total == null ? "Unavailable" : fmtEstimatePrice(est.est_cost_usd_total);
   const overhead = est.prompt_overhead_tokens != null ? ` (${num(est.source_tokens || 0)} source + ${num(est.prompt_overhead_tokens)} prompt/context)` : "";
+  const mult = Number(est.reasoning_multiplier || 1);
+  const reasoningNote = mult > 1
+    ? ` · reasoning ${esc(est.reasoning || w.reasoning || "auto")} (~${mult}× out)`
+    : (est.reasoning && est.reasoning !== "auto" ? ` · reasoning ${esc(est.reasoning)}` : "");
   const catalog = est.pricing_updated_at
     ? `${esc(est.pricing_source || "catalog")} · updated ${esc(est.pricing_updated_at)}`
     : "priced from catalog";
@@ -1161,7 +1167,7 @@ function renderEstimateSummaryHtml(est, w) {
       <div class="cv" id="costv">${primaryLabel}</div>
       <div class="cm-left" id="estpasses">Optional passes (${esc(est.qa || w.qa)} QA): ${passSummary} · <b>Total incl. passes: ${totalLabel}</b></div>
     </div>
-    <div class="cm"><span id="esttokens">${num(totalTokens)}</span> rendered tokens${overhead}<br>${num(est.segments || 0)} segments · ${esc(est.profile || w.profile)} · ctx ${esc(String(est.context_window ?? w.context))}<br>${catalog}</div>`;
+    <div class="cm"><span id="esttokens">${num(totalTokens)}</span> rendered tokens${overhead}<br>${num(est.segments || 0)} segments · ${esc(est.profile || w.profile)} · ctx ${esc(String(est.context_window ?? w.context))}${reasoningNote}<br>${catalog}</div>`;
 }
 
 function renderReviewStep(body) {
@@ -1303,6 +1309,7 @@ async function requestEstimate() {
   if (w.from) fd.append("source", w.from);
   if (w.to) fd.append("target", w.to);
   if (w.profile) fd.append("profile", w.profile);
+  if (w.reasoning) fd.append("reasoning", w.reasoning);
   if (w.qa) fd.append("qa", w.qa);
   fd.append("context_window", String(w.context ?? 3));
   try {

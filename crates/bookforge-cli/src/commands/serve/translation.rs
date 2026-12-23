@@ -390,11 +390,13 @@ async fn estimate_translate(
         },
         None => None,
     };
-    if let Some(raw) = field_value(&fields, "reasoning")
-        && parse_dashboard_reasoning(&raw).is_none()
-    {
-        return Ok(bad_request("unsupported reasoning mode"));
-    }
+    let reasoning = match field_value(&fields, "reasoning") {
+        Some(raw) => match parse_dashboard_reasoning(&raw) {
+            Some(mode) => Some(mode),
+            None => return Ok(bad_request("unsupported reasoning mode")),
+        },
+        None => None,
+    };
     let compact_prompts = match field_value(&fields, "compact_prompts") {
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "true" | "1" | "on" => Some(true),
@@ -425,6 +427,8 @@ async fn estimate_translate(
             context_budget_tokens: 1200,
             context_scope: bookforge_core::config::ContextScope::Chapter,
             compact_prompts,
+            reasoning_mode: reasoning,
+            qa_reasoning_mode: None,
             qa,
             double_check,
             glossary: &[],
@@ -470,6 +474,9 @@ async fn estimate_translate(
         "provider": provider_for_json,
         "model": est.model,
         "profile": est.profile.namespace_str(),
+        "reasoning": est.reasoning_mode.as_str(),
+        "reasoning_multiplier": est.reasoning_output_multiplier,
+        "qa_reasoning": est.qa_reasoning_mode.as_str(),
         "context_window": est.context_window,
         "compact_prompts": est.compact_prompts,
         "qa": est.qa_mode.map(|mode| mode.as_str()).unwrap_or("all"),

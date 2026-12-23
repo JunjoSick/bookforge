@@ -88,14 +88,24 @@ pub enum PromptVersion {
     /// translation, translate prose inside markers once without added
     /// repetition, and ask repairs for the complete corrected text.
     BatchV4,
+    /// Single-segment prompts prioritize idiomatic target-language prose,
+    /// allow grammar-driven marker reordering, and enforce consistent
+    /// proper-noun transliteration and typographic quotes.
+    V3,
+    /// Batch prompts prioritize idiomatic target-language prose, remove the
+    /// contradictory "same position" marker wording so markers reorder freely
+    /// for natural target syntax, and enforce consistent transliteration.
+    BatchV5,
 }
 
 impl PromptVersion {
     pub fn as_str(self) -> &'static str {
         match self {
             PromptVersion::V2 => "v2",
+            PromptVersion::V3 => "v3",
             PromptVersion::BatchV3 => "batch_v3",
             PromptVersion::BatchV4 => "batch_v4",
+            PromptVersion::BatchV5 => "batch_v5",
         }
     }
 }
@@ -161,6 +171,7 @@ impl TranslationProfile {
                 },
                 qa: QaRunConfig {
                     max_output_tokens: None,
+                    reasoning_mode: None,
                     concurrency: 4,
                     batch_target_tokens: 4_000,
                     model: None,
@@ -216,6 +227,7 @@ impl TranslationProfile {
                 },
                 qa: QaRunConfig {
                     max_output_tokens: None,
+                    reasoning_mode: None,
                     concurrency: 8,
                     batch_target_tokens: 8_000,
                     model: None,
@@ -271,6 +283,7 @@ impl TranslationProfile {
                 },
                 qa: QaRunConfig {
                     max_output_tokens: None,
+                    reasoning_mode: None,
                     concurrency: 16,
                     batch_target_tokens: 12_000,
                     model: None,
@@ -326,6 +339,7 @@ impl TranslationProfile {
                 },
                 qa: QaRunConfig {
                     max_output_tokens: None,
+                    reasoning_mode: None,
                     concurrency: 1,
                     batch_target_tokens: 4_000,
                     model: None,
@@ -381,6 +395,7 @@ impl TranslationProfile {
                 },
                 qa: QaRunConfig {
                     max_output_tokens: None,
+                    reasoning_mode: None,
                     concurrency: 16,
                     batch_target_tokens: 16_000,
                     model: None,
@@ -436,6 +451,7 @@ impl TranslationProfile {
                 },
                 qa: QaRunConfig {
                     max_output_tokens: None,
+                    reasoning_mode: None,
                     concurrency: 4,
                     batch_target_tokens: 4_000,
                     model: None,
@@ -546,12 +562,23 @@ pub struct BatchConfig {
 pub struct QaRunConfig {
     pub concurrency: usize,
     pub batch_target_tokens: usize,
-    /// Cap for each QA response; `None` uses the 8,192-token default.
+    /// Cap for each QA response; `None` uses the default (8,192 for
+    /// non-reasoning QA, raised to 24,576 when QA runs with reasoning).
     pub max_output_tokens: Option<u32>,
+    /// Reasoning / thinking mode for QA review; `None` defaults to `Off` so QA
+    /// verdicts do not inherit expensive primary-pass chain-of-thought unless
+    /// explicitly requested.
+    pub reasoning_mode: Option<ReasoningMode>,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+}
+
+impl QaRunConfig {
+    pub fn effective_reasoning_mode(&self) -> ReasoningMode {
+        self.reasoning_mode.unwrap_or(ReasoningMode::Off)
+    }
 }
 
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
