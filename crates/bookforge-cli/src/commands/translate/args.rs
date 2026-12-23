@@ -203,6 +203,16 @@ pub struct TranslateArgs {
     #[arg(long)]
     pub double_check_api_key_env: Option<String>,
 
+    /// Reasoning / thinking mode for the double-check / editorial reviewer
+    /// pass (`auto`, `off`, `on`, `low`, `medium`, `high`).
+    #[arg(long, value_enum)]
+    pub double_check_reasoning: Option<ReasoningMode>,
+
+    /// Skip the whole-book consistency scan during double-check / editorial
+    /// review (default: enabled).
+    #[arg(long, default_value_t = false)]
+    pub no_double_check_consistency: bool,
+
     #[arg(long, default_value_t = 4, value_parser = positive_limit)]
     pub double_check_concurrency: usize,
 

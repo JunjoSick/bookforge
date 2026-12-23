@@ -26,9 +26,9 @@ use commands::serve;
 #[cfg(feature = "tui")]
 use commands::watch;
 use commands::{
-    audiobook, control as control_commands, convert, correct, doctor, entity, estimate, glossary,
-    ingest_flags, inspect, plan, reconfigure, reflow, resume, retry, review, status, style, tail,
-    translate, validate,
+    audiobook, control as control_commands, convert, correct, doctor, editorial_review, entity,
+    estimate, glossary, ingest_flags, inspect, plan, reconfigure, reflow, resume, retry, review,
+    status, style, tail, translate, validate,
 };
 #[cfg(any(test, not(feature = "serve")))]
 use std::io::Write;
@@ -91,6 +91,8 @@ enum Command {
     Correct(correct::CorrectArgs),
     /// Generate a side-by-side HTML review for a translation job.
     Review(review::ReviewArgs),
+    /// Run a two-pass editorial consistency and redline audit on a translated job.
+    EditorialReview(editorial_review::EditorialReviewArgs),
     /// Import flags exported from a review page.
     IngestFlags(ingest_flags::IngestFlagsArgs),
     /// Manage terminology and glossary candidates.
@@ -201,6 +203,7 @@ async fn run_command(command: Command, cancel_token: CancellationToken) -> Resul
         Command::Stop(args) => control_commands::stop(args).await,
         Command::Correct(args) => correct::run(args).await,
         Command::Review(args) => review::run(args).await,
+        Command::EditorialReview(args) => editorial_review::run(args, cancel_token).await,
         Command::IngestFlags(args) => ingest_flags::run(args).await,
         Command::Glossary(args) => glossary::run(args).await,
         Command::Retry(args) => retry::run(args, cancel_token).await,

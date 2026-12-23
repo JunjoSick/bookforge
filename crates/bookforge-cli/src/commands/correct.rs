@@ -64,6 +64,271 @@ pub(crate) struct CorrectionOutcome {
     pub published: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct EditorialBlockEdit {
+    pub segment_id: String,
+    pub block_id: String,
+    pub text: String,
+    pub finding_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct BatchCorrectionOutcome {
+    pub job_id: String,
+    pub applied_blocks: usize,
+    pub updated_segments: usize,
+    pub output_path: String,
+    pub job_status: String,
+    pub published: bool,
+}
+
+/// Apply one or more block-level redlines across one or more segments,
+/// validating EPUB marker constraints and structural XML once and publishing a
+/// single atomic EPUB rebuild.
+pub(crate) fn correct_job_blocks_batch(
+    store: &JobStore,
+    job_id: &str,
+    edits: &[EditorialBlockEdit],
+) -> Result<BatchCorrectionOutcome> {
+    if edits.is_empty() {
+        anyhow::bail!("at least one block edit is required");
+    }
+    let _publication = super::output::lock_job(store, job_id)?;
+    let preflight = workflow::preflight_saved_job_readonly(store, job_id)?;
+    let snapshot = preflight.snapshot;
+    let book = preflight.book;
+    let segments = preflight.segments;
+    workflow::recover_pending_publication(store, job_id)?;
+    let job = store
+        .get_job(job_id)?
+        .ok_or_else(|| anyhow::anyhow!("job '{job_id}' was not found"))?;
+
+    let mut all_blocks = store
+        .load_block_translations(job_id)?
+        .into_iter()
+        .map(|block| {
+            let block_id = bookforge_core::ir::BlockId(block.block_id);
+            (
+                block_id.clone(),
+                BlockTranslation {
+                    block_id,
+                    text: block.text,
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+
+    let segments_by_id = segments
+        .iter()
+        .map(|s| (s.id.0.as_str(), s))
+        .collect::<HashMap<_, _>>();
+
+    let mut edited_block_ids_by_segment: HashMap<String, Vec<String>> = HashMap::new();
+    let mut touched_block_ids = std::collections::HashSet::new();
+    let mut clear_finding_ids = Vec::new();
+
+    for edit in edits {
+        if edit.text.trim().is_empty() {
+            anyhow::bail!(
+                "replacement text for block '{}' cannot be empty",
+                edit.block_id
+            );
+        }
+        let segment = segments_by_id
+            .get(edit.segment_id.as_str())
+            .copied()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "segment '{}' was not found in job '{job_id}'",
+                    edit.segment_id
+                )
+            })?;
+        if !segment.block_ids.iter().any(|b| b.0 == edit.block_id) {
+            anyhow::bail!(
+                "block '{}' does not belong to segment '{}'",
+                edit.block_id,
+                edit.segment_id
+            );
+        }
+        let block_id = bookforge_core::ir::BlockId(edit.block_id.clone());
+        all_blocks.insert(
+            block_id.clone(),
+            BlockTranslation {
+                block_id,
+                text: edit.text.clone(),
+            },
+        );
+        touched_block_ids.insert(edit.block_id.clone());
+        let list = edited_block_ids_by_segment
+            .entry(edit.segment_id.clone())
+            .or_default();
+        if !list.contains(&edit.block_id) {
+            list.push(edit.block_id.clone());
+        }
+        if let Some(fid) = edit.finding_id.as_ref() {
+            clear_finding_ids.push(fid.clone());
+        }
+    }
+
+    let merged_blocks = all_blocks.values().cloned().collect::<Vec<_>>();
+    let blocking_issues = validate_block_translations(&segments, &merged_blocks)
+        .into_iter()
+        .filter(|issue| {
+            issue.severity == bookforge_epub::ValidationSeverity::Error
+                && issue
+                    .block_id
+                    .as_deref()
+                    .is_some_and(|id| touched_block_ids.contains(id))
+        })
+        .map(|issue| issue.message)
+        .collect::<Vec<_>>();
+    if !blocking_issues.is_empty() {
+        anyhow::bail!(
+            "editorial suggestion violates EPUB marker constraints: {}",
+            blocking_issues.join("; ")
+        );
+    }
+
+    struct OwnedCorrection {
+        segment_id: String,
+        translated_text: String,
+        blocks: Vec<BlockTranslation>,
+    }
+
+    let mut owned_corrections = Vec::with_capacity(edited_block_ids_by_segment.len());
+    for segment_id in edited_block_ids_by_segment.keys() {
+        let segment = segments_by_id[segment_id.as_str()];
+        let mut seg_blocks = Vec::with_capacity(segment.block_ids.len());
+        for bid in &segment.block_ids {
+            let text = all_blocks.get(bid).map(|b| b.text.clone()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "segment '{}' is missing translation for block '{}'",
+                    segment_id,
+                    bid.0
+                )
+            })?;
+            seg_blocks.push(BlockTranslation {
+                block_id: bid.clone(),
+                text,
+            });
+        }
+        let translated_text = seg_blocks
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        owned_corrections.push(OwnedCorrection {
+            segment_id: segment_id.clone(),
+            translated_text,
+            blocks: seg_blocks,
+        });
+    }
+
+    let save_requests = owned_corrections
+        .iter()
+        .map(|c| SaveManualCorrection {
+            job_id,
+            segment_id: &c.segment_id,
+            translated_text: &c.translated_text,
+            blocks: &c.blocks,
+        })
+        .collect::<Vec<_>>();
+
+    match workflow::evaluate_transition(job_id, &job.job_status(), JobAction::ManualCorrection) {
+        TransitionDecision::Deny(reason) => {
+            return Err(bookforge_store::StoreError::InvalidCorrection(reason).into());
+        }
+        TransitionDecision::AllowDraftOnly => {
+            store.save_manual_corrections_batch(
+                job_id,
+                &save_requests,
+                &edited_block_ids_by_segment,
+                &clear_finding_ids,
+            )?;
+            return Ok(BatchCorrectionOutcome {
+                job_id: job_id.to_owned(),
+                applied_blocks: touched_block_ids.len(),
+                updated_segments: owned_corrections.len(),
+                output_path: job.output_path.display().to_string(),
+                job_status: job.status,
+                published: false,
+            });
+        }
+        TransitionDecision::Allow => {}
+    }
+
+    super::output::preflight_saved_job(
+        store,
+        &job,
+        &snapshot,
+        &job.output_path,
+        job.events_path.as_deref(),
+    )?;
+    let _export = super::output::reserve_export(
+        store,
+        Some(&job),
+        &job.output_path,
+        job.events_path.as_deref(),
+    )?;
+    let rebuild_options = rebuild_options_from_snapshot(&snapshot);
+    let publication = super::output::Publication::new(&job.output_path)?;
+    let _coverage = bookforge_epub::rebuild_epub_with_report(
+        &book,
+        &merged_blocks,
+        &publication.staged,
+        &rebuild_options,
+    )?;
+    let validation =
+        bookforge_epub::validate_translated_epub(&publication.staged, &segments, &merged_blocks);
+    if !validation.xml_valid
+        || validation
+            .issues
+            .iter()
+            .any(|issue| issue.severity == bookforge_epub::ValidationSeverity::Error)
+    {
+        anyhow::bail!(
+            "corrected EPUB failed structural validation; suggestions were not saved and {} is unchanged",
+            job.output_path.display()
+        );
+    }
+
+    // Persist batch corrections cleanly in SQLite now that the staged EPUB is
+    // proven valid, then promote the staged EPUB atomically via the 3-phase
+    // durable publication journal.
+    store.save_manual_corrections_batch(
+        job_id,
+        &save_requests,
+        &edited_block_ids_by_segment,
+        &clear_finding_ids,
+    )?;
+    let updated_status = store
+        .get_job(job_id)?
+        .map(|j| j.job_status())
+        .unwrap_or_else(|| job.job_status());
+    let _ = publication.publish_durable(super::output::DurablePublishPlan {
+        store,
+        job_id,
+        prepare: super::output::PublishPrepare::TranslateOrResume {
+            kind: "correct",
+            reject_if_stopped_or_paused: false,
+        },
+        target_status: updated_status.clone(),
+        include_epub: true,
+        include_reports: false,
+        preserve_existing_on_incomplete: false,
+        updated_config_json: None,
+    })?;
+
+    Ok(BatchCorrectionOutcome {
+        job_id: job_id.to_owned(),
+        applied_blocks: touched_block_ids.len(),
+        updated_segments: owned_corrections.len(),
+        output_path: job.output_path.display().to_string(),
+        job_status: updated_status.as_db_text().to_owned(),
+        published: true,
+    })
+}
+
 pub async fn run(args: CorrectArgs) -> Result<()> {
     let payload = if let Some(text) = args.text {
         CorrectionPayload::Text(text)

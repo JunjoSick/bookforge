@@ -507,3 +507,38 @@ test('knowledge base CRUD works end-to-end across Glossary, Styles, and Entities
     expect(errors).toEqual([]);
   });
 });
+
+test('editorial review drawer runs offline audit, displays consistency sheet and redline card, and applies suggestion in 1 click', async ({ page }, testInfo) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const epubPath = testInfo.outputPath('editorial.epub');
+  buildMinimalEpub(epubPath, 'Editorial Proof');
+
+  await withServer(testInfo, async ({ bootstrap }) => {
+    await page.setViewportSize({ width: 1366, height: 860 });
+    await page.goto(bootstrap);
+
+    // Create a completed mock translation first.
+    await launchMockViaWizard(page, epubPath, 'mock-prefix-target');
+
+    await expect(page.locator('#progpill')).toContainText(/Completed/i, { timeout: 25_000 });
+    await expect(page.locator('#prog-editorial-btn')).toBeVisible();
+
+    // Jump straight into Review with the Editorial Reviewer drawer open.
+    await page.locator('#prog-editorial-btn').click();
+    await expect(page.locator('#rev-ed-drawer')).toBeVisible();
+    await page.locator('#ed-start-btn').click();
+
+    // Wait for consistency sheet banner and 1-click redline card to render.
+    await expect(page.locator('#rev-ed-summary')).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator('#rev-ed-summary')).toContainText('Book-wide consistency sheet');
+    await expect(page.locator('#rev-findings .rev-finding')).toHaveCount(1);
+    await expect(page.locator('#rev-findings')).toContainText('(reviewed)');
+
+    // Click 1-click Apply suggestion and verify textarea + EPUB update and finding clears.
+    await page.locator('#rev-findings button[data-apply-finding]').first().click();
+    await expect(page.locator('#rev-findings')).toHaveCount(0, { timeout: 15_000 });
+    await expect(page.locator('.rev-edit').first()).toHaveValue(/\(reviewed\)/);
+    expect(errors).toEqual([]);
+  });
+});

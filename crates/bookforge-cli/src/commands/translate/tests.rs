@@ -1322,6 +1322,8 @@ fn translate_args_with_preset(
         double_check_provider: None,
         double_check_base_url: None,
         double_check_api_key_env: None,
+        double_check_reasoning: None,
+        no_double_check_consistency: false,
         double_check_concurrency: 4,
         double_check_batch_target_tokens: None,
         auto_correct: false,

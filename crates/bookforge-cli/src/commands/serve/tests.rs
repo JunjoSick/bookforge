@@ -25,6 +25,7 @@ fn test_state_opt(session: &str, auth_enabled: bool) -> AppState {
         elevenlabs_voices: Arc::new(Mutex::new(None)),
         provider_models_cache: Arc::new(Mutex::new(HashMap::new())),
         audio_cancels: Arc::new(Mutex::new(HashMap::new())),
+        editorial_runs: Arc::new(Mutex::new(HashMap::new())),
         store_path: default_store_path(),
         runtime_lease_stale_after: crate::control::RUNTIME_LEASE_STALE_AFTER,
         correction_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -6356,5 +6357,148 @@ async fn estimate_endpoint_scales_output_and_cost_for_reasoning_modes() {
     assert_eq!(
         high["est_cost_usd_passes"]["qa review"],
         off["est_cost_usd_passes"]["qa review"]
+    );
+}
+
+#[tokio::test]
+async fn editorial_review_endpoints_run_audit_persist_redlines_and_apply_with_epub_rebuild() {
+    let fixture = build_mutation_fixture();
+    clean_runtime_files(&fixture.job_id);
+    // Ensure the fixture job is in a completed state so editorial review is allowed.
+    {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        store
+            .recompute_job_status(&fixture.job_id)
+            .expect("job status recomputed");
+    }
+
+    let router = dashboard_router(test_state_with_store(
+        &fixture.session,
+        fixture.store_path.clone(),
+    ));
+
+    // Reject invalid finding IDs cleanly.
+    let bad_find = post_json(
+        &router,
+        &format!("/api/jobs/{}/findings/..%2fbad/apply", fixture.job_id),
+        Some(&fixture.session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(bad_find.status(), StatusCode::BAD_REQUEST);
+
+    // Start an offline mock editorial review via POST /api/jobs/{id}/editorial-review.
+    let started = post_json(
+        &router,
+        &format!("/api/jobs/{}/editorial-review", fixture.job_id),
+        Some(&fixture.session),
+        json!({
+            "provider": "mock",
+            "model": "mock-identity",
+            "reasoning": "auto",
+            "auto_fix": "off",
+            "consistency_pass": true
+        }),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let started_body = response_json(started).await;
+    assert_eq!(started_body["status"], json!("running"));
+
+    // Poll GET /api/jobs/{id}/editorial-review until completed.
+    let mut final_status = None;
+    for _ in 0..80 {
+        let poll = get_route_with_token(
+            &router,
+            &format!("/api/jobs/{}/editorial-review", fixture.job_id),
+            Some(&fixture.session),
+        )
+        .await;
+        assert_eq!(poll.status(), StatusCode::OK);
+        let body = response_json(poll).await;
+        if body["live"]["status"] != json!("running") {
+            final_status = Some(body);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let final_status = final_status.expect("editorial review should complete quickly with mock");
+    assert_eq!(
+        final_status["live"]["status"],
+        json!("completed"),
+        "unexpected editorial review state: {final_status}"
+    );
+    assert_eq!(final_status["persisted"]["provider"], json!("mock"));
+    assert!(
+        final_status["persisted"]["findings_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "mock editorial review should emit at least 1 redline: {final_status}"
+    );
+
+    // GET /api/jobs/{id}/review surfaces editorial_review summary, consistency_rules, and suggested_translation.
+    let rev = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}/review", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    assert_eq!(rev.status(), StatusCode::OK);
+    let rev_body = response_json(rev).await;
+    assert!(rev_body["editorial_review"]["summary"].is_string());
+    assert!(
+        !rev_body["editorial_review"]["consistency_rules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let finding = rev_body["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["findings"].as_array().unwrap().iter())
+        .find(|f| {
+            f["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("editorial_"))
+                && f["suggested_translation"].is_string()
+        })
+        .expect("review JSON should expose an editorial redline with suggested_translation");
+    let finding_id = finding["id"].as_str().unwrap().to_string();
+    let expected_text = finding["suggested_translation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(expected_text.ends_with("(reviewed)"));
+
+    // Apply the suggestion in 1 click via POST /api/jobs/{id}/findings/{finding_id}/apply.
+    let applied = post_json(
+        &router,
+        &format!("/api/jobs/{}/findings/{finding_id}/apply", fixture.job_id),
+        Some(&fixture.session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(applied.status(), StatusCode::OK);
+    let applied_body = response_json(applied).await;
+    assert_eq!(applied_body["applied_blocks"], json!(1));
+    assert_eq!(applied_body["remaining_editorial_findings"], json!(0));
+    assert_eq!(applied_body["published"], json!(true));
+
+    // Verify the applied text is persisted in the review document and the finding is cleared.
+    let rev_after = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}/review", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    let rev_after_body = response_json(rev_after).await;
+    let updated_target = rev_after_body["segments"][0]["target_text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        updated_target.contains("(reviewed)"),
+        "expected applied text in review doc, got: {updated_target}"
     );
 }

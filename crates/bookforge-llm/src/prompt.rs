@@ -198,6 +198,9 @@ const QA_BATCH_TEMPLATE_SOURCE: &str = include_str!("../prompts/qa_batch.v1.md")
 const DOUBLE_CHECK_BATCH_TEMPLATE_SOURCE: &str =
     include_str!("../prompts/double_check_batch.v1.md");
 const CORRECT_BATCH_TEMPLATE_SOURCE: &str = include_str!("../prompts/correct_batch.v1.md");
+const EDITORIAL_CONSISTENCY_TEMPLATE_SOURCE: &str =
+    include_str!("../prompts/editorial_consistency.v1.md");
+const EDITORIAL_AUDIT_TEMPLATE_SOURCE: &str = include_str!("../prompts/editorial_audit.v1.md");
 
 #[derive(Debug, Clone)]
 pub struct PromptLibrary {
@@ -216,6 +219,8 @@ pub struct PromptLibrary {
     pub qa_batch: PromptTemplate,
     pub double_check_batch: PromptTemplate,
     pub correct_batch: PromptTemplate,
+    pub editorial_consistency: PromptTemplate,
+    pub editorial_audit: PromptTemplate,
 }
 
 impl PromptLibrary {
@@ -293,6 +298,15 @@ impl PromptLibrary {
         let correct_batch =
             PromptTemplate::parse("correct_batch", "v1", CORRECT_BATCH_TEMPLATE_SOURCE)
                 .expect("embedded correct batch template must parse");
+        let editorial_consistency = PromptTemplate::parse(
+            "editorial_consistency",
+            "v1",
+            EDITORIAL_CONSISTENCY_TEMPLATE_SOURCE,
+        )
+        .expect("embedded editorial consistency template must parse");
+        let editorial_audit =
+            PromptTemplate::parse("editorial_audit", "v1", EDITORIAL_AUDIT_TEMPLATE_SOURCE)
+                .expect("embedded editorial audit template must parse");
 
         Self {
             plain,
@@ -310,6 +324,8 @@ impl PromptLibrary {
             qa_batch,
             double_check_batch,
             correct_batch,
+            editorial_consistency,
+            editorial_audit,
         }
     }
 }
@@ -428,6 +444,21 @@ mod tests {
         assert_eq!(library.qa_batch.name, "qa_batch");
         assert_eq!(library.double_check_batch.name, "double_check_batch");
         assert_eq!(library.correct_batch.name, "correct_batch");
+        assert_eq!(library.editorial_consistency.name, "editorial_consistency");
+        assert!(
+            library
+                .editorial_consistency
+                .user
+                .contains("{{book_digest}}")
+        );
+        assert_eq!(library.editorial_audit.name, "editorial_audit");
+        assert!(
+            library
+                .editorial_audit
+                .user
+                .contains("{{consistency_block}}")
+        );
+        assert!(library.editorial_audit.user.contains("{{items_json}}"));
     }
 
     #[test]

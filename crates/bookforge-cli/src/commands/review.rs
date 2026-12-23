@@ -11,7 +11,9 @@ use bookforge_core::{
     GlossaryTerm, RunConfigSnapshot, finding::findings_from_legacy_error_text, target_matches,
     term_matches,
 };
-use bookforge_store::{JobRecord, JobStore, QaFindingCount, StoredQaFinding};
+use bookforge_store::{
+    JobRecord, JobStore, QaFindingCount, StoredEditorialReview, StoredQaFinding,
+};
 use clap::Args;
 use serde::Serialize;
 
@@ -49,7 +51,29 @@ pub(crate) struct ReviewDocument {
     /// Mirrors what `bookforge status <job-id>` prints; both read the same
     /// `qa_findings` rows so the two surfaces can never disagree.
     finding_breakdown: Vec<ReviewFindingCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editorial_review: Option<ReviewEditorialSummary>,
     segments: Vec<ReviewSegment>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ReviewEditorialSummary {
+    provider: String,
+    model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    consistency_rules: Vec<bookforge_llm::ConsistencyRule>,
+    findings_count: usize,
+    high_severity_count: usize,
+    auto_fixed_count: usize,
+    input_tokens: u64,
+    input_cached_tokens: u64,
+    output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_estimate: Option<f64>,
+    reviewed_at: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,9 +86,20 @@ pub(crate) struct ReviewFindingCount {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ReviewFinding {
+    id: String,
     kind: String,
     severity: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_excerpt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translation_excerpt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_translation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewer_model: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -176,6 +211,7 @@ pub(crate) fn generate_review_document(store: &JobStore, job_id: &str) -> Result
         &glossary_terms,
         &store.qa_finding_breakdown(&job.id)?,
         &store.segment_qa_findings(&job.id)?,
+        store.load_editorial_review(&job.id)?.as_ref(),
     ))
 }
 
@@ -220,6 +256,7 @@ fn build_review_document(
     glossary_terms: &[GlossaryTerm],
     finding_counts: &[QaFindingCount],
     stored_findings: &[StoredQaFinding],
+    editorial_review: Option<&StoredEditorialReview>,
 ) -> ReviewDocument {
     let mut findings_by_segment: HashMap<&str, Vec<&StoredQaFinding>> = HashMap::new();
     for finding in stored_findings {
@@ -343,6 +380,22 @@ fn build_review_document(
             ),
         },
         finding_breakdown: review_finding_counts(finding_counts),
+        editorial_review: editorial_review.map(|review| ReviewEditorialSummary {
+            provider: review.provider.clone(),
+            model: review.model.clone(),
+            reasoning_mode: review.reasoning_mode.clone(),
+            summary: review.summary.clone(),
+            consistency_rules: serde_json::from_str(&review.consistency_rules_json)
+                .unwrap_or_default(),
+            findings_count: review.findings_count,
+            high_severity_count: review.high_severity_count,
+            auto_fixed_count: review.auto_fixed_count,
+            input_tokens: review.input_tokens,
+            input_cached_tokens: review.input_cached_tokens,
+            output_tokens: review.output_tokens,
+            cost_estimate: review.cost_estimate,
+            reviewed_at: review.reviewed_at.clone(),
+        }),
         segments: review_segments,
     }
 }
@@ -378,9 +431,15 @@ fn review_findings_for_segment(
     let mut findings = stored
         .iter()
         .map(|finding| ReviewFinding {
+            id: finding.id.clone(),
             kind: finding.kind.clone(),
             severity: finding.severity.clone(),
             message: finding.message.clone(),
+            block_id: finding.block_id.clone(),
+            source_excerpt: finding.source_excerpt.clone(),
+            translation_excerpt: finding.translation_excerpt.clone(),
+            suggested_translation: finding.suggested_translation.clone(),
+            reviewer_model: finding.reviewer_model.clone(),
         })
         .collect::<Vec<_>>();
     if findings.is_empty()
@@ -389,10 +448,17 @@ fn review_findings_for_segment(
     {
         findings = findings_from_legacy_error_text(error)
             .iter()
-            .map(|finding| ReviewFinding {
+            .enumerate()
+            .map(|(idx, finding)| ReviewFinding {
+                id: format!("legacy_{}_{idx}", record.id),
                 kind: finding.kind.as_str().to_string(),
                 severity: finding.severity.as_str().to_string(),
                 message: finding.message.clone(),
+                block_id: finding.block_id.clone(),
+                source_excerpt: None,
+                translation_excerpt: None,
+                suggested_translation: None,
+                reviewer_model: None,
             })
             .collect();
     }
@@ -1149,6 +1215,10 @@ mod tests {
             severity: severity.to_string(),
             message: "stored message".to_string(),
             block_id: Some("b_000001".to_string()),
+            source_excerpt: None,
+            translation_excerpt: None,
+            suggested_translation: None,
+            reviewer_model: None,
         }
     }
 

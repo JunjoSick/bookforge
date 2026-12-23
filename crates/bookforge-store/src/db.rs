@@ -47,7 +47,8 @@ use translations::{
 };
 
 pub use findings::{
-    EngineFinding, QaFinding, QaFindingCount, QaFindingKind, QaFindingSeverity, StoredQaFinding,
+    EditorialQaFindingInput, EngineFinding, QaFinding, QaFindingCount, QaFindingKind,
+    QaFindingSeverity, SaveEditorialReview, StoredEditorialReview, StoredQaFinding,
     aggregate_findings, classify_segment_error,
 };
 pub use flags::RetryScope;

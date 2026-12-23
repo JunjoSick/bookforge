@@ -125,6 +125,8 @@ pub fn resolve_settings(args: &TranslateArgs) -> ResolvedRunSettings {
     settings.double_check.provider = args.double_check_provider.clone();
     settings.double_check.base_url = args.double_check_base_url.clone();
     settings.double_check.api_key_env = args.double_check_api_key_env.clone();
+    settings.double_check.reasoning_mode = args.double_check_reasoning;
+    settings.double_check.consistency_pass = !args.no_double_check_consistency;
     settings.double_check.concurrency = args.double_check_concurrency;
     if let Some(v) = args.double_check_batch_target_tokens {
         settings.double_check.batch_target_tokens = v;

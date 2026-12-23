@@ -464,6 +464,42 @@ button.adv-cell:hover{border-color:var(--accentline);background:var(--card)}
 .rev-note{padding:9px 12px;border-radius:8px;background:var(--card);border:1px solid var(--warnline);font:400 12.5px/1.45 var(--sans);color:var(--muted)}
 .rev-note b{color:var(--warn)}
 
+.rev-ed-sidebar{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.rev-ed-drawer{margin-bottom:16px;padding:16px 18px;border:1px solid var(--accentline);border-radius:var(--radius-md);background:var(--card);box-shadow:var(--shadow-sm)}
+.rev-ed-drawer-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px}
+.rev-ed-title{font:600 16px var(--serif);color:var(--ink)}
+.rev-ed-sub{font:400 12.5px/1.5 var(--sans);color:var(--muted);margin-top:3px}
+.rev-ed-running{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 13px;border-radius:9px;background:var(--accentsoft);border:1px solid var(--accentline);font:500 12.5px var(--sans);color:var(--ink);margin-bottom:10px;flex-wrap:wrap}
+.rev-ed-opts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:6px}
+.rev-ed-foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:6px}
+
+.rev-ed-summary{margin-bottom:16px;padding:14px 16px;border:1px solid var(--accentline);border-radius:var(--radius-md);background:var(--accentsoft)}
+.rev-ed-summary.failed{border-color:var(--dangerline);background:var(--dangerbg);color:var(--danger);font:500 13px var(--sans)}
+.rev-ed-summary-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.rev-ed-summary-title{font:600 13px var(--sans);color:var(--ink)}
+.rev-ed-summary-prose{font:400 13.5px/1.55 var(--serif);color:var(--ink);margin-top:5px}
+.rev-ed-summary-meta{font:500 12px var(--sans);color:var(--muted);margin-top:4px}
+.rev-ed-rules{margin-top:10px;border-top:1px solid var(--accentline);padding-top:9px}
+.rev-ed-rules > summary{cursor:pointer;font:600 12px var(--sans);color:var(--accent)}
+.rev-ed-rules-list{margin-top:8px;display:flex;flex-direction:column;gap:7px}
+.rev-ed-rule{padding:8px 11px;border-radius:8px;background:var(--card);border:1px solid var(--line);font:400 12.5px/1.45 var(--sans);color:var(--ink)}
+.rev-ed-rule code{font:600 12px var(--mono);color:var(--accent);background:var(--accentsoft);padding:1px 5px;border-radius:4px}
+.rev-ed-variants{display:inline-block;margin-left:8px;font:500 11.5px var(--sans);color:var(--muted)}
+.rev-ed-rule-g{font:400 12px/1.45 var(--sans);color:var(--muted);margin-top:3px}
+
+.rev-findings{display:flex;flex-direction:column;gap:10px;margin-bottom:16px}
+.rev-finding{padding:13px 15px;border-radius:var(--radius-md);background:var(--card);border:1px solid var(--warnline);box-shadow:var(--shadow-sm)}
+.rev-finding.high{border-color:var(--dangerline)}
+.rev-finding-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.rev-finding-kind{font:600 12.5px var(--sans);text-transform:capitalize;color:var(--ink)}
+.rev-finding-msg{font:400 13px/1.5 var(--sans);color:var(--ink)}
+.rev-finding-excerpts{margin-top:8px;padding:8px 11px;border-radius:8px;background:var(--soft);font:400 12.5px/1.45 var(--sans);color:var(--muted);display:flex;flex-direction:column;gap:4px}
+.rev-finding-excerpts span{font-weight:600;color:var(--ink)}
+.rev-finding-sugg{margin-top:10px;padding:10px 12px;border-radius:9px;background:var(--goodbg);border:1px solid var(--goodline)}
+.rev-finding-sugg-lbl{font:600 10.5px var(--sans);text-transform:uppercase;letter-spacing:.06em;color:var(--good);margin-bottom:5px}
+.rev-finding-sugg-txt{font:400 14.5px/1.6 var(--serif);color:var(--ink);white-space:pre-wrap;word-break:break-word}
+.rev-finding-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+
 .rev-col-heads{display:grid;grid-template-columns:1fr 1fr;gap:18px;padding:0 4px 10px;border-bottom:1px solid var(--line);margin-bottom:14px}
 .rev-col-head{font:600 10.5px var(--sans);text-transform:uppercase;letter-spacing:.08em;color:var(--faint)}
 .rev-col-head.tgt{color:var(--accent)}
@@ -642,6 +678,7 @@ button.adv-cell:hover{border-color:var(--accentline);background:var(--card)}
 
 @media (max-width:680px){
   .modelcards{grid-template-columns:1fr}
+  .rev-ed-opts{grid-template-columns:1fr}
   .model-browser{max-height:340px;min-height:160px}
   .lib-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
   .book-grid{grid-template-columns:1fr}

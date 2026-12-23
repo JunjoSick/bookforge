@@ -989,3 +989,192 @@ test('wizard reasoning selector updates wire hints, engine summary, and forwards
   assert.equal(capturedFormData.get('reasoning'), 'high');
   assert.equal(capturedFormData.get('model'), 'deepseek-v4.1-flash');
 });
+
+test('editorial review studio renders consistency sheet, redline cards, 1-click apply/dismiss, and drawer launch', async () => {
+  const d = await dashboard();
+  const stage = { innerHTML: '' };
+  d.nodes.set('#stage', stage);
+  d.nodes.set('#nav', { innerHTML: '' });
+  d.nodes.set('#bookbar', { innerHTML: '', hidden: false });
+  d.nodes.set('#rev-save-status', { textContent: '' });
+  d.nodes.set('#launchstatus', { textContent: '', classList: { toggle() {} } });
+  d.nodes.set('#wiznext', { disabled: false, textContent: 'Start translation' });
+
+  const reviewDocWithRedline = {
+    job_id: 'job_ed_ui',
+    source_language: 'English',
+    target_language: 'Italian',
+    provider: 'deepseek',
+    model: 'deepseek-flash',
+    source_book_title: 'Test Book',
+    totals: { estimated_cost_usd: 0.12 },
+    editorial_review: {
+      provider: 'openrouter',
+      model: 'anthropic/claude-sonnet-4',
+      reasoning_mode: 'medium',
+      summary: 'Strong overall fidelity with 1 grammar fix.',
+      consistency_rules: [
+        { topic: 'Plekhanov', canonical_form: 'Plechanov', variants_found: ['Plekhanov', 'Plechanov'], guidance: 'Use Italian transliteration.' },
+      ],
+      findings_count: 1,
+      high_severity_count: 1,
+      auto_fixed_count: 0,
+      cost_estimate: 0.04,
+      reviewed_at: '2026-12-23T20:00:00Z',
+    },
+    segments: [
+      {
+        segment_id: 'seg_0',
+        chapter_id: 'ch1',
+        chapter_title: 'Chapter I',
+        ordinal: 1,
+        source_text: 'Plekhanov wrote although they march.',
+        target_text: 'Plekhanov scrisse benché marciano.',
+        status: 'succeeded',
+        human_corrected: false,
+        flagged: false,
+        blocks: [{ block_id: 'b_1', source_text: 'Plekhanov wrote although they march.', target_text: 'Plekhanov scrisse benché marciano.' }],
+        soft_warnings: [],
+        findings: [
+          {
+            id: 'qaf_ed_1',
+            kind: 'editorial_grammar',
+            severity: 'error',
+            block_id: 'b_1',
+            message: 'Subjunctive mood required after benché and canonical transliteration Plechanov.',
+            source_excerpt: 'although they march',
+            translation_excerpt: 'benché marciano',
+            suggested_translation: 'Plechanov scrisse benché marcino.',
+            reviewer_model: 'anthropic/claude-sonnet-4',
+          },
+        ],
+      },
+    ],
+  };
+
+  let appliedFindingUrl = null;
+  let applyHighUrl = null;
+  let dismissedUrl = null;
+  let startedPayload = null;
+  let appliedOnce = false;
+
+  d.respond((url, opts) => {
+    if (url === '/api/jobs/job_ed_ui/review') {
+      const doc = JSON.parse(JSON.stringify(reviewDocWithRedline));
+      if (appliedOnce) {
+        doc.segments[0].target_text = 'Plechanov scrisse benché marcino.';
+        doc.segments[0].blocks[0].target_text = 'Plechanov scrisse benché marcino.';
+        doc.segments[0].findings = [];
+      }
+      return { ok: true, json: async () => doc };
+    }
+    if (url === '/api/jobs/job_ed_ui') {
+      return { ok: true, json: async () => ({ id: 'job_ed_ui', status: 'succeeded', output_exists: true, download_url: '/api/jobs/job_ed_ui/epub' }) };
+    }
+    if (url === '/api/jobs/job_ed_ui/editorial-review' && (!opts || !opts.method || opts.method === 'GET')) {
+      return { ok: true, json: async () => ({ job_id: 'job_ed_ui', live: null, persisted: reviewDocWithRedline.editorial_review }) };
+    }
+    if (url === '/api/jobs/job_ed_ui/editorial-review' && opts.method === 'POST') {
+      startedPayload = JSON.parse(opts.body);
+      return { ok: false, json: async () => ({ error: 'dry-run stop' }) };
+    }
+    if (url === '/api/jobs/job_ed_ui/findings/qaf_ed_1/apply' && opts.method === 'POST') {
+      appliedFindingUrl = url;
+      appliedOnce = true;
+      return { ok: true, json: async () => ({ job_status: 'succeeded', applied_blocks: 1, updated_segments: 1, remaining_editorial_findings: 0, output_exists: true }) };
+    }
+    if (url === '/api/jobs/job_ed_ui/editorial-review/apply-high' && opts.method === 'POST') {
+      applyHighUrl = url;
+      appliedOnce = true;
+      return { ok: true, json: async () => ({ job_status: 'succeeded', applied_blocks: 1, updated_segments: 1, remaining_editorial_findings: 0, output_exists: true }) };
+    }
+    if (url === '/api/jobs/job_ed_ui/findings/qaf_ed_1/dismiss' && opts.method === 'POST') {
+      dismissedUrl = url;
+      return { ok: true, json: async () => ({ ok: true, deleted: true }) };
+    }
+    if (url === '/api/providers/models') {
+      return { ok: true, json: async () => ({ source: 'live', live_count: 1, models: [{ id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4', curated: true }] }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  d.run(`
+    App.options.providers = [
+      { id: 'deepseek', label: 'DeepSeek', default_model: 'deepseek-flash', models: ['deepseek-flash'], requires_key: true },
+      { id: 'openrouter', label: 'OpenRouter', default_model: 'openrouter/auto', models: ['openrouter/auto'], requires_key: true },
+      { id: 'mock', label: 'Mock', default_model: 'mock-identity', models: ['mock-identity'], requires_key: false }
+    ];
+    App.selected = 'job_ed_ui';
+    App.screen = 'review';
+  `);
+
+  await d.context.renderReview(stage);
+  assert.ok(stage.innerHTML.includes('Book-wide consistency sheet (1 canonical rule)'), 'renders consistency sheet');
+  assert.ok(stage.innerHTML.includes('Plechanov scrisse benché marcino.'), 'renders suggested redline');
+  assert.ok(stage.innerHTML.includes('Apply suggestion'), 'renders 1-click apply button');
+  assert.ok(stage.innerHTML.includes('Apply all high-severity fixes (1)'), 'renders batch apply high button');
+  assert.ok(stage.innerHTML.includes('Redlines 1'), 'renders Redlines filter pill');
+
+  // Test starting editorial review from the drawer with separate provider/model/reasoning/auto-fix.
+  d.context.bfToggleEditorialDrawer();
+  assert.ok(stage.innerHTML.includes('Smart Editorial Reviewer'), 'drawer opens');
+  d.context.bfEdProvider('openrouter');
+  d.context.bfEdPickModel('anthropic/claude-sonnet-4');
+  d.context.bfEdReasoning('high');
+  d.context.bfEdAutoFix('high');
+  await d.context.bfStartEditorialReview();
+  assert.deepEqual(startedPayload, {
+    provider: 'openrouter',
+    model: 'anthropic/claude-sonnet-4',
+    reasoning: 'high',
+    auto_fix: 'high',
+    consistency_pass: true,
+  });
+
+  // Test 1-click Apply suggestion.
+  await d.context.bfApplyEditorialFinding('qaf_ed_1');
+  assert.equal(appliedFindingUrl, '/api/jobs/job_ed_ui/findings/qaf_ed_1/apply');
+  assert.ok(stage.innerHTML.includes('Plechanov scrisse benché marcino.'), 'refreshed editor shows applied text');
+
+  // Reset and test Apply all high-severity fixes & Dismiss.
+  appliedOnce = false;
+  await d.context.renderReview(stage);
+  await d.context.bfApplyAllHighEditorial();
+  assert.equal(applyHighUrl, '/api/jobs/job_ed_ui/editorial-review/apply-high');
+
+  appliedOnce = false;
+  await d.context.renderReview(stage);
+  await d.context.bfDismissEditorialFinding('qaf_ed_1');
+  assert.equal(dismissedUrl, '/api/jobs/job_ed_ui/findings/qaf_ed_1/dismiss');
+  assert.equal(d.run('App.review.doc.segments[0].findings.length'), 0);
+
+  // Test Step 4 wizard forwarding optional reviewer overrides in launchTranslation.
+  let wizFormData = null;
+  d.respond((url, opts) => {
+    if (url === '/api/translate') {
+      wizFormData = opts.body;
+      return { ok: false, json: async () => ({ error: 'dry-run stop' }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+  d.run(`
+    App.screen = 'wizard';
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.file = new Blob(['epub'], { type: 'application/epub+zip' });
+    App.wizard.fileName = 'book.epub';
+    App.wizard.to = 'Italian';
+    App.wizard.provider = 'deepseek';
+    App.wizard.model = 'deepseek-flash';
+    App.wizard.doubleCheckMode = 'autofix';
+    App.wizard.reviewerProvider = 'openrouter';
+    App.wizard.reviewerModel = 'anthropic/claude-sonnet-4';
+    App.wizard.reviewerReasoning = 'medium';
+  `);
+  await d.context.launchTranslation();
+  assert.equal(wizFormData.get('double_check'), 'full');
+  assert.equal(wizFormData.get('double_check_auto_correct'), 'true');
+  assert.equal(wizFormData.get('double_check_provider'), 'openrouter');
+  assert.equal(wizFormData.get('double_check_model'), 'anthropic/claude-sonnet-4');
+  assert.equal(wizFormData.get('double_check_reasoning'), 'medium');
+});

@@ -2,6 +2,7 @@ pub mod batch;
 mod budget;
 pub mod concurrency;
 pub mod double_check;
+pub mod editorial_review;
 pub mod glossary_proposal;
 pub mod latency;
 pub mod prompt;
@@ -23,6 +24,11 @@ pub use budget::{RenderedPrimaryEstimate, estimate_rendered_primary_requests};
 pub use concurrency::{AdaptiveLimiter, PauseSignal, PauseState};
 pub use double_check::{
     CorrectionItem, CorrectionRecord, CorrectionStatus, DoubleCheckItem, run_double_check,
+};
+pub use editorial_review::{
+    ConsistencyRule, EditorialFinding, EditorialProgressCallback, EditorialReviewConfig,
+    EditorialReviewProgress, EditorialReviewReport, run_editorial_review,
+    validate_suggested_translation,
 };
 pub use glossary_proposal::{
     GLOSSARY_PROPOSAL_PROMPT_NAME, GLOSSARY_PROPOSAL_PROMPT_VERSION, GlossaryProposal,
