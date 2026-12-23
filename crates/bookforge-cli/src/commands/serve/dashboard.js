@@ -124,6 +124,8 @@ const App = {
   es: null,
   options: { languages: ["English","Italian","Spanish","French","German"], providers: [], audio_providers: [], ffmpeg_available: false },
   providerKeys: {},
+  providerModels: {},
+  providerModelsReq: 0,
   wizard: null,
   audioWizard: null,
   audioSelected: null,
@@ -153,7 +155,8 @@ function freshWizard() {
     : rec.model;
   return { step:0, file:null, fileName:"", fileSize:0, from:"", to:"Italian", quality:rec.id,
     provider:rec.provider, model, profile:rec.profile,
-    advancedOpen:false, concurrency:4, qa:rec.qa, context:rec.context, validate:false,
+    advancedOpen:false, modelSearch:"", modelTab:"all",
+    concurrency:4, qa:rec.qa, context:rec.context, validate:false,
     apiKey:"", baseUrl:"", estimate:null, status:"" };
 }
 
@@ -714,7 +717,10 @@ function renderWizBody() {
         </div>
         <div class="tm">${esc(q.provider)} · ${esc(q.model)}</div>
       </button>`).join("")}</div>
-      <p class="keyline" style="font-size:12.5px">Need a specific provider, custom model ID, or the offline <b>mock</b> dry-run engine? Expand <b>Advanced</b> on the next step.</p>`;
+      <div class="tier-browse-bar">
+        <span>Want to choose a specific model across OpenRouter, DeepSeek, an OpenAI-compatible API, or the offline <b>mock</b> engine?</span>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="bfBrowseAllModels()">Browse &amp; search all models →</button>
+      </div>`;
   } else {
     renderReviewStep(body);
   }
@@ -785,6 +791,260 @@ function bfPickTier(id) {
   invalidateWizardEstimate();
   renderWizBody();
 }
+function bfBrowseAllModels() {
+  syncWizInputs();
+  const w = App.wizard; if (!w) return;
+  w.step = 3;
+  w.advancedOpen = true;
+  renderWizard($("#stage"));
+}
+
+function providerModelsCacheKey(w) {
+  if (!w) return "";
+  const base = w.provider === "openai-compatible" ? (w.baseUrl || "").trim() : "";
+  return `${w.provider}|${base}`;
+}
+function fallbackProviderModelItems(providerId) {
+  const opt = providerOption(providerId);
+  return (opt.models || []).map(id => ({ id, curated: true }));
+}
+function providerModelsSlot(w) {
+  const key = providerModelsCacheKey(w);
+  const entry = App.providerModels && App.providerModels[key];
+  if (entry) return entry;
+  return { loading: false, source: "curated", liveCount: 0, note: "", items: fallbackProviderModelItems(w.provider), fetched: false };
+}
+function fmtContextLength(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return "";
+  if (v >= 1000000) {
+    const m = v / 1000000;
+    return m.toFixed(1).replace(/\.0$/, "") + "M ctx";
+  }
+  return Math.round(v / 1000) + "K ctx";
+}
+function fmtShortRate(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "";
+  if (n === 0) return "0";
+  if (n < 0.01) return n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+  if (n < 1) {
+    const s = n.toFixed(3).replace(/0$/, "");
+    return s.endsWith(".") ? n.toFixed(2) : s;
+  }
+  return n.toFixed(2).replace(/\.00$/, "");
+}
+function fmtModelPriceTag(m) {
+  const hasIn = m.input_per_million_usd != null && Number.isFinite(Number(m.input_per_million_usd));
+  const hasOut = m.output_per_million_usd != null && Number.isFinite(Number(m.output_per_million_usd));
+  if (!hasIn && !hasOut) return "";
+  if (hasIn && hasOut && Number(m.input_per_million_usd) === 0 && Number(m.output_per_million_usd) === 0) return "Free";
+  const left = hasIn ? "$" + fmtShortRate(m.input_per_million_usd) : "?";
+  const right = hasOut ? "$" + fmtShortRate(m.output_per_million_usd) : "?";
+  return `${left} / ${right} / 1M`;
+}
+function filterProviderModels(items, query, tab) {
+  const tokens = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return (items || []).filter(m => {
+    if (tab === "recommended" && !m.curated) return false;
+    if (!tokens.length) return true;
+    const hay = `${m.id || ""} ${m.name || ""} ${m.owned_by || ""}`.toLowerCase();
+    return tokens.every(tok => hay.includes(tok));
+  });
+}
+function buildModelPickerStatusHtml(slot, opt) {
+  const count = (slot.items || []).length;
+  if (slot.loading) return `<span class="badge running">Loading live models…</span>`;
+  if (slot.source === "live") return `<span class="badge done">Live · ${num(count)} models</span>`;
+  if (slot.source === "cached") return `<span class="badge done">Live (cached) · ${num(count)} models</span>`;
+  if (slot.source === "built-in") return `<span class="badge info">Built-in · ${num(count)}</span>`;
+  return `<span class="badge">Catalog · ${num(count)}${opt && opt.id ? "" : ""}</span>`;
+}
+function buildModelPickerTabsHtml(w, items) {
+  const curatedCount = (items || []).filter(m => m.curated).length;
+  if (curatedCount === 0 || curatedCount >= (items || []).length) return "";
+  const tabs = [
+    ["all", `All (${num(items.length)})`],
+    ["recommended", `Recommended (${num(curatedCount)})`],
+  ];
+  return tabs.map(([id, label]) =>
+    `<button type="button" class="chip ${w.modelTab === id ? "on" : ""}" aria-pressed="${w.modelTab === id ? "true" : "false"}" onclick="bfModelTab('${id}')">${esc(label)}</button>`).join("");
+}
+function buildModelCardsHtml(w, items) {
+  const filtered = filterProviderModels(items, w.modelSearch, w.modelTab);
+  const query = (w.modelSearch || "").trim();
+  if (!filtered.length) {
+    return `<div class="model-empty">
+      <div>No models match <b>${esc(query || "this filter")}</b>.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+        ${query ? `<button type="button" class="btn btn-primary btn-sm" data-model-id="${esc(query)}" onclick="bfPickModel(this.dataset.modelId)">Use "${esc(shorten(query, 44))}" as model ID</button>` : ""}
+        <button type="button" class="btn btn-ghost btn-sm" onclick="bfClearModelSearch()">Clear search</button>
+      </div>
+    </div>`;
+  }
+  return `<div class="modelcards">${filtered.map(m => {
+    const selected = w.model === m.id;
+    const hasDisplayName = Boolean(m.name && m.name.toLowerCase() !== m.id.toLowerCase());
+    const ctxTag = fmtContextLength(m.context_length);
+    const priceTag = fmtModelPriceTag(m);
+    const badges = [
+      selected ? `<span class="model-tag sel">Selected</span>` : "",
+      m.curated ? `<span class="model-tag rec">Recommended</span>` : "",
+      ctxTag ? `<span class="model-tag">${esc(ctxTag)}</span>` : "",
+      priceTag ? `<span class="model-tag">${esc(priceTag)}</span>` : "",
+    ].filter(Boolean).join("");
+    return `<button type="button" class="modelcard ${selected ? "on" : ""}" aria-pressed="${selected ? "true" : "false"}" data-model-id="${esc(m.id)}" onclick="bfPickModel(this.dataset.modelId)">
+      <div class="modelcard-top">
+        <div class="ml${hasDisplayName ? "" : " mono-only"}">${esc(hasDisplayName ? m.name : m.id)}</div>
+      </div>
+      ${hasDisplayName ? `<div class="modelcard-id">${esc(m.id)}</div>` : (m.owned_by ? `<div class="modelcard-id">${esc(m.owned_by)}</div>` : "")}
+      ${badges ? `<div class="modelcard-meta">${badges}</div>` : ""}
+    </button>`;
+  }).join("")}</div>`;
+}
+function updateModelPickerView() {
+  const w = App.wizard; if (!w) return;
+  const opt = providerOption(w.provider);
+  const slot = providerModelsSlot(w);
+  const items = (slot.items && slot.items.length) ? slot.items : fallbackProviderModelItems(w.provider);
+  const filtered = filterProviderModels(items, w.modelSearch, w.modelTab);
+
+  const srcEl = $("#w_model_source");
+  if (srcEl) srcEl.innerHTML = buildModelPickerStatusHtml(slot, opt);
+  const refBtn = $("#w_model_refresh");
+  if (refBtn) {
+    refBtn.disabled = !!slot.loading;
+    refBtn.textContent = slot.loading ? "Refreshing…" : "↻ Refresh list";
+  }
+  const noteEl = $("#w_model_note");
+  if (noteEl) {
+    noteEl.hidden = !slot.note;
+    noteEl.textContent = slot.note || "";
+  }
+  const tabsEl = $("#w_model_tabs");
+  if (tabsEl) tabsEl.innerHTML = buildModelPickerTabsHtml(w, items);
+  const countEl = $("#w_model_count");
+  if (countEl) {
+    const query = (w.modelSearch || "").trim();
+    countEl.innerHTML = `<span>Showing ${num(filtered.length)} of ${num(items.length)} models · Selected: <b>${esc(w.model || "none")}</b></span>`
+      + (query ? `<button type="button" class="btn btn-subtle btn-sm" onclick="bfClearModelSearch()">Clear filter</button>` : "");
+  }
+  const searchEl = $("#w_model_search");
+  if (searchEl) {
+    searchEl.placeholder = items.length > 8
+      ? `Search ${num(items.length)} models by name, vendor, or ID (e.g. claude, gemini, deepseek, gpt)…`
+      : `Filter ${esc(opt.label || opt.id)} models…`;
+  }
+  const browserEl = $("#w_model_browser");
+  if (browserEl) {
+    const prevScroll = browserEl.scrollTop;
+    if (browserEl.classList) browserEl.classList.toggle("compact", items.length <= 6);
+    browserEl.innerHTML = buildModelCardsHtml(w, items);
+    browserEl.scrollTop = prevScroll;
+  }
+}
+async function loadProviderModels(providerId, forceRefresh) {
+  const w = App.wizard;
+  if (!w || App.screen !== "wizard" || !w.advancedOpen) return;
+  const provider = providerId || w.provider;
+  if (!provider) return;
+  const key = providerModelsCacheKey(w);
+  const existing = App.providerModels[key];
+  if (!forceRefresh && existing && (existing.loading || existing.fetched)) {
+    updateModelPickerView();
+    return;
+  }
+
+  const reqId = ++App.providerModelsReq;
+  const fallbackItems = existing && existing.items && existing.items.length
+    ? existing.items
+    : fallbackProviderModelItems(provider);
+  App.providerModels[key] = {
+    loading: true,
+    source: existing ? existing.source : "curated",
+    liveCount: existing ? existing.liveCount : 0,
+    note: "",
+    items: fallbackItems,
+    fetched: false,
+  };
+  updateModelPickerView();
+
+  try {
+    const payload = { provider, refresh: !!forceRefresh };
+    if (provider === "openai-compatible" && w.baseUrl) payload.base_url = w.baseUrl;
+    if (provider !== "mock" && w.apiKey) payload.api_key = w.apiKey;
+    const response = await bfFetch("/api/providers/models", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (reqId !== App.providerModelsReq || !App.wizard || providerModelsCacheKey(App.wizard) !== key) return;
+    if (!response.ok) {
+      App.providerModels[key] = {
+        loading: false,
+        source: "curated",
+        liveCount: 0,
+        note: data.error || "Could not load models from provider — showing built-in catalog.",
+        items: fallbackItems,
+        fetched: true,
+      };
+    } else {
+      const items = Array.isArray(data.models) && data.models.length ? data.models : fallbackItems;
+      App.providerModels[key] = {
+        loading: false,
+        source: data.source || "curated",
+        liveCount: Number(data.live_count || 0),
+        note: data.note || "",
+        items,
+        fetched: true,
+      };
+    }
+  } catch (e) {
+    if (reqId !== App.providerModelsReq || !App.wizard || providerModelsCacheKey(App.wizard) !== key) return;
+    App.providerModels[key] = {
+      loading: false,
+      source: "curated",
+      liveCount: 0,
+      note: "Could not reach provider model list — showing built-in catalog.",
+      items: fallbackItems,
+      fetched: true,
+    };
+  }
+  updateModelPickerView();
+}
+function bfModelSearch(q) {
+  if (!App.wizard) return;
+  App.wizard.modelSearch = String(q || "");
+  updateModelPickerView();
+}
+function bfModelSearchKey(e) {
+  if (!e || e.key !== "Enter" || !App.wizard) return;
+  e.preventDefault();
+  const w = App.wizard;
+  const slot = providerModelsSlot(w);
+  const items = (slot.items && slot.items.length) ? slot.items : fallbackProviderModelItems(w.provider);
+  const filtered = filterProviderModels(items, w.modelSearch, w.modelTab);
+  if (filtered.length) bfPickModel(filtered[0].id);
+  else if (w.modelSearch.trim()) bfPickModel(w.modelSearch.trim());
+}
+function bfModelTab(tab) {
+  if (!App.wizard) return;
+  App.wizard.modelTab = tab;
+  updateModelPickerView();
+}
+function bfClearModelSearch() {
+  if (!App.wizard) return;
+  App.wizard.modelSearch = "";
+  App.wizard.modelTab = "all";
+  const input = $("#w_model_search");
+  if (input) { input.value = ""; input.focus(); }
+  updateModelPickerView();
+}
+function bfRefreshProviderModels() {
+  syncWizInputs();
+  if (App.wizard) loadProviderModels(App.wizard.provider, true);
+}
 
 function fmtEstimatePrice(v) {
   if (v == null) return "Unavailable";
@@ -832,25 +1092,49 @@ function renderReviewStep(body) {
   const est = w.estimate;
   const providerChips = (App.options.providers || []).map(p =>
     `<button type="button" class="chip ${w.provider === p.id ? "on" : ""}" aria-pressed="${w.provider === p.id ? "true" : "false"}" onclick="bfPickProvider('${p.id}')">${esc(p.label || p.id)}</button>`).join("");
-  const models = (opt.models || []).map(m =>
-    `<button type="button" class="modelcard ${w.model === m ? "on" : ""}" aria-pressed="${w.model === m ? "true" : "false"}" onclick="bfPickModel('${esc(m)}')"><div style="min-width:0"><div class="ml">${esc(m)}</div></div></button>`).join("");
+  const slot = providerModelsSlot(w);
+  const modelItems = (slot.items && slot.items.length) ? slot.items : fallbackProviderModelItems(w.provider);
+  const filteredModels = filterProviderModels(modelItems, w.modelSearch, w.modelTab);
+  const searchPlaceholder = modelItems.length > 8
+    ? `Search ${num(modelItems.length)} models by name, vendor, or ID (e.g. claude, gemini, deepseek, gpt)…`
+    : `Filter ${opt.label || opt.id} models…`;
   body.innerHTML = `
     <div class="facts">${facts.map(f => `<div class="fact"><div class="k">${esc(f.k)}</div><div class="v ${f.mono ? "mono" : ""}"${f.id ? ` id="${f.id}"` : ""}>${esc(f.v)}</div></div>`).join("")}</div>
     <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
     <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen ? "true" : "false"}" onclick="bfToggleAdvanced()">
-      <span><span style="color:var(--accent)">⚙</span> Advanced — provider, model, concurrency, QA, context, validation</span>
+      <span><span style="color:var(--accent)">⚙</span> Advanced — provider, searchable model catalog, concurrency, QA, context, validation</span>
       <span>${w.advancedOpen ? "▾" : "▸"}</span>
     </button>
     <div class="advbody" ${w.advancedOpen ? "" : "hidden"}>
       <div class="field-label">Provider</div>
       <div class="chips" style="margin-bottom:14px">${providerChips}</div>
-      ${needsBase ? `<label class="field-label" for="w_base">Base URL</label><input class="inp" id="w_base" placeholder="https://api.example.com/v1" value="${esc(w.baseUrl)}" style="margin-bottom:14px">` : ""}
-      ${needsKey ? `<label class="field-label" for="w_key">API key</label><input class="inp" id="w_key" type="password" autocomplete="off" placeholder="Paste once for this session" value="${esc(w.apiKey)}"><div class="keyline" style="margin-bottom:14px">Read from the server environment or kept in memory for this session only.</div>` : ""}
-      <div class="field-label">Model · ${esc(opt.label || opt.id)}</div>
-      <div class="modelcards">${models || `<div class="keyline">No preset models</div>`}</div>
-      <div style="display:flex;align-items:center;gap:10px;margin:6px 0 14px;flex-wrap:wrap">
-        <label for="w_modelid" style="font:500 12px var(--sans);color:var(--muted);white-space:nowrap">Custom model ID</label>
-        <input class="inp" id="w_modelid" style="flex:1 1 220px" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();invalidateWizardEstimate();syncWizardSummary()" onchange="syncWizardSummary();requestEstimate()">
+      ${needsBase ? `<label class="field-label" for="w_base">Base URL</label><input class="inp" id="w_base" placeholder="https://api.example.com/v1" value="${esc(w.baseUrl)}" style="margin-bottom:14px" onchange="syncWizInputs();loadProviderModels(App.wizard.provider,true)">` : ""}
+      ${needsKey ? `<label class="field-label" for="w_key">API key</label><input class="inp" id="w_key" type="password" autocomplete="off" placeholder="Paste once for this session" value="${esc(w.apiKey)}" onchange="syncWizInputs();loadProviderModels(App.wizard.provider,true)"><div class="keyline" style="margin-bottom:14px">Read from the server environment or kept in memory for this session only.</div>` : ""}
+      <div class="model-picker">
+        <div class="model-picker-head">
+          <div class="model-picker-title">
+            <span class="field-label">Models · ${esc(opt.label || opt.id)}</span>
+            <span id="w_model_source">${buildModelPickerStatusHtml(slot, opt)}</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="w_model_refresh" ${slot.loading ? "disabled" : ""} onclick="bfRefreshProviderModels()">${slot.loading ? "Refreshing…" : "↻ Refresh list"}</button>
+        </div>
+        <div class="model-search-bar">
+          <div class="model-search-wrap">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input class="inp model-search-inp" id="w_model_search" type="search" aria-label="Search models" placeholder="${esc(searchPlaceholder)}" value="${esc(w.modelSearch || "")}" oninput="bfModelSearch(this.value)" onkeydown="bfModelSearchKey(event)">
+          </div>
+          <div class="model-filter-tabs" id="w_model_tabs">${buildModelPickerTabsHtml(w, modelItems)}</div>
+        </div>
+        <div class="model-picker-note" id="w_model_note" ${slot.note ? "" : "hidden"}>${esc(slot.note || "")}</div>
+        <div class="model-picker-meta" id="w_model_count">
+          <span>Showing ${num(filteredModels.length)} of ${num(modelItems.length)} models · Selected: <b>${esc(w.model || "none")}</b></span>
+          ${(w.modelSearch || "").trim() ? `<button type="button" class="btn btn-subtle btn-sm" onclick="bfClearModelSearch()">Clear filter</button>` : ""}
+        </div>
+        <div class="model-browser scr${modelItems.length <= 6 ? " compact" : ""}" id="w_model_browser">${buildModelCardsHtml(w, modelItems)}</div>
+        <div class="model-custom-row">
+          <label for="w_modelid">Manual model ID (optional)</label>
+          <input class="inp" id="w_modelid" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();invalidateWizardEstimate();syncWizardSummary()" onchange="syncWizardSummary();updateModelPickerView();requestEstimate()">
+        </div>
       </div>
       <div class="adv-grid">
         <div class="adv-cell">
@@ -867,11 +1151,40 @@ function renderReviewStep(body) {
       </div>
     </div>`;
   syncWizardSummary();
+  if (w.advancedOpen) loadProviderModels(w.provider, false);
   if (w.file && !w.estimate) requestEstimate();
 }
-function bfToggleAdvanced() { syncWizInputs(); App.wizard.advancedOpen = !App.wizard.advancedOpen; renderReviewStep($("#wizbody")); }
-function bfPickProvider(id) { syncWizInputs(); const w = App.wizard; w.provider = id; const opt = providerOption(id); w.model = opt.default_model || (opt.models || [])[0] || w.model; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
-function bfPickModel(m) { syncWizInputs(); App.wizard.model = m; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
+function bfToggleAdvanced() {
+  syncWizInputs();
+  App.wizard.advancedOpen = !App.wizard.advancedOpen;
+  renderReviewStep($("#wizbody"));
+}
+function bfPickProvider(id) {
+  syncWizInputs();
+  const w = App.wizard;
+  w.provider = id;
+  w.modelSearch = "";
+  w.modelTab = "all";
+  const opt = providerOption(id);
+  w.model = opt.default_model || (opt.models || [])[0] || w.model;
+  invalidateWizardEstimate();
+  renderReviewStep($("#wizbody"));
+}
+function bfPickModel(m) {
+  if (!App.wizard || !m) return;
+  syncWizInputs();
+  App.wizard.model = String(m).trim();
+  const mid = $("#w_modelid");
+  if (mid) mid.value = App.wizard.model;
+  invalidateWizardEstimate();
+  syncWizardSummary();
+  if ($("#w_model_browser")) {
+    updateModelPickerView();
+    if (App.wizard.file) requestEstimate();
+  } else {
+    renderReviewStep($("#wizbody"));
+  }
+}
 function bfConc(d) { const el = $("#w_conc"); if (!el) return; let v = (parseInt(el.value, 10) || 1) + d; v = Math.max(1, Math.min(16, v)); el.value = v; App.wizard.concurrency = v; }
 function bfCycleQa() { syncWizInputs(); const w = App.wizard; w.qa = w.qa === "off" ? "suspicious" : w.qa === "suspicious" ? "all" : "off"; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
 function bfCycleContext() { syncWizInputs(); const w = App.wizard; w.context = w.context >= 6 ? 0 : w.context + 1; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }

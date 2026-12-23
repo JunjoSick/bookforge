@@ -23,6 +23,7 @@ fn test_state_opt(session: &str, auth_enabled: bool) -> AppState {
         upload_dir: PathBuf::from(UPLOAD_DIR),
         keys: Arc::new(Mutex::new(HashMap::new())),
         elevenlabs_voices: Arc::new(Mutex::new(None)),
+        provider_models_cache: Arc::new(Mutex::new(HashMap::new())),
         audio_cancels: Arc::new(Mutex::new(HashMap::new())),
         store_path: default_store_path(),
         runtime_lease_stale_after: crate::control::RUNTIME_LEASE_STALE_AFTER,
@@ -32,6 +33,7 @@ fn test_state_opt(session: &str, auth_enabled: bool) -> AppState {
         resume_child_environments: None,
         retry_launches: None,
         retry_fail_spawns: None,
+        provider_models_base_url_override: None,
     }
 }
 
@@ -6016,4 +6018,220 @@ fn dashboard_options_include_deepseek_flash_and_csp_allows_blob_audio() {
         DASHBOARD_CONTENT_SECURITY_POLICY.contains("media-src 'self' blob:"),
         "CSP must allow blob: audio playback for authenticated audiobook previews"
     );
+}
+
+#[tokio::test]
+async fn provider_models_fetches_live_catalog_enriches_curated_and_caches_until_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_route = Arc::clone(&hits);
+    let mock_app = Router::new().route(
+        "/models",
+        get(move || {
+            let hits = Arc::clone(&hits_for_route);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "data": [
+                        {
+                            "id": "deepseek/deepseek-flash",
+                            "name": "DeepSeek: Flash",
+                            "context_length": 131072,
+                            "pricing": { "prompt": "0.00000015", "completion": "0.0000006" }
+                        },
+                        {
+                            "id": "anthropic/claude-sonnet-4",
+                            "name": "Anthropic: Claude Sonnet 4",
+                            "context_length": 200000,
+                            "pricing": { "prompt": "0.000003", "completion": "0.000015" }
+                        },
+                        {
+                            "id": "meta-llama/llama-3.3-70b-instruct:free",
+                            "name": "Meta: Llama 3.3 70B (free)",
+                            "context_length": 131072,
+                            "pricing": { "prompt": "0", "completion": "0" }
+                        }
+                    ]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock models listener");
+    let addr = listener.local_addr().expect("mock models local_addr");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let mut state = test_state("models-session");
+    state.provider_models_base_url_override = Some(format!("http://{addr}"));
+    let router = dashboard_router(state);
+
+    // Unauthenticated call is rejected with 401.
+    let unauth = post_json(
+        &router,
+        "/api/providers/models",
+        None,
+        json!({ "provider": "openrouter" }),
+    )
+    .await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // First authenticated call fetches live models and enriches curated presets.
+    let first = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-session"),
+        json!({ "provider": "openrouter" }),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = response_json(first).await;
+    assert_eq!(first_body["source"], json!("live"));
+    assert_eq!(first_body["live_count"], json!(3));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let models = first_body["models"].as_array().expect("models array");
+    let ds = models
+        .iter()
+        .find(|m| m["id"] == "deepseek/deepseek-flash")
+        .expect("curated deepseek-flash present");
+    assert_eq!(ds["curated"], json!(true));
+    assert_eq!(ds["name"], json!("DeepSeek: Flash"));
+    assert_eq!(ds["context_length"], json!(131072));
+    assert_eq!(ds["input_per_million_usd"], json!(0.15));
+    assert_eq!(ds["output_per_million_usd"], json!(0.6));
+
+    let sonnet = models
+        .iter()
+        .find(|m| m["id"] == "anthropic/claude-sonnet-4")
+        .expect("live sonnet model present");
+    assert_eq!(sonnet["curated"], json!(false));
+    assert_eq!(sonnet["input_per_million_usd"], json!(3.0));
+    assert_eq!(sonnet["output_per_million_usd"], json!(15.0));
+
+    // Second call uses in-memory TTL cache without hitting upstream again.
+    let cached = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-session"),
+        json!({ "provider": "openrouter" }),
+    )
+    .await;
+    assert_eq!(cached.status(), StatusCode::OK);
+    let cached_body = response_json(cached).await;
+    assert_eq!(cached_body["source"], json!("cached"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Passing refresh: true bypasses the cache and pulls live again.
+    let refreshed = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-session"),
+        json!({ "provider": "openrouter", "refresh": true }),
+    )
+    .await;
+    assert_eq!(refreshed.status(), StatusCode::OK);
+    let refreshed_body = response_json(refreshed).await;
+    assert_eq!(refreshed_body["source"], json!("live"));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn provider_models_validates_https_base_url_and_gracefully_falls_back_on_auth_error() {
+    let router = dashboard_router(test_state("models-validate-session"));
+
+    let bad_provider = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-validate-session"),
+        json!({ "provider": "nonexistent" }),
+    )
+    .await;
+    assert_eq!(bad_provider.status(), StatusCode::BAD_REQUEST);
+
+    let mock_resp = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-validate-session"),
+        json!({ "provider": "mock" }),
+    )
+    .await;
+    assert_eq!(mock_resp.status(), StatusCode::OK);
+    let mock_body = response_json(mock_resp).await;
+    assert_eq!(mock_body["source"], json!("built-in"));
+    assert!(mock_body["models"].as_array().unwrap().len() >= 3);
+
+    // openai-compatible without base_url returns curated catalog + guidance note.
+    let no_base = post_json(
+        &router,
+        "/api/providers/models",
+        Some("models-validate-session"),
+        json!({ "provider": "openai-compatible" }),
+    )
+    .await;
+    assert_eq!(no_base.status(), StatusCode::OK);
+    let no_base_body = response_json(no_base).await;
+    assert_eq!(no_base_body["source"], json!("curated"));
+    assert!(
+        no_base_body["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("https://")
+    );
+
+    // Non-HTTPS or credential-bearing base URLs are rejected.
+    for rejected in ["http://example.com/v1", "https://user:pass@example.com/v1"] {
+        let resp = post_json(
+            &router,
+            "/api/providers/models",
+            Some("models-validate-session"),
+            json!({ "provider": "openai-compatible", "base_url": rejected }),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "must reject {rejected}"
+        );
+    }
+
+    // Upstream 401 gracefully falls back to curated catalog with clear message.
+    let reject_app = Router::new().route("/models", get(|| async { StatusCode::UNAUTHORIZED }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reject mock");
+    let addr = listener.local_addr().expect("reject local_addr");
+    let reject_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, reject_app).await;
+    });
+
+    let mut reject_state = test_state("models-reject-session");
+    reject_state.provider_models_base_url_override = Some(format!("http://{addr}"));
+    let reject_router = dashboard_router(reject_state);
+
+    let fallback = post_json(
+        &reject_router,
+        "/api/providers/models",
+        Some("models-reject-session"),
+        json!({ "provider": "deepseek", "api_key": "dummy-invalid" }),
+    )
+    .await;
+    assert_eq!(fallback.status(), StatusCode::OK);
+    let fallback_body = response_json(fallback).await;
+    assert_eq!(fallback_body["source"], json!("curated"));
+    assert!(
+        fallback_body["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rejected credentials")
+    );
+    assert!(!fallback_body["models"].as_array().unwrap().is_empty());
+
+    reject_task.abort();
 }
