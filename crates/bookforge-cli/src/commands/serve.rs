@@ -57,7 +57,7 @@ mod security;
 mod styles;
 mod translation;
 
-use super::{audiobook, correct, estimate, reconfigure, review, validate};
+use super::{audiobook, correct, editorial_review, estimate, reconfigure, review, validate};
 use security::{
     AuthState, BootstrapOutcome, apply_security_headers, auth_logout, build_session_cookie,
     is_cross_site_browser_request, reject_mutation, require_loopback_bind, session_cookie_from,
@@ -216,6 +216,8 @@ struct AppState {
     provider_models_cache: Arc<Mutex<HashMap<ProviderModelsCacheKey, ProviderModelsCacheEntry>>>,
     /// Browser-launched audiobook operations that can still be cancelled.
     audio_cancels: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
+    /// In-memory progress and cancellation handles for post-hoc editorial reviews.
+    editorial_runs: Arc<Mutex<HashMap<String, EditorialReviewLiveState>>>,
     /// Path to the job store's sqlite database, resolved once when the server
     /// (or, in tests, a router) is constructed. Handlers open a fresh
     /// [`JobStore`] against this path per request rather than calling
@@ -280,6 +282,24 @@ struct ProviderModelsCacheEntry {
     fetched_at_ms: u64,
     live_count: usize,
     models: Vec<options::ProviderModelItem>,
+}
+
+#[derive(Clone)]
+struct EditorialReviewLiveState {
+    status: String,
+    stage: String,
+    completed_chunks: usize,
+    total_chunks: usize,
+    findings_so_far: usize,
+    provider: String,
+    model: String,
+    reasoning: String,
+    auto_fix: String,
+    started_at_ms: u64,
+    finished_at_ms: Option<u64>,
+    error: Option<String>,
+    outcome: Option<editorial_review::EditorialReviewRunOutcome>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 /// The default job store path, relative to the current directory — identical
@@ -576,6 +596,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         elevenlabs_voices: Arc::new(Mutex::new(None)),
         provider_models_cache: Arc::new(Mutex::new(HashMap::new())),
         audio_cancels: Arc::new(Mutex::new(HashMap::new())),
+        editorial_runs: Arc::new(Mutex::new(HashMap::new())),
         store_path: default_store_path(),
         runtime_lease_stale_after: crate::control::RUNTIME_LEASE_STALE_AFTER,
         correction_locks: Arc::new(Mutex::new(HashMap::new())),

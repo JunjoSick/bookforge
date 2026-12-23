@@ -350,19 +350,23 @@ where
     let print_stdout = human_stdout_enabled(cli_args.ui);
 
     let endpoint = ReviewEndpoint::double_check(&settings.double_check);
-    let (dc_provider, double_check_config) = if endpoint.is_overridden() {
-        configured_review_provider(
-            snapshot,
-            settings,
-            config,
-            endpoint,
-            settings.provider.reasoning_mode,
-            cancel_token.clone(),
-            ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck),
-        )?
-    } else {
-        (ReviewProvider::Primary(provider.clone()), config.clone())
-    };
+    let dc_reasoning = settings
+        .double_check
+        .effective_reasoning_mode(settings.provider.reasoning_mode);
+    let (dc_provider, double_check_config) =
+        if endpoint.is_overridden() || settings.double_check.reasoning_mode.is_some() {
+            configured_review_provider(
+                snapshot,
+                settings,
+                config,
+                endpoint,
+                dc_reasoning,
+                cancel_token.clone(),
+                ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck),
+            )?
+        } else {
+            (ReviewProvider::Primary(provider.clone()), config.clone())
+        };
 
     if print_stdout {
         println!("Double-check: auditing translations...");
@@ -408,6 +412,34 @@ where
 
     let changed_segment_ids = apply_double_check_corrections(translations, &corrections);
     persist_corrected_translations(store, job_id, config, translations, &changed_segment_ids)?;
+
+    // Persist any non-applied audit findings into `qa_findings` (`editorial_*`)
+    // instead of dropping them when `--auto-correct` is false or a correction
+    // was rejected, so they surface directly in the Review studio.
+    let reviewer_model = double_check_config.model.as_str();
+    let inputs: Vec<bookforge_store::EditorialQaFindingInput<'_>> = corrections
+        .iter()
+        .filter(|record| !matches!(record.status, bookforge_llm::CorrectionStatus::Applied))
+        .flat_map(|record| {
+            record
+                .issues
+                .iter()
+                .map(move |issue| bookforge_store::EditorialQaFindingInput {
+                    segment_id: record.segment_id.0.as_str(),
+                    block_id: Some(record.block_id.0.as_str()),
+                    kind: issue.kind.as_str(),
+                    severity: issue.severity.as_str(),
+                    message: issue.message.as_str(),
+                    source_excerpt: issue.source_excerpt.as_deref(),
+                    translation_excerpt: issue.translation_excerpt.as_deref(),
+                    suggested_translation: None,
+                    reviewer_model: Some(reviewer_model),
+                })
+        })
+        .collect();
+    if !inputs.is_empty() {
+        let _ = store.replace_editorial_findings(job_id, &inputs);
+    }
 
     // Deterministic stop/lifecycle ordering (wave-2 LLM-9 follow-up): the
     // correction chunks' ok-status RequestFinished events are *not*

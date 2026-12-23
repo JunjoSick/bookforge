@@ -103,6 +103,34 @@ async fn launch_translate(
         },
         None => None,
     };
+    let double_check_provider = match field_value(&fields, "double_check_provider") {
+        Some(raw) => {
+            if !supported_provider(&raw) {
+                return Ok(bad_request("unsupported reviewer provider"));
+            }
+            Some(raw)
+        }
+        None => None,
+    };
+    let double_check_model = field_value(&fields, "double_check_model");
+    let double_check_base_url = match field_value(&fields, "double_check_base_url") {
+        Some(raw) => {
+            if !dashboard_base_url_uses_https(&raw) {
+                return Ok(bad_request("reviewer base URL must use https://"));
+            }
+            Some(raw)
+        }
+        None => None,
+    };
+    let double_check_reasoning = match field_value(&fields, "double_check_reasoning") {
+        Some(raw) => match parse_dashboard_reasoning(&raw) {
+            Some(mode) => Some(mode),
+            None => return Ok(bad_request("unsupported reviewer reasoning mode")),
+        },
+        None => None,
+    };
+    let double_check_auto_correct = field_value(&fields, "double_check_auto_correct")
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "on"));
     let reasoning = match field_value(&fields, "reasoning") {
         Some(raw) => match parse_dashboard_reasoning(&raw) {
             Some(mode) => Some(mode),
@@ -132,6 +160,23 @@ async fn launch_translate(
     if provider != "mock" && key.is_none() {
         return Ok(bad_request("provider API key is required"));
     }
+    let reviewer_key_env = double_check_provider
+        .as_deref()
+        .filter(|p| *p != "mock")
+        .and_then(provider_key_env);
+    let reviewer_key = if let Some(ref dc_prov) = double_check_provider
+        && dc_prov != "mock"
+    {
+        let supplied_dc = field_value(&fields, "double_check_api_key");
+        let resolved =
+            resolve_dashboard_provider_key(&state, dc_prov, supplied_dc, reviewer_key_env)?;
+        if double_check.as_deref().is_some_and(|m| m != "off") && resolved.is_none() {
+            return Ok(bad_request("reviewer provider API key is required"));
+        }
+        resolved
+    } else {
+        None
+    };
 
     // SERVE-6: bound simultaneous launches so a stray tab or looping script
     // cannot start unbounded billable runs against remembered keys.
@@ -197,7 +242,31 @@ async fn launch_translate(
         command.arg("--qa").arg(qa);
     }
     if let Some(double_check) = double_check {
-        command.arg("--double-check").arg(double_check);
+        command.arg("--double-check").arg(&double_check);
+        if double_check != "off" {
+            if let Some(dc_provider) = double_check_provider.as_deref() {
+                command.arg("--double-check-provider").arg(dc_provider);
+            }
+            if let Some(dc_model) = double_check_model.as_deref() {
+                command.arg("--double-check-model").arg(dc_model);
+            }
+            if let Some(dc_url) = double_check_base_url.as_deref() {
+                command.arg("--double-check-base-url").arg(dc_url);
+            }
+            if let Some(dc_reasoning) = double_check_reasoning {
+                command
+                    .arg("--double-check-reasoning")
+                    .arg(dc_reasoning.as_str());
+            }
+            if let Some(env_name) = reviewer_key_env
+                && reviewer_key.is_some()
+            {
+                command.arg("--double-check-api-key-env").arg(env_name);
+            }
+            if double_check_auto_correct {
+                command.arg("--auto-correct");
+            }
+        }
     }
     if no_cache {
         command.arg("--no-cache");
@@ -216,6 +285,9 @@ async fn launch_translate(
     let api_key_env = (provider != "mock" && key.is_some())
         .then(|| provider_key_env(&provider).expect("provider was validated"));
     configure_dashboard_child_environment(&mut command, api_key_env.zip(key.as_deref()));
+    if let Some((env_name, val)) = reviewer_key_env.zip(reviewer_key.as_deref()) {
+        command.env(env_name, val);
+    }
 
     // Point the run at the one canonical provider key copied into its otherwise
     // scrubbed environment. The child records the env-var name in its job
@@ -525,7 +597,7 @@ fn parse_dashboard_double_check(raw: &str) -> Option<bookforge_core::DoubleCheck
     }
 }
 
-fn parse_dashboard_reasoning(raw: &str) -> Option<bookforge_core::ReasoningMode> {
+pub(super) fn parse_dashboard_reasoning(raw: &str) -> Option<bookforge_core::ReasoningMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Some(bookforge_core::ReasoningMode::Auto),
         "off" => Some(bookforge_core::ReasoningMode::Off),
@@ -537,7 +609,7 @@ fn parse_dashboard_reasoning(raw: &str) -> Option<bookforge_core::ReasoningMode>
     }
 }
 
-fn supported_provider(provider: &str) -> bool {
+pub(super) fn supported_provider(provider: &str) -> bool {
     provider == "mock" || provider_key_env(provider).is_some()
 }
 

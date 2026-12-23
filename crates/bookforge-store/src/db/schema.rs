@@ -322,6 +322,24 @@ impl JobStore {
               UNIQUE(scope_kind, scope_id, target_language)
             );
 
+            CREATE TABLE IF NOT EXISTS editorial_reviews (
+              job_id TEXT PRIMARY KEY,
+              provider TEXT NOT NULL,
+              model TEXT NOT NULL,
+              reasoning_mode TEXT,
+              consistency_rules_json TEXT NOT NULL DEFAULT '[]',
+              summary TEXT,
+              findings_count INTEGER NOT NULL DEFAULT 0,
+              high_severity_count INTEGER NOT NULL DEFAULT 0,
+              auto_fixed_count INTEGER NOT NULL DEFAULT 0,
+              input_tokens INTEGER NOT NULL DEFAULT 0,
+              input_cached_tokens INTEGER NOT NULL DEFAULT 0,
+              output_tokens INTEGER NOT NULL DEFAULT 0,
+              cost_estimate REAL,
+              reviewed_at TEXT NOT NULL,
+              FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS entities (
               id INTEGER PRIMARY KEY,
               scope_kind TEXT NOT NULL CHECK(scope_kind IN ('global', 'series', 'book')),
@@ -500,6 +518,18 @@ impl JobStore {
                  ON translation_attempt_segments(job_id, segment_id);",
             )?;
             record_migration(&conn, 14, "v3_0_attempt_ledger_details")?;
+        }
+
+        // Version 15 (smart editorial reviewer) adds nullable redline columns
+        // (`source_excerpt`, `translation_excerpt`, `suggested_translation`,
+        // `reviewer_model`) to `qa_findings` and records the `editorial_reviews`
+        // table for whole-book consistency summaries.
+        if !migration_applied(&conn, 15)? {
+            ensure_column(&conn, "qa_findings", "source_excerpt", "TEXT")?;
+            ensure_column(&conn, "qa_findings", "translation_excerpt", "TEXT")?;
+            ensure_column(&conn, "qa_findings", "suggested_translation", "TEXT")?;
+            ensure_column(&conn, "qa_findings", "reviewer_model", "TEXT")?;
+            record_migration(&conn, 15, "v3_0_editorial_review_suggestions")?;
         }
 
         Ok(())
@@ -1181,6 +1211,10 @@ fn backfill_qa_findings(conn: &Connection) -> Result<usize> {
                     kind: finding.kind.as_str(),
                     message: &finding.message,
                     block_id: finding.block_id.as_deref(),
+                    source_excerpt: None,
+                    translation_excerpt: None,
+                    suggested_translation: None,
+                    reviewer_model: None,
                 },
             )?;
         }

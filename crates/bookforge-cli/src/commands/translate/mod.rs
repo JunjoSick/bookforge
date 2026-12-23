@@ -596,7 +596,7 @@ fn finalize_request_prefix(prompt_template: Option<&str>) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn provider_config(
+pub(crate) fn provider_config(
     provider: &str,
     model: Option<&str>,
     base_url: Option<&str>,

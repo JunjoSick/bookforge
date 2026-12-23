@@ -185,6 +185,8 @@ impl TranslationProfile {
                     provider: None,
                     base_url: None,
                     api_key_env: None,
+                    reasoning_mode: None,
+                    consistency_pass: true,
                     concurrency: 4,
                     batch_target_tokens: 8_000,
                     auto_correct: false,
@@ -241,6 +243,8 @@ impl TranslationProfile {
                     provider: None,
                     base_url: None,
                     api_key_env: None,
+                    reasoning_mode: None,
+                    consistency_pass: true,
                     concurrency: 4,
                     batch_target_tokens: 8_000,
                     auto_correct: false,
@@ -297,6 +301,8 @@ impl TranslationProfile {
                     provider: None,
                     base_url: None,
                     api_key_env: None,
+                    reasoning_mode: None,
+                    consistency_pass: true,
                     concurrency: 4,
                     batch_target_tokens: 12_000,
                     auto_correct: false,
@@ -353,6 +359,8 @@ impl TranslationProfile {
                     provider: None,
                     base_url: None,
                     api_key_env: None,
+                    reasoning_mode: None,
+                    consistency_pass: true,
                     concurrency: 1,
                     batch_target_tokens: 4_000,
                     auto_correct: false,
@@ -409,6 +417,8 @@ impl TranslationProfile {
                     provider: None,
                     base_url: None,
                     api_key_env: None,
+                    reasoning_mode: None,
+                    consistency_pass: true,
                     concurrency: 4,
                     batch_target_tokens: 16_000,
                     auto_correct: false,
@@ -465,6 +475,8 @@ impl TranslationProfile {
                     provider: None,
                     base_url: None,
                     api_key_env: None,
+                    reasoning_mode: None,
+                    consistency_pass: true,
                     concurrency: 4,
                     batch_target_tokens: 8_000,
                     auto_correct: false,
@@ -597,10 +609,29 @@ pub struct DoubleCheckConfig {
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    /// Reasoning / thinking mode for double-check / editorial review; `None`
+    /// inherits the reviewer provider's default (`Auto`) when a dedicated
+    /// reviewer endpoint is configured, or the primary provider's reasoning
+    /// mode otherwise.
+    pub reasoning_mode: Option<ReasoningMode>,
+    /// Whether to run a whole-book consistency pass before per-chunk auditing.
+    pub consistency_pass: bool,
     pub concurrency: usize,
     pub batch_target_tokens: usize,
     pub auto_correct: bool,
     pub correction_rounds: usize,
+}
+
+impl DoubleCheckConfig {
+    pub fn effective_reasoning_mode(&self, primary_mode: ReasoningMode) -> ReasoningMode {
+        if let Some(explicit) = self.reasoning_mode {
+            explicit
+        } else if self.provider.is_some() || self.model.is_some() {
+            ReasoningMode::Auto
+        } else {
+            primary_mode
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

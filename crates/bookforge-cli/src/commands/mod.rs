@@ -3,6 +3,7 @@ pub mod control;
 pub mod convert;
 pub mod correct;
 pub mod doctor;
+pub mod editorial_review;
 pub mod entity;
 pub mod estimate;
 pub mod glossary;

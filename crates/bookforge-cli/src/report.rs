@@ -1234,6 +1234,10 @@ mod tests {
                 severity: "warning".to_string(),
                 message: "title block copied unchanged".to_string(),
                 block_id: Some("b_000001".to_string()),
+                source_excerpt: None,
+                translation_excerpt: None,
+                suggested_translation: None,
+                reviewer_model: None,
             },
             StoredQaFinding {
                 id: "qaf_b".to_string(),
@@ -1242,6 +1246,10 @@ mod tests {
                 severity: "error".to_string(),
                 message: "provider error: HTTP 500".to_string(),
                 block_id: None,
+                source_excerpt: None,
+                translation_excerpt: None,
+                suggested_translation: None,
+                reviewer_model: None,
             },
         ];
 
@@ -1281,6 +1289,10 @@ mod tests {
             severity: "error".to_string(),
             message: "inline marker missing: m1".to_string(),
             block_id: None,
+            source_excerpt: None,
+            translation_excerpt: None,
+            suggested_translation: None,
+            reviewer_model: None,
         }];
 
         let breakdown = finding_breakdown(&records, &stored);

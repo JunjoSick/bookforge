@@ -366,6 +366,10 @@ impl JobStore {
                         kind: finding.kind.as_str(),
                         message: &finding.message,
                         block_id: finding.block_id.as_deref(),
+                        source_excerpt: None,
+                        translation_excerpt: None,
+                        suggested_translation: None,
+                        reviewer_model: None,
                     },
                 );
             }
@@ -457,6 +461,53 @@ impl JobStore {
             JobStatus::Stopped | JobStatus::Interrupted | JobStatus::RetryPending
         ) {
             self.recompute_job_status(request.job_id)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically persist one or more manual/editorial corrections in a single
+    /// `IMMEDIATE` transaction, clearing deterministic findings for touched
+    /// segments plus only the specified editorial finding IDs / edited block
+    /// findings so unrelated editorial findings on sibling blocks survive.
+    pub fn save_manual_corrections_batch(
+        &self,
+        job_id: &str,
+        corrections: &[SaveManualCorrection<'_>],
+        edited_block_ids_by_segment: &HashMap<String, Vec<String>>,
+        clear_finding_ids: &[String],
+    ) -> Result<()> {
+        if corrections.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut last_job_status = String::new();
+        for request in corrections {
+            if request.job_id != job_id {
+                return Err(StoreError::InvalidCorrection(
+                    "batch correction contains mismatched job_id".to_string(),
+                ));
+            }
+            let edited_blocks = edited_block_ids_by_segment
+                .get(request.segment_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            last_job_status = save_editorial_correction_on_tx(&tx, *request, edited_blocks)?;
+        }
+        for finding_id in clear_finding_ids {
+            tx.execute(
+                "DELETE FROM qa_findings WHERE job_id = ?1 AND id = ?2",
+                params![job_id, finding_id],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+
+        if !matches!(
+            JobStatus::from_db_text(&last_job_status),
+            JobStatus::Stopped | JobStatus::Interrupted | JobStatus::RetryPending
+        ) {
+            self.recompute_job_status(job_id)?;
         }
         Ok(())
     }
@@ -1308,7 +1359,8 @@ pub(super) fn record_segment_findings_on(
 
     conn.execute(
         "DELETE FROM qa_findings
-         WHERE job_id = ?1 AND segment_id = ?2 AND kind NOT GLOB 'llm_*'",
+         WHERE job_id = ?1 AND segment_id = ?2
+           AND kind NOT GLOB 'llm_*' AND kind NOT GLOB 'editorial_*'",
         params![job_id, segment_id],
     )?;
     for (index, finding) in findings.iter().enumerate() {
@@ -1324,6 +1376,10 @@ pub(super) fn record_segment_findings_on(
                 kind: finding.kind.as_str(),
                 message: &finding.message,
                 block_id: finding.block_id.as_deref(),
+                source_excerpt: None,
+                translation_excerpt: None,
+                suggested_translation: None,
+                reviewer_model: None,
             },
         )?;
     }
@@ -1353,7 +1409,8 @@ pub(super) fn record_segment_engine_findings_on(
 
     conn.execute(
         "DELETE FROM qa_findings
-         WHERE job_id = ?1 AND segment_id = ?2 AND kind NOT GLOB 'llm_*'",
+         WHERE job_id = ?1 AND segment_id = ?2
+           AND kind NOT GLOB 'llm_*' AND kind NOT GLOB 'editorial_*'",
         params![job_id, segment_id],
     )?;
     for (index, finding) in findings.iter().enumerate() {
@@ -1371,6 +1428,10 @@ pub(super) fn record_segment_engine_findings_on(
                 kind: finding.kind.as_str(),
                 message: &finding.message,
                 block_id: finding.block_id.as_deref(),
+                source_excerpt: None,
+                translation_excerpt: None,
+                suggested_translation: None,
+                reviewer_model: None,
             },
         )?;
     }
@@ -1385,7 +1446,8 @@ pub(super) fn clear_segment_findings_on(
 ) -> Result<()> {
     conn.execute(
         "DELETE FROM qa_findings
-         WHERE job_id = ?1 AND segment_id = ?2 AND kind NOT GLOB 'llm_*'",
+         WHERE job_id = ?1 AND segment_id = ?2
+           AND kind NOT GLOB 'llm_*' AND kind NOT GLOB 'editorial_*'",
         params![job_id, segment_id],
     )?;
     Ok(())
@@ -1486,6 +1548,117 @@ pub(super) fn save_manual_correction_on_tx(
         "DELETE FROM qa_findings WHERE job_id = ?1 AND segment_id = ?2",
         params![request.job_id, request.segment_id],
     )?;
+    tx.execute(
+        "UPDATE segment_flags SET consumed = 1 WHERE job_id = ?1 AND segment_id = ?2",
+        params![request.job_id, request.segment_id],
+    )?;
+    Ok(job_status)
+}
+
+fn save_editorial_correction_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    request: SaveManualCorrection<'_>,
+    edited_block_ids: &[String],
+) -> Result<String> {
+    if request.translated_text.trim().is_empty() {
+        return Err(StoreError::InvalidCorrection(
+            "translation text cannot be empty".to_string(),
+        ));
+    }
+    if request.blocks.is_empty()
+        || request
+            .blocks
+            .iter()
+            .any(|block| block.text.trim().is_empty())
+    {
+        return Err(StoreError::InvalidCorrection(
+            "every corrected block must contain text".to_string(),
+        ));
+    }
+
+    let now = timestamp_string();
+    let translated_hash = stable_hash(request.translated_text);
+    let job_status = tx
+        .query_row(
+            "SELECT status FROM jobs WHERE id = ?1",
+            params![request.job_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(job_status) = job_status else {
+        return Err(StoreError::NotFound(format!(
+            "job '{}' was not found",
+            request.job_id
+        )));
+    };
+    match JobStatus::from_db_text(&job_status) {
+        JobStatus::Running | JobStatus::Paused => {
+            return Err(StoreError::InvalidCorrection(format!(
+                "job '{}' is {job_status}; stop it before applying a manual correction",
+                request.job_id
+            )));
+        }
+        _ => {}
+    }
+
+    let prompt_version = tx
+        .query_row(
+            "SELECT prompt_version FROM segments WHERE job_id = ?1 AND id = ?2",
+            params![request.job_id, request.segment_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(prompt_version) = prompt_version else {
+        return Err(StoreError::NotFound(format!(
+            "segment '{}' was not found in job '{}'",
+            request.segment_id, request.job_id
+        )));
+    };
+
+    tx.execute(
+        "INSERT INTO translations
+         (segment_id, job_id, translated_text, provider, model, prompt_version, created_at,
+          origin, human_corrected, corrected_at)
+         VALUES (?1, ?2, ?3, 'manual', 'manual', ?4, ?5, 'manual', 1, ?5)
+         ON CONFLICT(job_id, segment_id) DO UPDATE SET
+           translated_text = excluded.translated_text,
+           provider = 'manual',
+           model = 'manual',
+           prompt_version = excluded.prompt_version,
+           created_at = excluded.created_at,
+           origin = 'manual',
+           human_corrected = 1,
+           corrected_at = excluded.corrected_at",
+        params![
+            request.segment_id,
+            request.job_id,
+            request.translated_text,
+            prompt_version,
+            now,
+        ],
+    )?;
+    replace_block_translations(tx, request.job_id, request.segment_id, request.blocks)?;
+    tx.execute(
+        &format!(
+            "UPDATE segments
+             SET status = '{}', translated_hash = ?1, error = NULL
+             WHERE job_id = ?2 AND id = ?3",
+            SegmentStatus::Succeeded.as_db_text()
+        ),
+        params![translated_hash, request.job_id, request.segment_id],
+    )?;
+    tx.execute(
+        "DELETE FROM qa_findings
+         WHERE job_id = ?1 AND segment_id = ?2 AND kind NOT GLOB 'editorial_*'",
+        params![request.job_id, request.segment_id],
+    )?;
+    for block_id in edited_block_ids {
+        tx.execute(
+            "DELETE FROM qa_findings
+             WHERE job_id = ?1 AND segment_id = ?2 AND block_id = ?3 AND kind GLOB 'editorial_*'",
+            params![request.job_id, request.segment_id, block_id],
+        )?;
+    }
     tx.execute(
         "UPDATE segment_flags SET consumed = 1 WHERE job_id = ?1 AND segment_id = ?2",
         params![request.job_id, request.segment_id],
@@ -1701,7 +1874,9 @@ pub(super) fn clear_segment_llm_findings_on(
     segment_id: &str,
 ) -> Result<()> {
     conn.execute(
-        "DELETE FROM qa_findings WHERE job_id = ?1 AND segment_id = ?2 AND kind GLOB 'llm_*'",
+        "DELETE FROM qa_findings
+         WHERE job_id = ?1 AND segment_id = ?2
+           AND (kind GLOB 'llm_*' OR kind GLOB 'editorial_*')",
         params![job_id, segment_id],
     )?;
     Ok(())

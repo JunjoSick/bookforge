@@ -405,6 +405,10 @@ pub struct QaRunConfigSnapshot {
     pub api_key_env: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct DoubleCheckConfigSnapshot {
     pub mode: crate::DoubleCheckMode,
@@ -412,6 +416,14 @@ pub struct DoubleCheckConfigSnapshot {
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    /// Saved double-check / editorial reviewer reasoning mode; absent in older
+    /// snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_mode: Option<ReasoningMode>,
+    /// Whether whole-book consistency pass is enabled; absent in older
+    /// snapshots (defaults to true).
+    #[serde(default = "default_true")]
+    pub consistency_pass: bool,
     pub concurrency: usize,
     pub batch_target_tokens: usize,
     pub auto_correct: bool,
@@ -471,6 +483,8 @@ impl ResolvedRunSettingsSnapshot {
                 provider: settings.double_check.provider.clone(),
                 base_url: settings.double_check.base_url.clone(),
                 api_key_env: settings.double_check.api_key_env.clone(),
+                reasoning_mode: settings.double_check.reasoning_mode,
+                consistency_pass: settings.double_check.consistency_pass,
                 concurrency: settings.double_check.concurrency,
                 batch_target_tokens: settings.double_check.batch_target_tokens,
                 auto_correct: settings.double_check.auto_correct,
@@ -530,6 +544,8 @@ impl ResolvedRunSettingsSnapshot {
                 provider: self.double_check.provider.clone(),
                 base_url: self.double_check.base_url.clone(),
                 api_key_env: self.double_check.api_key_env.clone(),
+                reasoning_mode: self.double_check.reasoning_mode,
+                consistency_pass: self.double_check.consistency_pass,
                 concurrency: self.double_check.concurrency,
                 batch_target_tokens: self.double_check.batch_target_tokens,
                 auto_correct: self.double_check.auto_correct,
@@ -678,6 +694,8 @@ mod tests {
                     provider: None,
                     base_url: None,
                     api_key_env: None,
+                    reasoning_mode: None,
+                    consistency_pass: true,
                     concurrency: 4,
                     batch_target_tokens: 8_000,
                     auto_correct: false,

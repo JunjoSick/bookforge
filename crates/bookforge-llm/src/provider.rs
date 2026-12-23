@@ -384,7 +384,9 @@ fn resolved_attempt_phase(metadata: &RequestMetadata) -> Option<AttemptPhase> {
     }
     match metadata.prompt_template.as_deref() {
         Some("qa_batch" | "qa_segment") => Some(AttemptPhase::Qa),
-        Some("double_check_batch" | "correct_batch") => Some(AttemptPhase::DoubleCheck),
+        Some(
+            "double_check_batch" | "correct_batch" | "editorial_consistency" | "editorial_audit",
+        ) => Some(AttemptPhase::DoubleCheck),
         Some("batch_repair") => Some(AttemptPhase::Repair),
         _ => None,
     }
@@ -558,6 +560,63 @@ impl LlmProvider for MockProvider {
                 })
                 .collect::<Vec<_>>();
             serde_json::to_string(&json!({ "items": items }))?
+        } else if template == "editorial_consistency" {
+            serde_json::to_string(&json!({
+                "summary": "Mock editorial consistency check completed with 1 canonical convention.",
+                "consistency_rules": [{
+                    "topic": "Typography",
+                    "canonical_form": "Consistent quotation style across chapters",
+                    "variants_found": ["straight quotes", "guillemets"],
+                    "guidance": "Keep consistent quotation marks and terminology across every chapter."
+                }],
+                "inconsistencies": []
+            }))?
+        } else if template == "editorial_audit" {
+            let items = extract_json_array_after_label(
+                &request.user,
+                "Review these translated blocks in reading order:",
+            );
+            let mut emitted_sample = false;
+            let audited = items
+                .into_iter()
+                .filter_map(|entry| {
+                    let id = entry.get("id")?.as_str()?.to_string();
+                    let source = entry
+                        .get("source")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let translation = entry
+                        .get("translation")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    if !emitted_sample
+                        && !translation.trim().is_empty()
+                        && !translation.trim_end().ends_with("(reviewed)")
+                    {
+                        emitted_sample = true;
+                        let suggested = format!("{} (reviewed)", translation.trim_end());
+                        Some(json!({
+                            "id": id,
+                            "verdict": "issue",
+                            "issues": [{
+                                "severity": "high",
+                                "kind": "inconsistency",
+                                "message": "Mock editorial reviewer suggested a canonical phrasing fix.",
+                                "source_excerpt": source.chars().take(80).collect::<String>(),
+                                "translation_excerpt": translation.chars().take(80).collect::<String>(),
+                                "suggested_translation": suggested,
+                            }]
+                        }))
+                    } else {
+                        Some(json!({
+                            "id": id,
+                            "verdict": "ok",
+                            "issues": []
+                        }))
+                    }
+                })
+                .collect::<Vec<_>>();
+            serde_json::to_string(&json!({ "items": audited }))?
         } else if template == "correct_batch" {
             let items = extract_json_array_after_label(&request.user, "Items:")
                 .into_iter()
@@ -1113,6 +1172,7 @@ pub struct OpenAiCompatibleProvider {
     collapsed_budget_warning_emitted: AtomicBool,
     timeout_extension_emitted: AtomicBool,
     attempt_observer: Option<Arc<dyn WireAttemptObserver>>,
+    bearer_credential: Option<String>,
     pub cancel_token: CancellationToken,
 }
 
@@ -1147,6 +1207,7 @@ impl Clone for OpenAiCompatibleProvider {
                 self.timeout_extension_emitted.load(Ordering::Relaxed),
             ),
             attempt_observer: self.attempt_observer.clone(),
+            bearer_credential: self.bearer_credential.clone(),
             cancel_token: self.cancel_token.clone(),
         }
     }
@@ -1190,12 +1251,21 @@ impl OpenAiCompatibleProvider {
             collapsed_budget_warning_emitted: AtomicBool::new(false),
             timeout_extension_emitted: AtomicBool::new(false),
             attempt_observer: None,
+            bearer_credential: None,
             cancel_token,
         })
     }
 
     pub fn with_attempt_observer(mut self, observer: Arc<dyn WireAttemptObserver>) -> Self {
         self.attempt_observer = Some(observer);
+        self
+    }
+
+    /// Supply an in-memory bearer credential directly without mutating process
+    /// environment variables (used by the local dashboard server for remembered
+    /// session credentials). Never logged or formatted in `Debug`.
+    pub fn with_bearer_credential(mut self, credential: Option<String>) -> Self {
+        self.bearer_credential = credential.filter(|v| !v.trim().is_empty());
         self
     }
 
@@ -1357,14 +1427,18 @@ impl LlmProvider for OpenAiCompatibleProvider {
             return Err(LlmError::Provider("interrupted by user".to_string()));
         }
         let mut body = self.request_body(&request);
-        let api_key = match std::env::var(&self.config.api_key_env) {
-            Ok(value) => Some(value),
-            Err(_) if local_api_key_is_optional(&self.config.api_key_env) => None,
-            Err(_) => {
-                return Err(LlmError::Provider(format!(
-                    "environment variable '{}' is not set",
-                    self.config.api_key_env
-                )));
+        let api_key = if let Some(value) = self.bearer_credential.as_ref() {
+            Some(value.clone())
+        } else {
+            match std::env::var(&self.config.api_key_env) {
+                Ok(value) => Some(value),
+                Err(_) if local_api_key_is_optional(&self.config.api_key_env) => None,
+                Err(_) => {
+                    return Err(LlmError::Provider(format!(
+                        "environment variable '{}' is not set",
+                        self.config.api_key_env
+                    )));
+                }
             }
         };
         let started = Instant::now();

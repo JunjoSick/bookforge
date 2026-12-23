@@ -21,6 +21,26 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/jobs/{id}/epub", get(download_job_epub))
         .route("/api/jobs/{id}/review", get(job_review))
         .route(
+            "/api/jobs/{id}/editorial-review",
+            get(get_editorial_review_status).post(start_editorial_review),
+        )
+        .route(
+            "/api/jobs/{id}/editorial-review/cancel",
+            post(cancel_editorial_review),
+        )
+        .route(
+            "/api/jobs/{id}/editorial-review/apply-high",
+            post(apply_high_editorial_suggestions),
+        )
+        .route(
+            "/api/jobs/{id}/findings/{finding_id}/apply",
+            post(apply_finding_suggestion),
+        )
+        .route(
+            "/api/jobs/{id}/findings/{finding_id}/dismiss",
+            post(dismiss_finding),
+        )
+        .route(
             "/api/jobs/{id}/segments/{segment_id}/translation",
             post(save_manual_translation),
         )
@@ -1426,4 +1446,639 @@ impl JobDetail {
             state,
         }
     }
+}
+
+fn valid_finding_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[derive(Debug, Deserialize)]
+struct StartEditorialReviewRequest {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    auto_fix: Option<String>,
+    #[serde(default = "default_editorial_consistency_pass")]
+    consistency_pass: bool,
+    #[serde(default)]
+    concurrency: Option<usize>,
+}
+
+fn default_editorial_consistency_pass() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+struct EditorialLiveView {
+    status: String,
+    stage: String,
+    completed_chunks: usize,
+    total_chunks: usize,
+    findings_so_far: usize,
+    provider: String,
+    model: String,
+    reasoning: String,
+    auto_fix: String,
+    started_at_ms: u64,
+    finished_at_ms: Option<u64>,
+    error: Option<String>,
+    outcome: Option<super::editorial_review::EditorialReviewRunOutcome>,
+}
+
+impl From<&EditorialReviewLiveState> for EditorialLiveView {
+    fn from(s: &EditorialReviewLiveState) -> Self {
+        Self {
+            status: s.status.clone(),
+            stage: s.stage.clone(),
+            completed_chunks: s.completed_chunks,
+            total_chunks: s.total_chunks,
+            findings_so_far: s.findings_so_far,
+            provider: s.provider.clone(),
+            model: s.model.clone(),
+            reasoning: s.reasoning.clone(),
+            auto_fix: s.auto_fix.clone(),
+            started_at_ms: s.started_at_ms,
+            finished_at_ms: s.finished_at_ms,
+            error: s.error.clone(),
+            outcome: s.outcome.clone(),
+        }
+    }
+}
+
+async fn get_editorial_review_status(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_invalid_job_id(&id) {
+        return Ok(response);
+    }
+    let live = state
+        .editorial_runs
+        .lock()
+        .ok()
+        .and_then(|runs| runs.get(&id).map(EditorialLiveView::from));
+
+    let store_path = state.store_path.clone();
+    let job_id = id.clone();
+    let persisted = tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>> {
+        let store = JobStore::open(store_path)?;
+        let Some(review) = store.load_editorial_review(&job_id)? else {
+            return Ok(None);
+        };
+        let rules: serde_json::Value =
+            serde_json::from_str(&review.consistency_rules_json).unwrap_or_else(|_| json!([]));
+        let remaining = store
+            .segment_qa_findings(&job_id)?
+            .into_iter()
+            .filter(|f| f.kind.starts_with("editorial_"))
+            .count();
+        Ok(Some(json!({
+            "provider": review.provider,
+            "model": review.model,
+            "reasoning_mode": review.reasoning_mode,
+            "summary": review.summary,
+            "consistency_rules": rules,
+            "findings_count": review.findings_count,
+            "high_severity_count": review.high_severity_count,
+            "auto_fixed_count": review.auto_fixed_count,
+            "remaining_findings_count": remaining,
+            "input_tokens": review.input_tokens,
+            "input_cached_tokens": review.input_cached_tokens,
+            "output_tokens": review.output_tokens,
+            "cost_estimate": review.cost_estimate,
+            "reviewed_at": review.reviewed_at,
+        })))
+    })
+    .await??;
+
+    Ok(Json(json!({
+        "job_id": id,
+        "live": live,
+        "persisted": persisted,
+    }))
+    .into_response())
+}
+
+async fn start_editorial_review(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<StartEditorialReviewRequest>,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_invalid_job_id(&id) {
+        return Ok(response);
+    }
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+
+    let reasoning = match body
+        .reasoning
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match super::translation::parse_dashboard_reasoning(raw) {
+            Some(mode) => mode,
+            None => return Ok(bad_request("unsupported reasoning mode")),
+        },
+        None => bookforge_core::ReasoningMode::Auto,
+    };
+
+    let auto_fix = match body
+        .auto_fix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match super::editorial_review::AutoFixMode::parse_str(raw) {
+            Some(mode) => mode,
+            None => {
+                return Ok(bad_request(
+                    "unsupported auto_fix mode (expected off, high, or all)",
+                ));
+            }
+        },
+        None => super::editorial_review::AutoFixMode::Off,
+    };
+
+    let concurrency = match body.concurrency {
+        Some(v) if (1..=16).contains(&v) => v,
+        Some(_) => return Ok(bad_request("concurrency must be between 1 and 16")),
+        None => 4,
+    };
+
+    let store_path_check = state.store_path.clone();
+    let job_id_check = id.clone();
+    let job_info = tokio::task::spawn_blocking(move || -> Result<Option<(JobRecord, usize)>> {
+        let store = JobStore::open(store_path_check)?;
+        let Some(job) = store.get_job(&job_id_check)? else {
+            return Ok(None);
+        };
+        let terminal_count = store
+            .load_terminal_segment_translations(&job_id_check)?
+            .len();
+        Ok(Some((job, terminal_count)))
+    })
+    .await??;
+
+    let Some((job, terminal_count)) = job_info else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no job '{id}'") })),
+        )
+            .into_response());
+    };
+    if matches!(
+        job.job_status(),
+        bookforge_store::JobStatus::Running | bookforge_store::JobStatus::Paused
+    ) {
+        return Ok(bad_request(
+            "wait for translation to finish or stop it before running editorial review",
+        ));
+    }
+    if terminal_count == 0 {
+        return Ok(bad_request("job has no translated segments to review yet"));
+    }
+
+    let provider = body
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&job.provider)
+        .to_string();
+    if !super::translation::supported_provider(&provider) {
+        return Ok(bad_request("unsupported reviewer provider"));
+    }
+    let model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if provider == job.provider {
+                Some(job.model.clone())
+            } else {
+                None
+            }
+        });
+    let base_url = body
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if provider == "openai-compatible" {
+        let url_to_check = base_url.as_deref().or_else(|| {
+            if provider == job.provider {
+                job.base_url.as_deref()
+            } else {
+                None
+            }
+        });
+        let Some(url_to_check) = url_to_check else {
+            return Ok(bad_request("base URL is required for openai-compatible"));
+        };
+        if !super::translation::dashboard_base_url_uses_https(url_to_check) {
+            return Ok(bad_request("reviewer base URL must use https://"));
+        }
+        if model.is_none() {
+            return Ok(bad_request("model is required for openai-compatible"));
+        }
+    } else if let Some(ref custom_url) = base_url
+        && !super::translation::dashboard_base_url_uses_https(custom_url)
+    {
+        return Ok(bad_request("reviewer base URL must use https://"));
+    }
+
+    let key_env = provider_key_env(&provider);
+    let resolved_credential = if provider != "mock" {
+        resolve_dashboard_provider_key(&state, &provider, body.api_key, key_env)?
+    } else {
+        None
+    };
+    if provider != "mock" && resolved_credential.is_none() {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("API key required for reviewer provider '{provider}'"),
+                "requires_api_key": true,
+                "provider": provider,
+                "api_key_env": key_env,
+            })),
+        )
+            .into_response());
+    }
+
+    // Refuse overlapping editorial reviews for the same job.
+    let cancel_token = tokio_util::sync::CancellationToken::new();
+    let display_model = model
+        .clone()
+        .or_else(|| {
+            bookforge_core::providers::provider_defaults(&provider)
+                .and_then(|d| d.default_model.map(str::to_string))
+        })
+        .unwrap_or_else(|| "default".to_string());
+    let auto_fix_label = match auto_fix {
+        super::editorial_review::AutoFixMode::Off => "off",
+        super::editorial_review::AutoFixMode::High => "high",
+        super::editorial_review::AutoFixMode::All => "all",
+    }
+    .to_string();
+
+    {
+        let mut runs = state
+            .editorial_runs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("editorial review state lock poisoned"))?;
+        if let Some(existing) = runs.get(&id)
+            && existing.status == "running"
+        {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "an editorial review is already running for this job" })),
+            )
+                .into_response());
+        }
+        runs.insert(
+            id.clone(),
+            EditorialReviewLiveState {
+                status: "running".to_string(),
+                stage: if body.consistency_pass {
+                    "consistency".to_string()
+                } else {
+                    "audit".to_string()
+                },
+                completed_chunks: 0,
+                total_chunks: 1,
+                findings_so_far: 0,
+                provider: provider.clone(),
+                model: display_model.clone(),
+                reasoning: reasoning.as_str().to_string(),
+                auto_fix: auto_fix_label.clone(),
+                started_at_ms: now_ms(),
+                finished_at_ms: None,
+                error: None,
+                outcome: None,
+                cancel: cancel_token.clone(),
+            },
+        );
+    }
+
+    let slot = match try_acquire_launch_slot(&state)? {
+        LaunchSlot::Acquired(slot) => slot,
+        LaunchSlot::Exhausted => {
+            if let Ok(mut runs) = state.editorial_runs.lock() {
+                runs.remove(&id);
+            }
+            return Ok(launch_slot_exhausted());
+        }
+    };
+
+    let runs_map = state.editorial_runs.clone();
+    let store_path = state.store_path.clone();
+    let job_id_task = id.clone();
+    let request = super::editorial_review::EditorialReviewRequest {
+        job_id: id.clone(),
+        provider: Some(provider.clone()),
+        model: model.clone(),
+        base_url,
+        api_key_env: key_env.map(str::to_string),
+        bearer_credential: resolved_credential,
+        reasoning: Some(reasoning),
+        auto_fix,
+        consistency_pass: body.consistency_pass,
+        concurrency,
+        batch_target_tokens: 6_000,
+    };
+
+    let progress_runs = runs_map.clone();
+    let progress_job_id = id.clone();
+    let progress_cb: bookforge_llm::EditorialProgressCallback =
+        Arc::new(move |evt: bookforge_llm::EditorialReviewProgress| {
+            if let Ok(mut runs) = progress_runs.lock()
+                && let Some(entry) = runs.get_mut(&progress_job_id)
+            {
+                entry.stage = evt.stage;
+                entry.completed_chunks = evt.completed_chunks;
+                entry.total_chunks = evt.total_chunks;
+                entry.findings_so_far = evt.findings_so_far;
+            }
+        });
+
+    let task_cancel = cancel_token.clone();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let result = super::editorial_review::execute_editorial_review(
+            &store_path,
+            request,
+            task_cancel.clone(),
+            Some(progress_cb),
+        )
+        .await;
+        if let Ok(mut runs) = runs_map.lock()
+            && let Some(entry) = runs.get_mut(&job_id_task)
+        {
+            entry.finished_at_ms = Some(now_ms());
+            match result {
+                Ok(outcome) => {
+                    entry.status = "completed".to_string();
+                    entry.stage = "done".to_string();
+                    entry.findings_so_far = outcome.findings_count;
+                    entry.model = outcome.model.clone();
+                    entry.outcome = Some(outcome);
+                }
+                Err(err) => {
+                    if task_cancel.is_cancelled() {
+                        entry.status = "cancelled".to_string();
+                        entry.error = Some("editorial review cancelled".to_string());
+                    } else {
+                        entry.status = "failed".to_string();
+                        entry.error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+    });
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "job_id": id,
+            "status": "running",
+            "provider": provider,
+            "model": display_model,
+            "reasoning": reasoning.as_str(),
+            "auto_fix": auto_fix_label,
+        })),
+    )
+        .into_response())
+}
+
+async fn cancel_editorial_review(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_invalid_job_id(&id) {
+        return Ok(response);
+    }
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+    let cancelled = if let Ok(runs) = state.editorial_runs.lock() {
+        if let Some(entry) = runs.get(&id)
+            && entry.status == "running"
+        {
+            entry.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    Ok(Json(json!({ "ok": true, "cancelled": cancelled })).into_response())
+}
+
+#[derive(Debug, Serialize)]
+struct BatchEditorialApplyResponse {
+    #[serde(flatten)]
+    outcome: super::correct::BatchCorrectionOutcome,
+    remaining_editorial_findings: usize,
+    output_path: Option<String>,
+    output_exists: bool,
+    output_is_draft: bool,
+    download_url: Option<String>,
+    download_filename: Option<String>,
+    output_sha256: Option<String>,
+}
+
+async fn apply_finding_suggestion(
+    AxumPath((id, finding_id)): AxumPath<(String, String)>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_invalid_job_id(&id) {
+        return Ok(response);
+    }
+    if !valid_finding_id(&finding_id) {
+        return Ok(bad_request("invalid finding id"));
+    }
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+
+    let store_path = state.store_path.clone();
+    let lock = job_correction_lock(&state, &id)?;
+    let evict_job_id = id.clone();
+    let outcome = {
+        let _guard = lock.lock().await;
+        tokio::task::spawn_blocking(move || -> Result<BatchEditorialApplyResponse> {
+            let store = JobStore::open(store_path)?;
+            let Some(finding) = store.get_qa_finding(&id, &finding_id)? else {
+                anyhow::bail!("finding '{finding_id}' was not found in job '{id}'");
+            };
+            let Some(block_id) = finding.block_id else {
+                anyhow::bail!("finding '{finding_id}' is not pinned to a block");
+            };
+            let Some(suggested) = finding
+                .suggested_translation
+                .filter(|s| !s.trim().is_empty())
+            else {
+                anyhow::bail!("finding '{finding_id}' does not have an applicable suggestion");
+            };
+            let outcome = super::correct::correct_job_blocks_batch(
+                &store,
+                &id,
+                &[super::correct::EditorialBlockEdit {
+                    segment_id: finding.segment_id,
+                    block_id,
+                    text: suggested,
+                    finding_id: Some(finding.id),
+                }],
+            )?;
+            let remaining = store
+                .segment_qa_findings(&id)?
+                .into_iter()
+                .filter(|f| f.kind.starts_with("editorial_"))
+                .count();
+            let job = store.get_job(&id)?;
+            let export = job.as_ref().map(|j| export_info_for_job(j, true));
+            Ok(BatchEditorialApplyResponse {
+                outcome,
+                remaining_editorial_findings: remaining,
+                output_path: job.map(|j| j.output_path.display().to_string()),
+                output_exists: export.as_ref().is_some_and(|e| e.exists),
+                output_is_draft: export.as_ref().is_some_and(|e| e.is_draft),
+                download_url: export.as_ref().and_then(|e| e.download_url.clone()),
+                download_filename: export.as_ref().map(|e| e.download_filename.clone()),
+                output_sha256: export.and_then(|e| e.sha256),
+            })
+        })
+        .await?
+    };
+    if outcome.is_ok() {
+        evict_idle_correction_lock(&state, &evict_job_id);
+    }
+
+    match outcome {
+        Ok(resp) => Ok(Json(resp).into_response()),
+        Err(err) => Ok(bad_request(&err.to_string())),
+    }
+}
+
+async fn apply_high_editorial_suggestions(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_invalid_job_id(&id) {
+        return Ok(response);
+    }
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+
+    let store_path = state.store_path.clone();
+    let lock = job_correction_lock(&state, &id)?;
+    let evict_job_id = id.clone();
+    let outcome = {
+        let _guard = lock.lock().await;
+        tokio::task::spawn_blocking(move || -> Result<BatchEditorialApplyResponse> {
+            let store = JobStore::open(store_path)?;
+            let findings = store.segment_qa_findings(&id)?;
+            let mut seen_blocks = std::collections::HashSet::new();
+            let mut edits = Vec::new();
+            for finding in findings {
+                if !finding.kind.starts_with("editorial_") || finding.severity != "error" {
+                    continue;
+                }
+                let (Some(block_id), Some(suggested)) = (
+                    finding.block_id,
+                    finding
+                        .suggested_translation
+                        .filter(|s| !s.trim().is_empty()),
+                ) else {
+                    continue;
+                };
+                if seen_blocks.insert((finding.segment_id.clone(), block_id.clone())) {
+                    edits.push(super::correct::EditorialBlockEdit {
+                        segment_id: finding.segment_id,
+                        block_id,
+                        text: suggested,
+                        finding_id: Some(finding.id),
+                    });
+                }
+            }
+            if edits.is_empty() {
+                anyhow::bail!("no high-severity editorial suggestions are available to apply");
+            }
+            let outcome = super::correct::correct_job_blocks_batch(&store, &id, &edits)?;
+            let remaining = store
+                .segment_qa_findings(&id)?
+                .into_iter()
+                .filter(|f| f.kind.starts_with("editorial_"))
+                .count();
+            let job = store.get_job(&id)?;
+            let export = job.as_ref().map(|j| export_info_for_job(j, true));
+            Ok(BatchEditorialApplyResponse {
+                outcome,
+                remaining_editorial_findings: remaining,
+                output_path: job.map(|j| j.output_path.display().to_string()),
+                output_exists: export.as_ref().is_some_and(|e| e.exists),
+                output_is_draft: export.as_ref().is_some_and(|e| e.is_draft),
+                download_url: export.as_ref().and_then(|e| e.download_url.clone()),
+                download_filename: export.as_ref().map(|e| e.download_filename.clone()),
+                output_sha256: export.and_then(|e| e.sha256),
+            })
+        })
+        .await?
+    };
+    if outcome.is_ok() {
+        evict_idle_correction_lock(&state, &evict_job_id);
+    }
+
+    match outcome {
+        Ok(resp) => Ok(Json(resp).into_response()),
+        Err(err) => Ok(bad_request(&err.to_string())),
+    }
+}
+
+async fn dismiss_finding(
+    AxumPath((id, finding_id)): AxumPath<(String, String)>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_invalid_job_id(&id) {
+        return Ok(response);
+    }
+    if !valid_finding_id(&finding_id) {
+        return Ok(bad_request("invalid finding id"));
+    }
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+    let store_path = state.store_path.clone();
+    let deleted = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let store = JobStore::open(store_path)?;
+        Ok(store.delete_qa_finding(&id, &finding_id)?)
+    })
+    .await??;
+    Ok(Json(json!({ "ok": true, "deleted": deleted })).into_response())
 }

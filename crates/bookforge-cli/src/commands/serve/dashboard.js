@@ -816,7 +816,7 @@ function renderWizBody() {
 
 function wizardEstimateKey(w) {
   if (!w) return "";
-  return [w.fileName || "", w.from || "", w.to || "", w.profile || "", w.provider || "", w.model || "", w.reasoning || "auto", w.qa || "", String(w.context ?? "")].join("\u001f");
+  return [w.fileName || "", w.from || "", w.to || "", w.profile || "", w.provider || "", w.model || "", w.reasoning || "auto", w.qa || "", w.doubleCheckMode || "off", String(w.context ?? "")].join("\u001f");
 }
 function invalidateWizardEstimate() {
   App.estimateRequest += 1;
@@ -836,6 +836,9 @@ function syncWizInputs() {
   const base = $("#w_base"); if (base) w.baseUrl = base.value.trim();
   const conc = $("#w_conc"); if (conc) w.concurrency = Math.max(1, Math.min(16, parseInt(conc.value, 10) || 1));
   const mid = $("#w_modelid"); if (mid && mid.value.trim()) w.model = mid.value.trim();
+  const revModel = $("#w_rev_model"); if (revModel) w.reviewerModel = revModel.value.trim();
+  const revBase = $("#w_rev_base"); if (revBase) w.reviewerBaseUrl = revBase.value.trim();
+  const revKey = $("#w_rev_key"); if (revKey) w.reviewerApiKey = revKey.value;
   if (wizardEstimateKey(w) !== before) invalidateWizardEstimate();
 }
 function bfPickFile(input) {
@@ -1251,6 +1254,7 @@ function renderReviewStep(body) {
         <button type="button" class="adv-cell" onclick="bfCycleContext()"><span>Context window</span><span class="val">${w.context}</span></button>
         <button type="button" class="adv-cell" aria-pressed="${w.validate ? "true" : "false"}" onclick="bfToggleValidate()"><span>Validate output</span><span class="val" style="${w.validate ? "color:var(--good)" : ""}">${w.validate ? "On" : "Off"}</span></button>
       </div>
+      ${buildWizardReviewerHtml(w)}
     </div>`;
   syncWizardSummary();
   if (w.advancedOpen) loadProviderModels(w.provider, false);
@@ -1292,6 +1296,62 @@ function bfCycleQa() { syncWizInputs(); const w = App.wizard; w.qa = w.qa === "o
 function bfCycleContext() { syncWizInputs(); const w = App.wizard; w.context = w.context >= 6 ? 0 : w.context + 1; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
 function bfToggleValidate() { syncWizInputs(); App.wizard.validate = !App.wizard.validate; renderReviewStep($("#wizbody")); }
 
+function buildWizardReviewerHtml(w) {
+  const dcMode = w.doubleCheckMode || "off";
+  const modes = [
+    ["off", "Off"],
+    ["audit", "Audit & suggest"],
+    ["autofix", "Audit & auto-fix"],
+  ];
+  const revProv = w.reviewerProvider || "";
+  const effectiveProv = revProv || w.provider;
+  const revOpt = providerOption(effectiveProv);
+  const needsRevKey = dcMode !== "off" && revProv && revOpt.requires_key === true && App.providerKeys[revProv] !== true;
+  const needsRevBase = dcMode !== "off" && effectiveProv === "openai-compatible" && revProv === "openai-compatible";
+  const revReasoning = w.reviewerReasoning || "auto";
+  return `<div class="reasoning-box" id="w_reviewer_box" style="margin-top:14px">
+    <div class="reasoning-head">
+      <span class="field-label">Editorial reviewer pass (optional)</span>
+      <span class="reasoning-badge">${esc(dcMode === "off" ? "off" : dcMode === "autofix" ? "auto-fix" : "review-first")}</span>
+    </div>
+    <div class="chips" style="margin-bottom:8px">${modes.map(([id, label]) =>
+      `<button type="button" class="chip ${dcMode === id ? "on" : ""}" aria-pressed="${dcMode === id ? "true" : "false"}" onclick="bfPickWizardReviewerMode('${id}')">${esc(label)}</button>`).join("")}</div>
+    <div class="reasoning-hint">Run a stronger model as a final editor after translation — or leave Off and trigger Editorial Review post-hoc from the Review studio anytime.</div>
+    ${dcMode !== "off" ? `
+      <div style="margin-top:12px">
+        <div class="field-label">Reviewer provider</div>
+        <div class="chips" style="margin-bottom:10px">
+          <button type="button" class="chip ${!revProv ? "on" : ""}" onclick="bfPickWizardReviewerProvider('')">Same as translator</button>
+          ${(App.options.providers || []).map(p =>
+            `<button type="button" class="chip ${revProv === p.id ? "on" : ""}" onclick="bfPickWizardReviewerProvider('${esc(p.id)}')">${esc(p.label || p.id)}</button>`).join("")}
+        </div>
+        <label class="field-label" for="w_rev_model">Reviewer model ID (optional)</label>
+        <input class="inp" id="w_rev_model" placeholder="e.g. anthropic/claude-sonnet-4, google/gemini-2.5-pro, deepseek-v4-pro" value="${esc(w.reviewerModel || "")}" onchange="syncWizInputs()" style="margin-bottom:10px">
+        ${needsRevBase ? `<label class="field-label" for="w_rev_base">Reviewer base URL</label><input class="inp" id="w_rev_base" placeholder="https://api.example.com/v1" value="${esc(w.reviewerBaseUrl || "")}" onchange="syncWizInputs()" style="margin-bottom:10px">` : ""}
+        ${needsRevKey ? `<label class="field-label" for="w_rev_key">Reviewer API key (${esc(revOpt.label || revProv)})</label><input class="inp" id="w_rev_key" type="password" autocomplete="off" placeholder="Paste key for this session" value="${esc(w.reviewerApiKey || "")}" onchange="syncWizInputs()" style="margin-bottom:10px">` : ""}
+        <div class="field-label">Reviewer reasoning</div>
+        <div class="chips">${REASONING_MODES.map(m =>
+          `<button type="button" class="chip ${revReasoning === m.id ? "on" : ""}" onclick="bfPickWizardReviewerReasoning('${m.id}')">${esc(m.label)}</button>`).join("")}</div>
+      </div>` : ""}
+  </div>`;
+}
+function bfPickWizardReviewerMode(mode) {
+  syncWizInputs();
+  App.wizard.doubleCheckMode = mode;
+  invalidateWizardEstimate();
+  renderReviewStep($("#wizbody"));
+}
+function bfPickWizardReviewerProvider(prov) {
+  syncWizInputs();
+  App.wizard.reviewerProvider = prov;
+  renderReviewStep($("#wizbody"));
+}
+function bfPickWizardReviewerReasoning(mode) {
+  syncWizInputs();
+  App.wizard.reviewerReasoning = mode;
+  renderReviewStep($("#wizbody"));
+}
+
 async function requestEstimate() {
   const w = App.wizard; if (!w || !w.file) return;
   if (App.estimateAbort) {
@@ -1311,6 +1371,7 @@ async function requestEstimate() {
   if (w.profile) fd.append("profile", w.profile);
   if (w.reasoning) fd.append("reasoning", w.reasoning);
   if (w.qa) fd.append("qa", w.qa);
+  if (w.doubleCheckMode && w.doubleCheckMode !== "off") fd.append("double_check", "full");
   fd.append("context_window", String(w.context ?? 3));
   try {
     const fetchOpts = { method: "POST", body: fd };
@@ -1360,6 +1421,15 @@ async function launchTranslation() {
   if (w.reasoning) fd.append("reasoning", w.reasoning);
   fd.append("concurrency", String(w.concurrency));
   fd.append("qa", w.qa);
+  if (w.doubleCheckMode && w.doubleCheckMode !== "off") {
+    fd.append("double_check", "full");
+    if (w.doubleCheckMode === "autofix") fd.append("double_check_auto_correct", "true");
+    if (w.reviewerProvider) fd.append("double_check_provider", w.reviewerProvider);
+    if (w.reviewerModel) fd.append("double_check_model", w.reviewerModel);
+    if (w.reviewerBaseUrl) fd.append("double_check_base_url", w.reviewerBaseUrl);
+    if (w.reviewerReasoning && w.reviewerReasoning !== "auto") fd.append("double_check_reasoning", w.reviewerReasoning);
+    if (w.reviewerApiKey) fd.append("double_check_api_key", w.reviewerApiKey);
+  }
   fd.append("context_window", String(w.context));
   if (w.validate) fd.append("validate_output", "true");
   if (w.apiKey) fd.append("api_key", w.apiKey);
@@ -1871,6 +1941,7 @@ async function renderProgress(stage) {
         <button type="button" class="btn btn-ghost btn-sm" id="resumebtn" ${canResume && !isRunning ? "" : "disabled"} onclick="bfJobControl('${esc(d.id)}','resume')">Resume</button>
         <button type="button" class="btn btn-ghost btn-sm" id="stopbtn" ${(isRunning || isPaused) ? "" : "disabled"} onclick="bfJobControl('${esc(d.id)}','stop')">Stop</button>
         <button type="button" class="btn ${hasUnresolved ? "btn-primary" : "btn-ghost"} btn-sm" onclick="bfGo('review',{selected:'${esc(d.id)}'})">Open review →</button>
+        ${!isRunning && !isPaused ? `<button type="button" class="btn btn-ghost btn-sm" id="prog-editorial-btn" onclick="bfOpenEditorialReview('${esc(d.id)}')">✦ Editorial review</button>` : ""}
         <button type="button" class="btn btn-ghost btn-sm" id="retrybtn" ${hasUnresolved ? "" : "disabled"} onclick="bfRetry('${esc(d.id)}')">Retry failed / needs-review</button>
       </div>
       <div class="prog-toast" id="toast"></div>
@@ -2411,18 +2482,51 @@ function bfReviewDraftInput(segmentId, blockId, value) {
     }
   }
 }
+function segEditorialFindings(seg) {
+  return ((seg && seg.findings) || []).filter(f => String(f.kind || "").startsWith("editorial_"));
+}
+function segApplicableEditorialRedlines(seg) {
+  return segEditorialFindings(seg).filter(f => f.block_id && f.suggested_translation && String(f.suggested_translation).trim());
+}
+function docEditorialStats(doc) {
+  const segs = (doc && doc.segments) || [];
+  let totalFindings = 0, segmentsWithFindings = 0, applicableHigh = 0, applicableAll = 0;
+  for (const s of segs) {
+    const ef = segEditorialFindings(s);
+    if (ef.length) {
+      segmentsWithFindings += 1;
+      totalFindings += ef.length;
+      for (const f of ef) {
+        if (f.block_id && f.suggested_translation && String(f.suggested_translation).trim()) {
+          applicableAll += 1;
+          if (f.severity === "error" || f.severity === "high") applicableHigh += 1;
+        }
+      }
+    }
+  }
+  return { totalFindings, segmentsWithFindings, applicableHigh, applicableAll };
+}
 function segTag(seg, flagged, hasDraft) {
   if (hasDraft) return { label:"draft", cls:"warn" };
   if (flagged) return { label:"Flagged", cls:"bad" };
+  const ef = segEditorialFindings(seg);
+  if (ef.length) {
+    const hasHigh = ef.some(f => f.severity === "error" || f.severity === "high");
+    return { label: ef.length === 1 ? "redline" : `${ef.length} redlines`, cls: hasHigh ? "bad" : "warn" };
+  }
   if (seg.human_corrected) return { label:"corrected", cls:"" };
   if (seg.status === "retry_pending") return { label:"queued", cls:"warn" };
   if (seg.status === "failed") return { label:"failed", cls:"bad" };
   if (seg.status === "needs_review") return { label:"review", cls:"warn" };
-  if ((seg.soft_warnings || []).length) return { label:"check", cls:"warn" };
+  if ((seg.soft_warnings || []).length || (seg.findings || []).length) return { label:"check", cls:"warn" };
   return { label:"ok", cls:"" };
 }
 function segNeedsCheck(seg) {
-  return Boolean((seg.soft_warnings || []).length || (seg.status !== "succeeded" && seg.status !== "skipped_cached"));
+  return Boolean((seg.soft_warnings || []).length || (seg.findings || []).length || (seg.status !== "succeeded" && seg.status !== "skipped_cached"));
+}
+function bfOpenEditorialReview(jobId) {
+  App.openEditorialOnReview = true;
+  bfGo("review", { selected: jobId });
 }
 
 function reviewDocCounts(doc) {
@@ -2472,26 +2576,56 @@ async function renderReview(stage) {
   const id = App.selected;
   if (!id) { placeholder(stage, "Review studio", "Side-by-side source and translation editor."); return; }
   stage.innerHTML = `<div class="review"><div class="rev-empty">Loading review…</div></div>`;
-  let doc, jobMeta = null;
+  let doc, jobMeta = null, edStatus = null;
   try {
-    const [r, jr] = await Promise.all([
+    const [r, jr, er] = await Promise.all([
       bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review"),
       bfFetch("/api/jobs/" + encodeURIComponent(id)).catch(() => null),
+      bfFetch("/api/jobs/" + encodeURIComponent(id) + "/editorial-review").catch(() => null),
     ]);
     doc = await r.json();
     if (!r.ok) { stage.innerHTML = `<div class="wrap"><div class="empty">${esc(doc.error || "Review is not available for this job.")}</div></div>`; return; }
     if (jr && jr.ok) jobMeta = await jr.json();
+    if (er && er.ok) edStatus = await er.json().catch(() => null);
   } catch (e) { stage.innerHTML = `<div class="wrap"><div class="empty">Could not load review.</div></div>`; return; }
 
   const segs = doc.segments || [];
   const savedIdx = App.reviewPositions[id] != null ? Math.min(Math.max(0, App.reviewPositions[id]), Math.max(0, segs.length - 1)) : 0;
+  const openDrawer = Boolean(App.openEditorialOnReview);
+  App.openEditorialOnReview = false;
+  const edProv = (edStatus && edStatus.persisted && edStatus.persisted.provider) || doc.provider || "deepseek";
+  const edOpt = providerOption(edProv);
+  const edModel = (edStatus && edStatus.persisted && edStatus.persisted.model)
+    || (edProv === doc.provider ? doc.model : (edOpt.default_model || (edOpt.models || [])[0] || ""));
+  const edReasoning = (edStatus && edStatus.persisted && edStatus.persisted.reasoning_mode) || "auto";
+
   App.review = {
     jobId: id, doc, jobMeta, idx: savedIdx, filter: "all", search: "",
     hintOpen: false, hintText: "", notice: "", canResume: false, resumeKeyPrompt: null,
     drafts: reviewDraftsFor(id),
+    editorial: {
+      open: openDrawer,
+      provider: edProv,
+      model: edModel,
+      baseUrl: "",
+      apiKey: "",
+      reasoning: edReasoning,
+      autoFix: "off",
+      consistencyPass: true,
+      modelSearch: "",
+      modelTab: "all",
+      starting: false,
+      busy: false,
+      error: "",
+      needsKeyPrompt: null,
+      live: (edStatus && edStatus.live) || null,
+      persisted: (edStatus && edStatus.persisted) || null,
+    },
   };
   syncReviewJobMeta(id, doc, jobMeta);
   drawReview(true);
+  if (openDrawer) loadEditorialModels(edProv, false);
+  if (App.review.editorial.live && App.review.editorial.live.status === "running") pollEditorialReview(id);
   if (jobMeta && jobMeta.status === "running") refreshReviewWhileRunning(id, 0);
 }
 async function refreshReviewWhileRunning(id, attempt) {
@@ -2715,6 +2849,7 @@ function buildReviewMetaAndFiltersHtml(R) {
   const doc = R.doc, segs = doc.segments || [];
   const flaggedCount = segs.filter(seg => seg.flagged).length;
   const checkCount = segs.filter(segNeedsCheck).length;
+  const edStats = docEditorialStats(doc);
   const failedCount = segs.filter(seg => seg.status === "failed").length;
   const reviewCount = segs.filter(seg => seg.status === "needs_review").length;
   const retryQueuedCount = segs.filter(seg => seg.status === "retry_pending").length;
@@ -2734,7 +2869,20 @@ function buildReviewMetaAndFiltersHtml(R) {
          </div>
        </div>`
     : "";
-  const filters = [["all", `All ${segs.length}`], ["warnings", `To check ${checkCount}`], ["flagged", `Flagged ${flaggedCount}`]];
+  const filters = [["all", `All ${segs.length}`], ["warnings", `To check ${checkCount}`]];
+  if (edStats.segmentsWithFindings > 0) filters.push(["editorial", `Redlines ${edStats.segmentsWithFindings}`]);
+  filters.push(["flagged", `Flagged ${flaggedCount}`]);
+  const ed = R.editorial || {};
+  const edLive = ed.live;
+  const edRunning = Boolean(edLive && edLive.status === "running");
+  const isJobActive = Boolean(R.jobMeta && (R.jobMeta.status === "running" || R.jobMeta.status === "paused"));
+  const edBoxHtml = `<div class="rev-ed-sidebar" id="rev-editorial-box">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+      <button type="button" class="btn ${ed.open ? "btn-primary" : "btn-ghost"} btn-sm" id="rev-editorial-toggle" ${isJobActive ? "disabled" : ""} onclick="bfToggleEditorialDrawer()">${edRunning ? "✦ Reviewing…" : (doc.editorial_review ? "✦ Re-run editorial review" : "✦ Run editorial review")}</button>
+      ${edStats.applicableHigh > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="rev-apply-high-sidebar" ${ed.busy ? "disabled" : ""} onclick="bfApplyAllHighEditorial()">Apply high (${edStats.applicableHigh})</button>` : ""}
+    </div>
+    ${edRunning ? `<div class="m" id="rev-ed-live-meta" style="margin-top:6px">${esc(editorialLiveProgressText(edLive))} <button type="button" class="btn btn-subtle btn-sm" onclick="bfCancelEditorialReview()" style="margin-left:4px">Cancel</button></div>` : ""}
+  </div>`;
   const hasBookBar = !!$("#bookbar");
   const dlHtml = !hasBookBar && R.jobMeta && R.jobMeta.output_exists && R.jobMeta.download_url
     ? `<div style="margin-top:8px"><a class="btn btn-primary btn-sm" id="rev-download-epub" href="${esc(R.jobMeta.download_url)}" download="${esc(R.jobMeta.download_filename || "book.epub")}">${R.jobMeta.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a></div>`
@@ -2744,6 +2892,7 @@ function buildReviewMetaAndFiltersHtml(R) {
       <div class="m">${segs.length} segments · Saved checkpoints: ${fmtCost(doc.totals && doc.totals.estimated_cost_usd)}</div>
       ${R.jobMeta && R.jobMeta.output_path ? `<div class="m" id="rev-output-path" title="${esc(R.jobMeta.output_path)}">Output: ${esc(baseFilename(R.jobMeta.output_path) || R.jobMeta.output_path)}</div>` : ""}
       ${dlHtml}
+      ${edBoxHtml}
       ${unresolvedSummary}`,
     filtersHtml: filters.map(([f, l]) =>
       `<button type="button" class="rev-filter ${R.filter === f ? "on" : ""}" aria-pressed="${R.filter === f ? "true" : "false"}" onclick="bfReviewFilter('${f}')">${esc(l)}</button>`).join(""),
@@ -2756,6 +2905,7 @@ function buildReviewRowsHtml(R) {
   const visible = segs.map((s, i) => ({ s, i })).filter(({ s }) => {
     if (R.filter === "flagged" && !s.flagged) return false;
     if (R.filter === "warnings" && !segNeedsCheck(s)) return false;
+    if (R.filter === "editorial" && !segEditorialFindings(s).length) return false;
     if (q) {
       const hay = [s.chapter_title, s.chapter_id, stripMarkers(s.source_text), stripMarkers(s.target_text)].join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
@@ -2850,6 +3000,9 @@ function buildReviewMainHtml(R) {
       </div>
     </div>
     <div class="rev-scroll scr" id="rev-scroll">
+      ${buildEditorialDrawerHtml(R)}
+      ${buildEditorialSummaryBannerHtml(R)}
+      ${buildSegmentFindingsHtml(R, cur)}
       ${warningBanner}
       <div class="rev-col-heads">
         <div class="rev-col-head">Source · ${esc(doc.source_language || "auto")}</div>
@@ -2909,6 +3062,475 @@ function drawReview(fullRebuild, scrollActiveIntoView) {
     </div>
     <div class="rev-main" id="rev-main">${mainHtml}</div>
   </div>`;
+}
+
+/* ---------------- Editorial Reviewer Studio Helpers ---------------- */
+function editorialLiveProgressText(live) {
+  if (!live) return "";
+  const stage = live.stage === "consistency" ? "Pass 1/2: Whole-book consistency" : (live.stage === "audit" ? "Pass 2/2: Semantic & prose audit" : live.stage || "Running");
+  const chunkInfo = live.total_chunks > 0 ? ` (${live.completed_chunks || 0}/${live.total_chunks})` : "";
+  const foundInfo = live.findings_so_far ? ` · ${live.findings_so_far} finding${live.findings_so_far === 1 ? "" : "s"}` : "";
+  return `${stage}${chunkInfo}${foundInfo}`;
+}
+function editorialModelsSlot(ed) {
+  const key = `${ed.provider || ""}\u001f${ed.provider === "openai-compatible" ? (ed.baseUrl || "").trim() : ""}`;
+  return App.providerModels[key] || {
+    loading: false,
+    source: ed.provider === "mock" ? "built-in" : "curated",
+    liveCount: 0,
+    note: "",
+    items: fallbackProviderModelItems(ed.provider),
+    fetched: false,
+  };
+}
+function buildEditorialModelCardsHtml(ed, items) {
+  const filtered = filterProviderModels(items, ed.modelSearch, ed.modelTab);
+  const query = (ed.modelSearch || "").trim();
+  if (!filtered.length) {
+    return `<div class="model-empty">
+      <div>No models match <b>${esc(query || "this filter")}</b>.</div>
+      ${query ? `<button type="button" class="btn btn-primary btn-sm" data-model-id="${esc(query)}" onclick="bfEdPickModel(this.dataset.modelId)">Use "${esc(shorten(query, 44))}"</button>` : ""}
+    </div>`;
+  }
+  return `<div class="modelcards">${filtered.map(m => {
+    const selected = ed.model === m.id;
+    const hasDisplayName = Boolean(m.name && m.name.toLowerCase() !== m.id.toLowerCase());
+    const ctxTag = fmtContextLength(m.context_length);
+    const priceTag = fmtModelPriceTag(m);
+    const badges = [
+      selected ? `<span class="model-tag sel">Selected</span>` : "",
+      m.curated ? `<span class="model-tag rec">Recommended</span>` : "",
+      ctxTag ? `<span class="model-tag">${esc(ctxTag)}</span>` : "",
+      priceTag ? `<span class="model-tag">${esc(priceTag)}</span>` : "",
+    ].filter(Boolean).join("");
+    return `<button type="button" class="modelcard ${selected ? "on" : ""}" aria-pressed="${selected ? "true" : "false"}" data-model-id="${esc(m.id)}" onclick="bfEdPickModel(this.dataset.modelId)">
+      <div class="modelcard-top"><div class="ml${hasDisplayName ? "" : " mono-only"}">${esc(hasDisplayName ? m.name : m.id)}</div></div>
+      ${hasDisplayName ? `<div class="modelcard-id">${esc(m.id)}</div>` : ""}
+      ${badges ? `<div class="modelcard-meta">${badges}</div>` : ""}
+    </button>`;
+  }).join("")}</div>`;
+}
+function buildEditorialDrawerHtml(R) {
+  const ed = R && R.editorial;
+  if (!ed || !ed.open) return "";
+  const opt = providerOption(ed.provider);
+  const slot = editorialModelsSlot(ed);
+  const items = (slot.items && slot.items.length) ? slot.items : fallbackProviderModelItems(ed.provider);
+  const filtered = filterProviderModels(items, ed.modelSearch, ed.modelTab);
+  const needsKey = (opt.requires_key === true && App.providerKeys[ed.provider] !== true) || Boolean(ed.needsKeyPrompt);
+  const needsBase = opt.requires_base_url === true;
+  const live = ed.live;
+  const isRunning = Boolean(live && live.status === "running");
+  const autoFixModes = [
+    ["off", "Review-first (suggest redlines)"],
+    ["high", "Auto-fix high severity"],
+    ["all", "Auto-fix all"],
+  ];
+  return `<div class="rev-ed-drawer" id="rev-ed-drawer">
+    <div class="rev-ed-drawer-head">
+      <div>
+        <div class="rev-ed-title">✦ Smart Editorial Reviewer</div>
+        <div class="rev-ed-sub">Pass 1 scans the entire book for cross-chapter consistency, transliteration, and punctuation drift; Pass 2 audits prose and generates marker-safe 1-click redlines.</div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="bfToggleEditorialDrawer()">Close</button>
+    </div>
+    ${isRunning ? `<div class="rev-ed-running" id="rev-ed-running">
+      <div><b>${esc(editorialLiveProgressText(live))}</b> · <span class="mono">${esc(live.provider)} / ${esc(live.model)}</span></div>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="bfCancelEditorialReview()">Cancel review</button>
+    </div>` : ""}
+    <div class="field-label" style="margin-top:10px">Reviewer provider</div>
+    <div class="chips" style="margin-bottom:12px">${(App.options.providers || []).map(p =>
+      `<button type="button" class="chip ${ed.provider === p.id ? "on" : ""}" aria-pressed="${ed.provider === p.id ? "true" : "false"}" onclick="bfEdProvider('${esc(p.id)}')">${esc(p.label || p.id)}</button>`).join("")}</div>
+    ${needsBase ? `<label class="field-label" for="ed-base-url">Reviewer base URL</label><input class="inp" id="ed-base-url" placeholder="https://api.example.com/v1" value="${esc(ed.baseUrl || "")}" onchange="App.review.editorial.baseUrl=this.value.trim();loadEditorialModels(App.review.editorial.provider,true)" style="margin-bottom:10px">` : ""}
+    ${needsKey ? `<label class="field-label" for="ed-api-key">API key (${esc(opt.label || ed.provider)})</label><input class="inp" id="ed-api-key" type="password" autocomplete="off" placeholder="Paste API key (kept in memory for this session only)" value="${esc(ed.apiKey || "")}" oninput="App.review.editorial.apiKey=this.value" onchange="loadEditorialModels(App.review.editorial.provider,true)" style="margin-bottom:10px">` : ""}
+    <div class="model-picker" style="margin-bottom:12px">
+      <div class="model-picker-head">
+        <div class="model-picker-title">
+          <span class="field-label">Reviewer model · ${esc(opt.label || opt.id)}</span>
+          <span id="ed-model-source">${buildModelPickerStatusHtml(slot, opt)}</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="ed-model-refresh" ${slot.loading ? "disabled" : ""} onclick="bfEdRefreshModels()">${slot.loading ? "Refreshing…" : "↻ Refresh"}</button>
+      </div>
+      <div class="model-search-bar">
+        <div class="model-search-wrap">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input class="inp model-search-inp" id="ed-model-search" type="search" aria-label="Search reviewer models" placeholder="Search ${num(items.length)} models (e.g. claude, gemini, gpt, deepseek)…" value="${esc(ed.modelSearch || "")}" oninput="bfEdModelSearch(this.value)">
+        </div>
+      </div>
+      <div class="model-picker-meta" id="ed-model-count"><span>Showing ${num(filtered.length)} of ${num(items.length)} models · Selected: <b>${esc(ed.model || "default")}</b></span></div>
+      <div class="model-browser scr compact" id="ed-model-browser">${buildEditorialModelCardsHtml(ed, items)}</div>
+      <div class="model-custom-row">
+        <label for="ed-model-id">Model ID</label>
+        <input class="inp" id="ed-model-id" value="${esc(ed.model || "")}" placeholder="provider/model-id" oninput="App.review.editorial.model=this.value.trim()">
+      </div>
+    </div>
+    <div class="rev-ed-opts">
+      <div>
+        <div class="field-label">Reasoning / thinking</div>
+        <div class="chips">${REASONING_MODES.map(m =>
+          `<button type="button" class="chip ${(ed.reasoning || "auto") === m.id ? "on" : ""}" onclick="bfEdReasoning('${m.id}')">${esc(m.label)}</button>`).join("")}</div>
+      </div>
+      <div>
+        <div class="field-label">Action mode</div>
+        <div class="chips">${autoFixModes.map(([id, label]) =>
+          `<button type="button" class="chip ${(ed.autoFix || "off") === id ? "on" : ""}" onclick="bfEdAutoFix('${id}')">${esc(label)}</button>`).join("")}</div>
+      </div>
+    </div>
+    <label class="audio-check" style="margin:10px 0"><input type="checkbox" id="ed-consistency" ${ed.consistencyPass !== false ? "checked" : ""} onchange="App.review.editorial.consistencyPass=this.checked"> Include Pass 1 whole-book consistency scan (proper nouns, terminology, quotes)</label>
+    <div class="rev-ed-foot">
+      <button type="button" class="btn btn-primary" id="ed-start-btn" ${(isRunning || ed.starting) ? "disabled" : ""} onclick="bfStartEditorialReview()">${isRunning ? "Review in progress…" : (ed.starting ? "Starting…" : "Start editorial review")}</button>
+      <span class="rev-save-status" id="ed-status-msg" style="${ed.error ? "color:var(--danger)" : ""}">${esc(ed.error || "")}</span>
+    </div>
+  </div>`;
+}
+function buildEditorialSummaryBannerHtml(R) {
+  const doc = R && R.doc;
+  const rev = doc && doc.editorial_review;
+  const ed = R && R.editorial || {};
+  const live = ed.live;
+  if (!rev && !(live && live.status === "failed")) return "";
+  if (!rev && live && live.status === "failed") {
+    return `<div class="rev-ed-summary failed"><b>Editorial review failed:</b> ${esc(live.error || "unknown error")}</div>`;
+  }
+  const edStats = docEditorialStats(doc);
+  const rules = rev.consistency_rules || [];
+  const costText = rev.cost_estimate != null ? ` · ${fmtEstimatePrice(rev.cost_estimate)}` : "";
+  const reasoningTag = rev.reasoning_mode ? ` · reasoning ${esc(rev.reasoning_mode)}` : "";
+  return `<div class="rev-ed-summary" id="rev-ed-summary">
+    <div class="rev-ed-summary-top">
+      <div>
+        <div class="rev-ed-summary-title">✦ Editorial review · <span class="mono">${esc(rev.provider)} / ${esc(rev.model)}</span>${reasoningTag}${costText}</div>
+        ${rev.summary ? `<div class="rev-ed-summary-prose">${esc(rev.summary)}</div>` : ""}
+        <div class="rev-ed-summary-meta">${num(rev.findings_count || 0)} finding${rev.findings_count === 1 ? "" : "s"} found (${num(rev.high_severity_count || 0)} high) · ${num(edStats.totalFindings)} remaining${rev.auto_fixed_count ? ` · ${num(rev.auto_fixed_count)} auto-fixed` : ""}</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        ${edStats.applicableHigh > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="rev-apply-high-btn" ${ed.busy ? "disabled" : ""} onclick="bfApplyAllHighEditorial()">Apply all high-severity fixes (${edStats.applicableHigh})</button>` : ""}
+        ${edStats.segmentsWithFindings > 0 && R.filter !== "editorial" ? `<button type="button" class="btn btn-ghost btn-sm" onclick="bfReviewFilter('editorial')">Show redlines (${edStats.segmentsWithFindings})</button>` : ""}
+      </div>
+    </div>
+    ${rules.length ? `<details class="rev-ed-rules">
+      <summary>Book-wide consistency sheet (${rules.length} canonical rule${rules.length === 1 ? "" : "s"})</summary>
+      <div class="rev-ed-rules-list">${rules.map(r => `<div class="rev-ed-rule">
+        <b>${esc(r.topic)}</b> → <code>${esc(r.canonical_form)}</code>
+        ${(r.variants_found && r.variants_found.length) ? `<span class="rev-ed-variants">variants: ${esc(r.variants_found.join(", "))}</span>` : ""}
+        ${r.guidance ? `<div class="rev-ed-rule-g">${esc(r.guidance)}</div>` : ""}
+      </div>`).join("")}</div>
+    </details>` : ""}
+  </div>`;
+}
+function fmtFindingKindLabel(kind) {
+  return String(kind || "note")
+    .replace(/^editorial_/, "")
+    .replace(/^llm_/, "")
+    .replace(/_/g, " ");
+}
+function buildSegmentFindingsHtml(R, seg) {
+  const findings = (seg && seg.findings) || [];
+  if (!findings.length) return "";
+  const busy = Boolean(R.editorial && R.editorial.busy);
+  return `<div class="rev-findings" id="rev-findings">
+    ${findings.map(f => {
+      const isHigh = f.severity === "error" || f.severity === "high";
+      const isEditorial = String(f.kind || "").startsWith("editorial_");
+      const hasSugg = Boolean(f.block_id && f.suggested_translation && String(f.suggested_translation).trim());
+      return `<div class="rev-finding ${isHigh ? "high" : "med"}" data-finding-id="${esc(f.id || "")}">
+        <div class="rev-finding-head">
+          <span class="badge ${isHigh ? "failed" : "warn"}">${isHigh ? "High" : "Note"}</span>
+          <span class="rev-finding-kind">${esc(fmtFindingKindLabel(f.kind))}</span>
+          ${f.block_id ? `<span class="rev-block-id" style="margin:0">${esc(f.block_id)}</span>` : ""}
+          ${f.reviewer_model ? `<span class="mono" style="font-size:11px;color:var(--faint);margin-left:auto">${esc(f.reviewer_model)}</span>` : ""}
+        </div>
+        <div class="rev-finding-msg">${esc(f.message || "")}</div>
+        ${(f.source_excerpt || f.translation_excerpt) ? `<div class="rev-finding-excerpts">
+          ${f.source_excerpt ? `<div><span>Source:</span> ${esc(f.source_excerpt)}</div>` : ""}
+          ${f.translation_excerpt ? `<div><span>Current:</span> ${esc(f.translation_excerpt)}</div>` : ""}
+        </div>` : ""}
+        ${hasSugg ? `<div class="rev-finding-sugg">
+          <div class="rev-finding-sugg-lbl">Suggested marker-safe redline</div>
+          <div class="rev-finding-sugg-txt">${esc(f.suggested_translation)}</div>
+          <div class="rev-finding-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-apply-finding="${esc(f.id)}" ${busy ? "disabled" : ""} onclick="bfApplyEditorialFinding('${esc(f.id)}')">Apply suggestion</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="bfLoadSuggestionIntoEditor('${esc(seg.segment_id)}','${esc(f.block_id)}','${esc(f.id)}')">Copy into editor</button>
+            <button type="button" class="btn btn-subtle btn-sm" ${busy ? "disabled" : ""} onclick="bfDismissEditorialFinding('${esc(f.id)}')">Dismiss</button>
+          </div>
+        </div>` : (isEditorial && f.id ? `<div class="rev-finding-actions" style="margin-top:8px"><button type="button" class="btn btn-subtle btn-sm" ${busy ? "disabled" : ""} onclick="bfDismissEditorialFinding('${esc(f.id)}')">Dismiss</button></div>` : "")}
+      </div>`;
+    }).join("")}
+  </div>`;
+}
+function bfToggleEditorialDrawer() {
+  const R = App.review; if (!R || !R.editorial) return;
+  R.editorial.open = !R.editorial.open;
+  drawReview(false);
+  if (R.editorial.open) loadEditorialModels(R.editorial.provider, false);
+}
+function bfEdProvider(provId) {
+  const R = App.review; if (!R || !R.editorial) return;
+  const ed = R.editorial;
+  ed.provider = provId;
+  ed.modelSearch = "";
+  ed.error = "";
+  ed.needsKeyPrompt = null;
+  const opt = providerOption(provId);
+  ed.model = opt.default_model || (opt.models || [])[0] || "";
+  drawReview(false);
+  loadEditorialModels(provId, false);
+}
+function bfEdPickModel(modelId) {
+  const R = App.review; if (!R || !R.editorial || !modelId) return;
+  R.editorial.model = String(modelId).trim();
+  const inp = $("#ed-model-id"); if (inp) inp.value = R.editorial.model;
+  updateEditorialModelPickerView();
+}
+function bfEdModelSearch(q) {
+  const R = App.review; if (!R || !R.editorial) return;
+  R.editorial.modelSearch = String(q || "");
+  updateEditorialModelPickerView();
+}
+function bfEdRefreshModels() {
+  const R = App.review; if (!R || !R.editorial) return;
+  loadEditorialModels(R.editorial.provider, true);
+}
+function bfEdReasoning(mode) {
+  const R = App.review; if (!R || !R.editorial) return;
+  R.editorial.reasoning = mode;
+  drawReview(false);
+}
+function bfEdAutoFix(mode) {
+  const R = App.review; if (!R || !R.editorial) return;
+  R.editorial.autoFix = mode;
+  drawReview(false);
+}
+function updateEditorialModelPickerView() {
+  const R = App.review; if (!R || !R.editorial || !R.editorial.open) return;
+  const ed = R.editorial, opt = providerOption(ed.provider), slot = editorialModelsSlot(ed);
+  const items = (slot.items && slot.items.length) ? slot.items : fallbackProviderModelItems(ed.provider);
+  const filtered = filterProviderModels(items, ed.modelSearch, ed.modelTab);
+  const src = $("#ed-model-source"); if (src) src.innerHTML = buildModelPickerStatusHtml(slot, opt);
+  const cnt = $("#ed-model-count"); if (cnt) cnt.innerHTML = `<span>Showing ${num(filtered.length)} of ${num(items.length)} models · Selected: <b>${esc(ed.model || "default")}</b></span>`;
+  const br = $("#ed-model-browser"); if (br) br.innerHTML = buildEditorialModelCardsHtml(ed, items);
+  const ref = $("#ed-model-refresh"); if (ref) { ref.disabled = !!slot.loading; ref.textContent = slot.loading ? "Refreshing…" : "↻ Refresh"; }
+}
+async function loadEditorialModels(providerId, forceRefresh) {
+  const R = App.review; if (!R || !R.editorial) return;
+  const ed = R.editorial;
+  const provider = providerId || ed.provider;
+  if (!provider) return;
+  const key = `${provider}\u001f${provider === "openai-compatible" ? (ed.baseUrl || "").trim() : ""}`;
+  const existing = App.providerModels[key];
+  if (!forceRefresh && existing && (existing.loading || existing.fetched)) {
+    updateEditorialModelPickerView();
+    return;
+  }
+  const fallbackItems = (existing && existing.items && existing.items.length) ? existing.items : fallbackProviderModelItems(provider);
+  App.providerModels[key] = { loading: true, source: "curated", liveCount: 0, note: "", items: fallbackItems, fetched: false };
+  updateEditorialModelPickerView();
+  try {
+    const payload = { provider, refresh: !!forceRefresh };
+    if (provider === "openai-compatible" && ed.baseUrl) payload.base_url = ed.baseUrl;
+    if (provider !== "mock" && ed.apiKey) payload.api_key = ed.apiKey;
+    const response = await bfFetch("/api/providers/models", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && Array.isArray(data.models) && data.models.length) {
+      App.providerModels[key] = { loading: false, source: data.source || "live", liveCount: Number(data.live_count || 0), note: data.note || "", items: data.models, fetched: true };
+    } else {
+      App.providerModels[key] = { loading: false, source: "curated", liveCount: 0, note: data.error || "", items: fallbackItems, fetched: true };
+    }
+  } catch (e) {
+    App.providerModels[key] = { loading: false, source: "curated", liveCount: 0, note: "", items: fallbackItems, fetched: true };
+  }
+  updateEditorialModelPickerView();
+}
+async function bfStartEditorialReview() {
+  const R = App.review, id = App.selected;
+  if (!R || !R.editorial || !id) return;
+  const ed = R.editorial;
+  const modelEl = $("#ed-model-id"); if (modelEl && modelEl.value.trim()) ed.model = modelEl.value.trim();
+  const baseEl = $("#ed-base-url"); if (baseEl) ed.baseUrl = baseEl.value.trim();
+  const keyEl = $("#ed-api-key"); if (keyEl) ed.apiKey = keyEl.value;
+  ed.starting = true; ed.error = ""; ed.needsKeyPrompt = null;
+  drawReview(false);
+  try {
+    const payload = {
+      provider: ed.provider,
+      model: ed.model || undefined,
+      base_url: ed.baseUrl || undefined,
+      api_key: ed.apiKey || undefined,
+      reasoning: ed.reasoning || "auto",
+      auto_fix: ed.autoFix || "off",
+      consistency_pass: ed.consistencyPass !== false,
+    };
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/editorial-review`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      ed.error = body.error || "Could not start editorial review";
+      if (body.requires_api_key) ed.needsKeyPrompt = body;
+      ed.starting = false;
+      drawReview(false);
+      return;
+    }
+    ed.apiKey = "";
+    ed.starting = false;
+    ed.live = {
+      status: "running",
+      stage: ed.consistencyPass !== false ? "consistency" : "audit",
+      completed_chunks: 0,
+      total_chunks: 1,
+      findings_so_far: 0,
+      provider: body.provider || ed.provider,
+      model: body.model || ed.model,
+      reasoning: body.reasoning || ed.reasoning,
+    };
+    await loadProviderStatus();
+    drawReview(false);
+    pollEditorialReview(id);
+  } catch (e) {
+    ed.starting = false;
+    ed.error = e.message || "Could not start editorial review";
+    drawReview(false);
+  }
+}
+async function bfCancelEditorialReview() {
+  const id = App.selected; if (!id) return;
+  try {
+    await bfFetch(`/api/jobs/${encodeURIComponent(id)}/editorial-review/cancel`, { method: "POST" });
+  } catch (_) {}
+}
+async function pollEditorialReview(id) {
+  if (App.screen !== "review" || App.selected !== id || !App.review || App.review.jobId !== id) return;
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/editorial-review`);
+    if (!r.ok) return;
+    const data = await r.json();
+    if (App.screen !== "review" || App.selected !== id || !App.review || App.review.jobId !== id) return;
+    const R = App.review;
+    R.editorial.live = data.live || null;
+    R.editorial.persisted = data.persisted || null;
+    if (data.live && data.live.status === "running") {
+      const meta = $("#rev-ed-live-meta");
+      if (meta) meta.innerHTML = `${esc(editorialLiveProgressText(data.live))} <button type="button" class="btn btn-subtle btn-sm" onclick="bfCancelEditorialReview()" style="margin-left:4px">Cancel</button>`;
+      const runBox = $("#rev-ed-running");
+      if (runBox) runBox.innerHTML = `<div><b>${esc(editorialLiveProgressText(data.live))}</b> · <span class="mono">${esc(data.live.provider)} / ${esc(data.live.model)}</span></div><button type="button" class="btn btn-ghost btn-sm" onclick="bfCancelEditorialReview()">Cancel review</button>`;
+      setTimeout(() => pollEditorialReview(id), 1100);
+      return;
+    }
+    // Finished (completed, failed, or cancelled) — refresh review doc to surface redlines!
+    const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review");
+    if (refreshed.ok) R.doc = await refreshed.json();
+    if (data.live && data.live.status === "completed") {
+      const out = data.live.outcome || {};
+      R.editorial.open = false;
+      R.notice = `Editorial review complete · ${out.findings_count || 0} finding(s)${out.auto_fixed_blocks ? `, ${out.auto_fixed_blocks} auto-fixed` : ""}.`;
+      const stats = docEditorialStats(R.doc);
+      if (stats.segmentsWithFindings > 0) {
+        R.filter = "editorial";
+        const firstIdx = (R.doc.segments || []).findIndex(s => segEditorialFindings(s).length > 0);
+        if (firstIdx >= 0) R.idx = firstIdx;
+      }
+    } else if (data.live && data.live.error) {
+      R.editorial.error = data.live.error;
+    }
+    syncReviewJobMeta(id, R.doc, R.jobMeta);
+    drawReview(false);
+  } catch (_) {}
+}
+function bfLoadSuggestionIntoEditor(segmentId, blockId, findingId) {
+  const R = App.review; if (!R || !R.doc) return;
+  const seg = (R.doc.segments || []).find(s => s.segment_id === segmentId);
+  const finding = seg && (seg.findings || []).find(f => f.id === findingId);
+  if (!finding || !finding.suggested_translation) return;
+  bfReviewDraftInput(segmentId, blockId, finding.suggested_translation);
+  const el = $(`#rev-edit-${blockId}`);
+  if (el) { el.value = finding.suggested_translation; el.focus(); }
+  const status = $("#rev-save-status");
+  if (status) status.textContent = "Suggestion copied into editor — click Save & rebuild when ready.";
+}
+async function bfApplyEditorialFinding(findingId) {
+  const R = App.review, id = App.selected;
+  if (!R || !id || !findingId) return;
+  R.editorial.busy = true;
+  const status = $("#rev-save-status");
+  if (status) status.textContent = "Applying suggestion and rebuilding EPUB…";
+  drawReview(false);
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/findings/${encodeURIComponent(findingId)}/apply`, { method: "POST" });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error || "Could not apply suggestion");
+    if (App.validation) delete App.validation[id];
+    if (body.output_path || body.output_sha256 || body.download_url) {
+      R.jobMeta = Object.assign({}, R.jobMeta || {}, {
+        status: body.job_status || (R.jobMeta && R.jobMeta.status),
+        output_path: body.output_path || (R.jobMeta && R.jobMeta.output_path),
+        output_exists: body.output_exists != null ? body.output_exists : (R.jobMeta && R.jobMeta.output_exists),
+        output_is_draft: body.output_is_draft != null ? body.output_is_draft : (R.jobMeta && R.jobMeta.output_is_draft),
+        download_url: body.download_url != null ? body.download_url : (R.jobMeta && R.jobMeta.download_url),
+        download_filename: body.download_filename || (R.jobMeta && R.jobMeta.download_filename),
+        output_sha256: body.output_sha256 || (R.jobMeta && R.jobMeta.output_sha256),
+      });
+    }
+    const seg = R.doc.segments && R.doc.segments[R.idx];
+    if (seg && R.drafts) delete R.drafts[seg.segment_id];
+    const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review");
+    if (refreshed.ok) R.doc = await refreshed.json();
+    R.notice = `Suggestion applied & EPUB rebuilt (${body.remaining_editorial_findings || 0} redline${body.remaining_editorial_findings === 1 ? "" : "s"} left).`;
+    syncReviewJobMeta(id, R.doc, R.jobMeta);
+  } catch (e) {
+    R.notice = e.message || "Could not apply suggestion";
+  } finally {
+    if (App.review && App.review.editorial) App.review.editorial.busy = false;
+    drawReview(false);
+  }
+}
+async function bfApplyAllHighEditorial() {
+  const R = App.review, id = App.selected;
+  if (!R || !id) return;
+  R.editorial.busy = true;
+  const status = $("#rev-save-status");
+  if (status) status.textContent = "Applying all high-severity suggestions and rebuilding EPUB…";
+  drawReview(false);
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/editorial-review/apply-high`, { method: "POST" });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error || "Could not apply high-severity suggestions");
+    if (App.validation) delete App.validation[id];
+    if (body.output_path || body.output_sha256 || body.download_url) {
+      R.jobMeta = Object.assign({}, R.jobMeta || {}, {
+        status: body.job_status || (R.jobMeta && R.jobMeta.status),
+        output_path: body.output_path || (R.jobMeta && R.jobMeta.output_path),
+        output_exists: body.output_exists != null ? body.output_exists : (R.jobMeta && R.jobMeta.output_exists),
+        output_is_draft: body.output_is_draft != null ? body.output_is_draft : (R.jobMeta && R.jobMeta.output_is_draft),
+        download_url: body.download_url != null ? body.download_url : (R.jobMeta && R.jobMeta.download_url),
+        download_filename: body.download_filename || (R.jobMeta && R.jobMeta.download_filename),
+        output_sha256: body.output_sha256 || (R.jobMeta && R.jobMeta.output_sha256),
+      });
+    }
+    const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review");
+    if (refreshed.ok) R.doc = await refreshed.json();
+    R.notice = `Applied ${body.applied_blocks || 0} high-severity fix${body.applied_blocks === 1 ? "" : "es"} across ${body.updated_segments || 0} segment${body.updated_segments === 1 ? "" : "s"} & rebuilt EPUB.`;
+    syncReviewJobMeta(id, R.doc, R.jobMeta);
+  } catch (e) {
+    R.notice = e.message || "Could not apply high-severity fixes";
+  } finally {
+    if (App.review && App.review.editorial) App.review.editorial.busy = false;
+    drawReview(false);
+  }
+}
+async function bfDismissEditorialFinding(findingId) {
+  const R = App.review, id = App.selected;
+  if (!R || !id || !findingId) return;
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/findings/${encodeURIComponent(findingId)}/dismiss`, { method: "POST" });
+    if (!r.ok) return;
+    for (const seg of (R.doc.segments || [])) {
+      if (Array.isArray(seg.findings)) seg.findings = seg.findings.filter(f => f.id !== findingId);
+    }
+    R.notice = "Finding dismissed.";
+    drawReview(false);
+  } catch (_) {}
 }
 
 /* ---------------- Validation ---------------- */
