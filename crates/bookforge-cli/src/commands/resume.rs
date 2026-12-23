@@ -92,9 +92,14 @@ pub struct ResumeArgs {
     #[arg(long)]
     pub output: Option<PathBuf>,
 
-    /// Ask DeepSeek-family endpoints to disable thinking mode (adds the
-    /// provider-appropriate suppression parameter; ignored elsewhere).
-    #[arg(long, default_value_t = false)]
+    /// Control model reasoning / thinking mode (`auto`, `off`, `on`, `low`,
+    /// `medium`, `high`). Overrides the snapshot's saved reasoning setting.
+    #[arg(long, value_enum)]
+    pub reasoning: Option<bookforge_core::ReasoningMode>,
+
+    /// Ask DeepSeek-family endpoints to disable thinking mode (equivalent to
+    /// `--reasoning off`; kept for backward compatibility).
+    #[arg(long, default_value_t = false, conflicts_with = "reasoning")]
     pub no_thinking: bool,
 
     // --- finalize-stage flags previously translate-only (CLI-16) -----------
@@ -611,8 +616,10 @@ async fn run_pipeline(
     if let Some(value) = args.max_output_tokens {
         settings.provider.max_output_tokens = Some(value);
     }
-    if args.no_thinking {
-        settings.provider.thinking_disabled = true;
+    if let Some(mode) = args.reasoning {
+        settings.provider.reasoning_mode = mode;
+    } else if args.no_thinking {
+        settings.provider.reasoning_mode = bookforge_core::ReasoningMode::Off;
     }
     // Explicit finalize-stage flags ride on top of the snapshot baseline so a
     // resumed run finalizes with the same QA/double-check/fallback controls a
@@ -640,7 +647,8 @@ async fn run_pipeline(
         adaptive_batch_sizing: settings.batch.adaptive_sizing,
         adaptive_concurrency: settings.adaptive_concurrency,
         compact_prompts: settings.compact_prompts,
-        thinking_disabled: settings.provider.thinking_disabled,
+        thinking_disabled: settings.provider.reasoning_mode.is_disabled(),
+        reasoning_mode: Some(settings.provider.reasoning_mode),
         json_mode: format!("{:?}", settings.provider.json_mode),
         model_context_tokens: settings.provider.model_context_tokens,
         max_output_tokens: settings.provider.max_output_tokens,
@@ -1297,7 +1305,7 @@ fn openai_compatible_config_from_parts(
         }
         config.timeout_seconds = settings.provider.timeout_seconds;
         config.provider_max_attempts = provider_max_attempts;
-        config.thinking_disabled = settings.provider.thinking_disabled;
+        config.reasoning_mode = settings.provider.reasoning_mode;
         config.retry_after_policy = settings.provider.retry_after_policy;
         config.max_backoff_seconds = settings.provider.max_backoff_seconds;
         config.max_idle_per_host = settings.provider.max_idle_per_host;
@@ -1316,7 +1324,7 @@ fn openai_compatible_config_from_parts(
             model: model.to_string(),
             timeout_seconds: settings.provider.timeout_seconds,
             provider_max_attempts,
-            thinking_disabled: settings.provider.thinking_disabled,
+            reasoning_mode: settings.provider.reasoning_mode,
             retry_after_policy: settings.provider.retry_after_policy,
             max_backoff_seconds: settings.provider.max_backoff_seconds,
             max_idle_per_host: settings.provider.max_idle_per_host,
@@ -1337,7 +1345,7 @@ fn openai_compatible_config_from_parts(
         model: model.to_string(),
         timeout_seconds: settings.provider.timeout_seconds,
         provider_max_attempts,
-        thinking_disabled: settings.provider.thinking_disabled,
+        reasoning_mode: settings.provider.reasoning_mode,
         retry_after_policy: settings.provider.retry_after_policy,
         max_backoff_seconds: settings.provider.max_backoff_seconds,
         max_idle_per_host: settings.provider.max_idle_per_host,
@@ -3457,6 +3465,7 @@ mod tests {
             ui: None,
             progress_jsonl: None,
             output: None,
+            reasoning: None,
             no_thinking: false,
             validate_output: false,
             strict_epubcheck: false,

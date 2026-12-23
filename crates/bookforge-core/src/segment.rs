@@ -3,7 +3,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     BookforgeError, Result,
-    config::{BilingualMode, BilingualStyle, ContextScope, JsonMode, SegmentationConfig},
+    config::{
+        BilingualMode, BilingualStyle, ContextScope, JsonMode, ReasoningMode, SegmentationConfig,
+    },
     ir::{Block, BlockId, BlockKind, Book, ProtectedSpan, Section, SectionId},
 };
 
@@ -249,7 +251,7 @@ pub struct CacheIdentity {
     pub bilingual_mode: BilingualMode,
     pub bilingual_separator: String,
     pub bilingual_style: BilingualStyle,
-    pub thinking_disabled: bool,
+    pub reasoning_mode: ReasoningMode,
     pub max_output_tokens: Option<u32>,
     pub batch_max_output_tokens: Option<u32>,
     pub json_mode: JsonMode,
@@ -314,7 +316,7 @@ impl CacheIdentity {
             bilingual_mode: BilingualMode::Replace,
             bilingual_separator: String::new(),
             bilingual_style: BilingualStyle::Minimal,
-            thinking_disabled: false,
+            reasoning_mode: ReasoningMode::Auto,
             max_output_tokens: None,
             batch_max_output_tokens: None,
             json_mode: JsonMode::Auto,
@@ -509,11 +511,21 @@ impl CacheIdentity {
             "bilingual_style",
             self.bilingual_style.as_str().as_bytes(),
         );
+        // Keep the historical `thinking_disabled` byte unchanged for Auto/Off so
+        // existing caches do not churn, and include `reasoning_mode` whenever
+        // reasoning is explicitly enabled so each opt-in mode gets its own key.
         feed(
             &mut hasher,
             "thinking_disabled",
-            &[self.thinking_disabled as u8],
+            &[self.reasoning_mode.is_disabled() as u8],
         );
+        if self.reasoning_mode.is_enabled() {
+            feed(
+                &mut hasher,
+                "reasoning_mode",
+                self.reasoning_mode.as_str().as_bytes(),
+            );
+        }
         feed(
             &mut hasher,
             "max_output_tokens",
@@ -1443,8 +1455,16 @@ mod tests {
         altered.push(("bilingual_style", tweak));
 
         let mut tweak = identity_fixture();
-        tweak.thinking_disabled = true;
-        altered.push(("thinking_disabled", tweak));
+        tweak.reasoning_mode = crate::config::ReasoningMode::Off;
+        altered.push(("reasoning_mode_off", tweak));
+
+        let mut tweak = identity_fixture();
+        tweak.reasoning_mode = crate::config::ReasoningMode::On;
+        altered.push(("reasoning_mode_on", tweak));
+
+        let mut tweak = identity_fixture();
+        tweak.reasoning_mode = crate::config::ReasoningMode::High;
+        altered.push(("reasoning_mode_high", tweak));
 
         let mut tweak = identity_fixture();
         tweak.max_output_tokens = Some(2048);
@@ -1482,6 +1502,26 @@ mod tests {
         assert_ne!(unknown, loose.fingerprint());
         assert_ne!(unknown, strict.fingerprint());
         assert_ne!(loose.fingerprint(), strict.fingerprint());
+    }
+
+    #[test]
+    fn cache_identity_distinguishes_all_reasoning_modes() {
+        let mut seen = std::collections::HashSet::new();
+        for mode in [
+            ReasoningMode::Auto,
+            ReasoningMode::Off,
+            ReasoningMode::On,
+            ReasoningMode::Low,
+            ReasoningMode::Medium,
+            ReasoningMode::High,
+        ] {
+            let mut id = identity_fixture();
+            id.reasoning_mode = mode;
+            assert!(
+                seen.insert(id.fingerprint()),
+                "reasoning mode {mode:?} collided with another cache identity"
+            );
+        }
     }
 
     #[test]

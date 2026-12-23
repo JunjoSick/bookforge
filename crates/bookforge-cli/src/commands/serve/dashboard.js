@@ -147,6 +147,15 @@ const App = {
   entitiesQuery: "",
 };
 
+const REASONING_MODES = [
+  { id:"auto",   label:"Auto" },
+  { id:"off",    label:"Off" },
+  { id:"on",     label:"On" },
+  { id:"low",    label:"Low" },
+  { id:"medium", label:"Medium" },
+  { id:"high",   label:"High" },
+];
+
 function freshWizard() {
   const rec = QUALITY.find(q => q.id === "balanced") || QUALITY[0];
   const opt = providerOption(rec.provider);
@@ -154,7 +163,7 @@ function freshWizard() {
     ? (opt.models.includes(rec.model) ? rec.model : (opt.default_model || opt.models[0]))
     : rec.model;
   return { step:0, file:null, fileName:"", fileSize:0, from:"", to:"Italian", quality:rec.id,
-    provider:rec.provider, model, profile:rec.profile,
+    provider:rec.provider, model, profile:rec.profile, reasoning:"auto",
     advancedOpen:false, modelSearch:"", modelTab:"all",
     concurrency:4, qa:rec.qa, context:rec.context, validate:false,
     apiKey:"", baseUrl:"", estimate:null, status:"" };
@@ -674,12 +683,88 @@ function bfWizBack() { syncWizInputs(); App.wizard.status = ""; if (App.wizard.s
 
 function syncWizardSummary() {
   const w = App.wizard; if (!w) return;
+  const reasoning = w.reasoning || "auto";
   const sum = $("#wiz-summary-m");
-  if (sum) sum.innerHTML = `${esc(w.from || "auto")} → ${esc(w.to || "?")}<br>${esc(qualityName(w.quality))} · ${esc(w.model)}`;
+  if (sum) {
+    const rTag = w.provider !== "mock" && reasoning !== "auto" ? ` · reasoning ${esc(reasoning)}` : "";
+    sum.innerHTML = `${esc(w.from || "auto")} → ${esc(w.to || "?")}<br>${esc(qualityName(w.quality))} · ${esc(w.model)}${rTag}`;
+  }
   const eng = $("#wiz-fact-engine");
-  if (eng) eng.textContent = `${w.provider} · ${w.model}`;
+  if (eng) {
+    const rSuffix = w.provider !== "mock" ? ` · reasoning: ${reasoning}` : "";
+    eng.textContent = `${w.provider} · ${w.model}${rSuffix}`;
+  }
   const qual = $("#wiz-fact-quality");
   if (qual) qual.textContent = `${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}`;
+}
+
+function reasoningTargetKind(provider, baseUrl) {
+  if (provider === "mock") return "mock";
+  if (provider === "openrouter") return "openrouter";
+  if (provider === "deepseek") return "deepseek";
+  if (baseUrl) {
+    try {
+      const host = new URL(baseUrl).hostname.toLowerCase();
+      if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) return "openrouter";
+      if (host === "api.deepseek.com") return "deepseek";
+      if (host === "api.openai.com") return "openai";
+    } catch (e) {}
+  }
+  return "custom";
+}
+
+function reasoningWireHintHtml(provider, baseUrl, mode) {
+  const m = mode || "auto";
+  const kind = reasoningTargetKind(provider, baseUrl);
+  if (kind === "mock") {
+    return "Offline mock provider ignores reasoning settings.";
+  }
+  if (m === "auto") {
+    if (kind === "openrouter") return "OpenRouter: omits <code>reasoning</code> and inherits the model's upstream default.";
+    if (kind === "deepseek") return "DeepSeek: omits <code>thinking</code> and inherits DeepSeek's upstream default for this model.";
+    if (kind === "openai") return "OpenAI: omits <code>reasoning_effort</code> and uses the model's upstream default.";
+    return "Custom endpoint: omits reasoning fields and uses the server's default.";
+  }
+  if (kind === "openrouter") {
+    if (m === "off") return 'OpenRouter: sends <code>reasoning: {"enabled": false}</code>.';
+    if (m === "on") return 'OpenRouter: sends <code>reasoning: {"enabled": true}</code>.';
+    return `OpenRouter: sends <code>reasoning: {"effort": "${esc(m)}"}</code>.`;
+  }
+  if (kind === "deepseek") {
+    if (m === "off") return 'DeepSeek: sends <code>thinking: {"type": "disabled"}</code>.';
+    if (m === "on") return 'DeepSeek: sends <code>thinking: {"type": "enabled"}</code>.';
+    return 'DeepSeek: sends <code>thinking: {"type": "enabled"}</code> (DeepSeek uses an on/off toggle rather than effort levels).';
+  }
+  if (kind === "openai") {
+    const eff = m === "off" ? "none" : (m === "on" ? "medium" : m);
+    return `OpenAI: sends <code>reasoning_effort: "${esc(eff)}"</code>.`;
+  }
+  return "Custom endpoint: only recognized OpenRouter, DeepSeek, and OpenAI (<code>api.openai.com</code>) hosts receive a native reasoning parameter; other endpoints omit it.";
+}
+
+function updateReasoningUi() {
+  const w = App.wizard; if (!w) return;
+  const mode = w.reasoning || "auto";
+  const badge = $("#w_reasoning_badge");
+  if (badge) badge.textContent = mode;
+  const hint = $("#w_reasoning_hint");
+  if (hint) hint.innerHTML = reasoningWireHintHtml(w.provider, w.baseUrl, mode);
+  const wrap = $("#w_reasoning_chips");
+  if (wrap && typeof wrap.querySelectorAll === "function") {
+    wrap.querySelectorAll("button[data-reasoning]").forEach(btn => {
+      const on = btn.getAttribute("data-reasoning") === mode;
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+  syncWizardSummary();
+}
+
+function bfPickReasoning(mode) {
+  if (!App.wizard) return;
+  syncWizInputs();
+  App.wizard.reasoning = String(mode || "auto");
+  updateReasoningUi();
 }
 
 function renderWizBody() {
@@ -1087,11 +1172,14 @@ function renderReviewStep(body) {
   const facts = [
     { k:"Languages", v:`${w.from || "Auto-detect"} → ${w.to || "?"}` },
     { k:"Quality & profile", v:`${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}`, id:"wiz-fact-quality" },
-    { k:"Engine", v:`${w.provider} · ${w.model}`, mono:true, id:"wiz-fact-engine" },
+    { k:"Engine", v:`${w.provider} · ${w.model}${w.provider !== "mock" ? ` · reasoning: ${w.reasoning || "auto"}` : ""}`, mono:true, id:"wiz-fact-engine" },
   ];
   const est = w.estimate;
   const providerChips = (App.options.providers || []).map(p =>
     `<button type="button" class="chip ${w.provider === p.id ? "on" : ""}" aria-pressed="${w.provider === p.id ? "true" : "false"}" onclick="bfPickProvider('${p.id}')">${esc(p.label || p.id)}</button>`).join("");
+  const reasoningMode = w.reasoning || "auto";
+  const reasoningChips = REASONING_MODES.map(m =>
+    `<button type="button" class="chip ${reasoningMode === m.id ? "on" : ""}" data-reasoning="${m.id}" aria-pressed="${reasoningMode === m.id ? "true" : "false"}" onclick="bfPickReasoning('${m.id}')">${esc(m.label)}</button>`).join("");
   const slot = providerModelsSlot(w);
   const modelItems = (slot.items && slot.items.length) ? slot.items : fallbackProviderModelItems(w.provider);
   const filteredModels = filterProviderModels(modelItems, w.modelSearch, w.modelTab);
@@ -1102,13 +1190,13 @@ function renderReviewStep(body) {
     <div class="facts">${facts.map(f => `<div class="fact"><div class="k">${esc(f.k)}</div><div class="v ${f.mono ? "mono" : ""}"${f.id ? ` id="${f.id}"` : ""}>${esc(f.v)}</div></div>`).join("")}</div>
     <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
     <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen ? "true" : "false"}" onclick="bfToggleAdvanced()">
-      <span><span style="color:var(--accent)">⚙</span> Advanced — provider, searchable model catalog, concurrency, QA, context, validation</span>
+      <span><span style="color:var(--accent)">⚙</span> Advanced — provider, searchable model catalog, reasoning, concurrency, QA, context, validation</span>
       <span>${w.advancedOpen ? "▾" : "▸"}</span>
     </button>
     <div class="advbody" ${w.advancedOpen ? "" : "hidden"}>
       <div class="field-label">Provider</div>
       <div class="chips" style="margin-bottom:14px">${providerChips}</div>
-      ${needsBase ? `<label class="field-label" for="w_base">Base URL</label><input class="inp" id="w_base" placeholder="https://api.example.com/v1" value="${esc(w.baseUrl)}" style="margin-bottom:14px" onchange="syncWizInputs();loadProviderModels(App.wizard.provider,true)">` : ""}
+      ${needsBase ? `<label class="field-label" for="w_base">Base URL</label><input class="inp" id="w_base" placeholder="https://api.example.com/v1" value="${esc(w.baseUrl)}" style="margin-bottom:14px" onchange="syncWizInputs();updateReasoningUi();loadProviderModels(App.wizard.provider,true)">` : ""}
       ${needsKey ? `<label class="field-label" for="w_key">API key</label><input class="inp" id="w_key" type="password" autocomplete="off" placeholder="Paste once for this session" value="${esc(w.apiKey)}" onchange="syncWizInputs();loadProviderModels(App.wizard.provider,true)"><div class="keyline" style="margin-bottom:14px">Read from the server environment or kept in memory for this session only.</div>` : ""}
       <div class="model-picker">
         <div class="model-picker-head">
@@ -1135,6 +1223,14 @@ function renderReviewStep(body) {
           <label for="w_modelid">Manual model ID (optional)</label>
           <input class="inp" id="w_modelid" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();invalidateWizardEstimate();syncWizardSummary()" onchange="syncWizardSummary();updateModelPickerView();requestEstimate()">
         </div>
+      </div>
+      <div class="reasoning-box" id="w_reasoning_box">
+        <div class="reasoning-head">
+          <span class="field-label">Reasoning / thinking</span>
+          <span class="reasoning-badge" id="w_reasoning_badge">${esc(reasoningMode)}</span>
+        </div>
+        <div class="chips" id="w_reasoning_chips">${reasoningChips}</div>
+        <div class="reasoning-hint" id="w_reasoning_hint">${reasoningWireHintHtml(w.provider, w.baseUrl, reasoningMode)}</div>
       </div>
       <div class="adv-grid">
         <div class="adv-cell">
@@ -1254,6 +1350,7 @@ async function launchTranslation() {
   fd.append("provider", w.provider);
   if (w.model) fd.append("model", w.model);
   fd.append("profile", w.profile);
+  if (w.reasoning) fd.append("reasoning", w.reasoning);
   fd.append("concurrency", String(w.concurrency));
   fd.append("qa", w.qa);
   fd.append("context_window", String(w.context));
@@ -1822,7 +1919,7 @@ function drawRuntimeSettings(view) {
       <label class="runtime-field"><span>Adaptive concurrency</span><span class="runtime-check"><input id="rt-adaptive-concurrency" type="checkbox" ${e.adaptive_concurrency ? "checked" : ""} ${disabled}> Enabled</span></label>
       <label class="runtime-field"><span>Adaptive batch sizing</span><span class="runtime-check"><input id="rt-adaptive-batch" type="checkbox" ${e.adaptive_batch_sizing ? "checked" : ""} ${disabled}> Enabled</span></label>
     </div>
-    <div class="runtime-identity">Immutable identity: ${esc(ident.provider || "-")} / ${esc(ident.model || "-")} · ${esc(ident.source_language || "auto")} → ${esc(ident.target_language || "-")} · ${esc(ident.profile || "-")} · prompt ${esc(ident.prompt_version || "-")}</div>
+    <div class="runtime-identity">Immutable identity: ${esc(ident.provider || "-")} / ${esc(ident.model || "-")} · ${esc(ident.source_language || "auto")} → ${esc(ident.target_language || "-")} · ${esc(ident.profile || "-")} · prompt ${esc(ident.prompt_version || "-")}${ident.reasoning ? ` · reasoning ${esc(ident.reasoning)}` : ""}</div>
     <div class="runtime-foot">
       <button type="button" class="btn btn-primary btn-sm" id="runtime-save" onclick="bfSaveRuntimeSettings()" ${disabled}>Save runtime settings</button>
       <span class="runtime-feedback" id="runtime-feedback">${view.editable ? "Changes apply at the next request, batch, or stage boundary." : (view.resumable_work ? "Pause or resume the job to adjust runtime settings." : "Job finished — runtime snapshot is read-only.")}</span>

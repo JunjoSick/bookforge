@@ -343,6 +343,12 @@ button.adv-cell:hover{border-color:var(--accentline);background:var(--card)}
 .model-custom-row{display:flex;align-items:center;gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line);flex-wrap:wrap}
 .model-custom-row label{font:500 12px var(--sans);color:var(--muted);white-space:nowrap}
 .model-custom-row .inp{flex:1 1 240px;padding:9px 12px;font:500 12.5px var(--mono)}
+.reasoning-box{margin:0 0 14px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.reasoning-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.reasoning-head .field-label{margin:0}
+.reasoning-badge{font:600 11px var(--mono);color:var(--accent);background:var(--accentsoft);border:1px solid var(--accentline);padding:2px 8px;border-radius:999px}
+.reasoning-hint{margin-top:10px;font:400 12px/1.45 var(--sans);color:var(--muted)}
+.reasoning-hint code{font:500 11.5px var(--mono);color:var(--ink);background:var(--soft);padding:1px 5px;border-radius:5px;border:1px solid var(--line)}
 
 .wizfoot{position:sticky;bottom:0;display:flex;gap:12px;padding:16px 0 24px;border-top:1px solid var(--line);align-items:center;background:var(--bg);z-index:10;margin-top:auto}
 .wizfoot .grow{flex:1}

@@ -5505,6 +5505,11 @@ async fn translate_and_estimate_reject_invalid_preflight_settings_before_executi
             ("provider", "mock"),
             ("double_check", "bogus"),
         ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("reasoning", "turbo"),
+        ],
     ] {
         let resp = send_multipart("/api/translate", &bad_case).await;
         assert_eq!(
@@ -5524,6 +5529,11 @@ async fn translate_and_estimate_reject_invalid_preflight_settings_before_executi
             ("target", "Italian"),
             ("provider", "mock"),
             ("context_window", "99"),
+        ],
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("reasoning", "turbo"),
         ],
     ] {
         let resp = send_multipart("/api/estimate", &bad_est).await;
@@ -6234,4 +6244,35 @@ async fn provider_models_validates_https_base_url_and_gracefully_falls_back_on_a
     assert!(!fallback_body["models"].as_array().unwrap().is_empty());
 
     reject_task.abort();
+}
+
+#[tokio::test]
+async fn job_reconfigure_identity_surfaces_saved_reasoning_mode() {
+    let fixture = build_mutation_fixture();
+    clean_runtime_files(&fixture.job_id);
+    {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        let mut snapshot = store
+            .load_job_config_snapshot(&fixture.job_id)
+            .unwrap()
+            .unwrap();
+        snapshot.settings.provider.reasoning_mode = Some(bookforge_core::ReasoningMode::High);
+        snapshot.settings.provider.thinking_disabled = false;
+        store
+            .update_job_config_snapshot(&fixture.job_id, &snapshot)
+            .unwrap();
+    }
+    let router = dashboard_router(test_state_with_store(
+        &fixture.session,
+        fixture.store_path.clone(),
+    ));
+    let resp = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}/reconfigure", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["identity"]["reasoning"], json!("high"));
 }

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use bookforge_core::{
-    GlossaryFormat, JsonMode, ProviderPreset,
+    GlossaryFormat, JsonMode, ProviderPreset, ReasoningMode,
     config::{
         BilingualMode, BilingualStyle, ContextScope, DoubleCheckMode, FallbackScope,
         TranslationProfile,
@@ -227,9 +227,14 @@ pub struct TranslateArgs {
     #[arg(long, value_enum, default_value_t = FallbackScope::Failed)]
     pub fallback_only: FallbackScope,
 
-    /// Ask DeepSeek-family endpoints to disable thinking mode (adds the
-    /// provider-appropriate suppression parameter; ignored elsewhere).
-    #[arg(long, default_value_t = false)]
+    /// Control model reasoning / thinking mode (`auto`, `off`, `on`, `low`,
+    /// `medium`, `high`). Overrides profile and preset defaults.
+    #[arg(long, value_enum)]
+    pub reasoning: Option<ReasoningMode>,
+
+    /// Ask DeepSeek-family endpoints to disable thinking mode (equivalent to
+    /// `--reasoning off`; kept for backward compatibility).
+    #[arg(long, default_value_t = false, conflicts_with = "reasoning")]
     pub no_thinking: bool,
 
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]

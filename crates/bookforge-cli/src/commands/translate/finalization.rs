@@ -499,7 +499,7 @@ fn configured_review_provider<P: LlmProvider>(
             endpoint.api_key_env.or(snapshot.api_key_env.as_deref()),
             settings.provider.timeout_seconds,
             settings.provider.provider_max_attempts,
-            settings.provider.thinking_disabled,
+            settings.provider.reasoning_mode,
             settings.provider.retry_after_policy,
             settings.provider.max_backoff_seconds,
             settings.provider.max_idle_per_host,

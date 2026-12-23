@@ -658,7 +658,7 @@ fn glossary_proposal_provider_config(args: &ProposeArgs) -> Result<OpenAiCompati
         model: args.qa_model.clone(),
         timeout_seconds: 180,
         provider_max_attempts: 2,
-        thinking_disabled: false,
+        reasoning_mode: bookforge_core::ReasoningMode::Auto,
         retry_after_policy: RetryAfterPolicy::JitteredExponential,
         max_backoff_seconds: 30,
         max_idle_per_host: 4,

@@ -880,7 +880,7 @@ test('live model picker loads provider catalog, supports multi-token search, tab
   d.context.bfModelSearchKey({ key: 'Enter', preventDefault() {} });
   assert.equal(d.run('App.wizard.model'), 'anthropic/claude-sonnet-4');
   assert.equal(midEl.value, 'anthropic/claude-sonnet-4');
-  assert.equal(engEl.textContent, 'openrouter · anthropic/claude-sonnet-4');
+  assert.equal(engEl.textContent, 'openrouter · anthropic/claude-sonnet-4 · reasoning: auto');
 
   // Recommended tab filters to curated entries only.
   d.context.bfClearModelSearch();
@@ -892,4 +892,74 @@ test('live model picker loads provider catalog, supports multi-token search, tab
   d.context.bfModelTab('all');
   d.context.bfModelSearch('private/custom-novel-70b');
   assert.ok(browserEl.innerHTML.includes('Use "private/custom-novel-70b" as model ID'));
+});
+
+test('wizard reasoning selector updates wire hints, engine summary, and forwards reasoning in launch FormData', async () => {
+  const d = await dashboard();
+  const badgeEl = { textContent: '' };
+  const hintEl = { innerHTML: '' };
+  const engEl = { textContent: '' };
+  const sumEl = { innerHTML: '' };
+  const statusEl = { textContent: '', classList: { toggle() {} } };
+  const btnEl = { disabled: false, textContent: 'Start translation' };
+  const chipStates = new Map();
+  const chipsEl = {
+    querySelectorAll() {
+      return ['auto', 'off', 'on', 'low', 'medium', 'high'].map(id => ({
+        getAttribute: attr => (attr === 'data-reasoning' ? id : null),
+        classList: { toggle: (cls, on) => chipStates.set(`${id}:${cls}`, on) },
+        setAttribute: (k, v) => chipStates.set(`${id}:${k}`, v),
+      }));
+    },
+  };
+  d.nodes.set('#w_reasoning_badge', badgeEl);
+  d.nodes.set('#w_reasoning_hint', hintEl);
+  d.nodes.set('#w_reasoning_chips', chipsEl);
+  d.nodes.set('#wiz-fact-engine', engEl);
+  d.nodes.set('#wiz-summary-m', sumEl);
+  d.nodes.set('#launchstatus', statusEl);
+  d.nodes.set('#wiznext', btnEl);
+
+  d.run(`
+    App.screen = "wizard";
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.file = new Blob(["epub"], { type: "application/epub+zip" });
+    App.wizard.fileName = "lenin.epub";
+    App.wizard.to = "Italian";
+    App.wizard.provider = "openrouter";
+    App.wizard.model = "deepseek/deepseek-v4.1-flash";
+    App.wizard.advancedOpen = true;
+  `);
+
+  d.context.bfPickReasoning('on');
+  assert.equal(d.run('App.wizard.reasoning'), 'on');
+  assert.equal(badgeEl.textContent, 'on');
+  assert.ok(hintEl.innerHTML.includes('reasoning: {"enabled": true}'), hintEl.innerHTML);
+  assert.equal(engEl.textContent, 'openrouter · deepseek/deepseek-v4.1-flash · reasoning: on');
+  assert.ok(sumEl.innerHTML.includes('reasoning on'), sumEl.innerHTML);
+  assert.equal(chipStates.get('on:aria-pressed'), 'true');
+  assert.equal(chipStates.get('auto:aria-pressed'), 'false');
+
+  d.context.bfPickReasoning('high');
+  assert.ok(hintEl.innerHTML.includes('reasoning: {"effort": "high"}'), hintEl.innerHTML);
+
+  d.run('App.wizard.provider = "deepseek"; App.wizard.model = "deepseek-v4.1-flash";');
+  d.context.updateReasoningUi();
+  assert.ok(hintEl.innerHTML.includes('thinking: {"type": "enabled"}'), hintEl.innerHTML);
+  assert.equal(engEl.textContent, 'deepseek · deepseek-v4.1-flash · reasoning: high');
+
+  let capturedFormData = null;
+  d.respond((url, opts) => {
+    if (url === '/api/translate') {
+      capturedFormData = opts.body;
+      return { ok: false, json: async () => ({ error: 'dry-run stop' }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  await d.context.launchTranslation();
+  assert.ok(capturedFormData, 'launchTranslation must post FormData to /api/translate');
+  assert.equal(capturedFormData.get('reasoning'), 'high');
+  assert.equal(capturedFormData.get('model'), 'deepseek-v4.1-flash');
 });

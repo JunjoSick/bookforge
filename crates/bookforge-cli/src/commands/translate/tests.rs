@@ -1139,7 +1139,7 @@ fn provider_config_sets_provider_max_attempts() {
         None,
         120,
         2,
-        false,
+        bookforge_core::ReasoningMode::Auto,
         RetryAfterPolicy::JitteredExponential,
         30,
         32,
@@ -1155,7 +1155,7 @@ fn provider_config_sets_provider_max_attempts() {
         None,
         120,
         0,
-        false,
+        bookforge_core::ReasoningMode::Auto,
         RetryAfterPolicy::JitteredExponential,
         30,
         32,
@@ -1174,7 +1174,7 @@ fn provider_config_uses_resolved_json_mode() {
         None,
         120,
         1,
-        true,
+        bookforge_core::ReasoningMode::Off,
         bookforge_core::RetryAfterPolicy::JitteredExponential,
         15,
         64,
@@ -1194,7 +1194,7 @@ fn provider_config_accepts_openai_compatible_with_model_and_base_url() {
         Some("OPENAI_API_KEY"),
         120,
         1,
-        false,
+        bookforge_core::ReasoningMode::Auto,
         bookforge_core::RetryAfterPolicy::JitteredExponential,
         15,
         64,
@@ -1216,7 +1216,7 @@ fn provider_config_requires_openai_compatible_base_url_and_model() {
         None,
         120,
         1,
-        false,
+        bookforge_core::ReasoningMode::Auto,
         bookforge_core::RetryAfterPolicy::JitteredExponential,
         15,
         64,
@@ -1236,7 +1236,7 @@ fn provider_config_requires_openai_compatible_base_url_and_model() {
         None,
         120,
         1,
-        false,
+        bookforge_core::ReasoningMode::Auto,
         bookforge_core::RetryAfterPolicy::JitteredExponential,
         15,
         64,
@@ -1330,6 +1330,7 @@ fn translate_args_with_preset(
         fallback_base_url: None,
         fallback_api_key_env: None,
         fallback_only: FallbackScope::Failed,
+        reasoning: None,
         no_thinking: false,
         model_context_tokens: None,
         max_output_tokens: None,
@@ -1604,4 +1605,66 @@ fn explicit_toki_pona_sizing_overrides_built_in_style_policy() {
     assert_eq!(settings.segmentation.max_segment_tokens, 2_000);
     assert_eq!(settings.batch.target_tokens, 2_500);
     assert_eq!(settings.batch.max_items, 24);
+}
+
+#[test]
+fn explicit_reasoning_flag_overrides_v1_fast_preset_and_plan() {
+    use bookforge_core::ReasoningMode;
+
+    // v1-fast and provider presets default to Off.
+    let preset_args =
+        translate_args_with_preset(Some(bookforge_core::ProviderPreset::DeepSeekPaid));
+    assert_eq!(
+        resolve_settings(&preset_args).provider.reasoning_mode,
+        ReasoningMode::Off
+    );
+
+    // Explicit --reasoning on overrides both v1-fast and provider presets.
+    let mut on_args =
+        translate_args_with_preset(Some(bookforge_core::ProviderPreset::DeepSeekPaid));
+    on_args.reasoning = Some(ReasoningMode::On);
+    assert_eq!(
+        resolve_settings(&on_args).provider.reasoning_mode,
+        ReasoningMode::On
+    );
+
+    // Explicit --reasoning auto overrides v1-fast back to Auto and survives --plan.
+    let (_dir, epub_path) = scripted_book_fixture(false);
+    let mut auto_args = translate_args_with_preset(None);
+    auto_args.input = epub_path;
+    auto_args.profile = bookforge_core::TranslationProfile::Balanced;
+    auto_args.provider.provider = "deepseek".to_string();
+    auto_args.provider.model = Some("deepseek-v4.1-flash".to_string());
+    auto_args.reasoning = Some(ReasoningMode::On);
+    let mut settings = resolve_settings(&auto_args);
+    let book = bookforge_epub::read_epub(&auto_args.input).expect("read fixture epub");
+    let plan = crate::commands::plan::plan_book(
+        &book,
+        &auto_args.input,
+        auto_args.language.source.as_deref(),
+        &auto_args.language.target,
+        &auto_args.provider.provider,
+        auto_args.provider.model.as_deref(),
+    )
+    .expect("plan should compute");
+    assert!(plan.provider.reasoning_model);
+    assert!(plan.recommendations.no_thinking.value);
+    let applied = apply_plan_recommendations(&auto_args, &mut settings, &plan);
+    assert_eq!(settings.provider.reasoning_mode, ReasoningMode::On);
+    assert!(
+        applied
+            .decisions
+            .iter()
+            .all(|d| d.setting != "thinking_disabled"),
+        "plan must not overwrite explicit --reasoning"
+    );
+
+    // Legacy --no-thinking continues to disable reasoning.
+    let mut legacy_args = translate_args_with_preset(None);
+    legacy_args.profile = bookforge_core::TranslationProfile::Balanced;
+    legacy_args.no_thinking = true;
+    assert_eq!(
+        resolve_settings(&legacy_args).provider.reasoning_mode,
+        ReasoningMode::Off
+    );
 }

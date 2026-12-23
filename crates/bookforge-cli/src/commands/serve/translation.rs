@@ -103,6 +103,13 @@ async fn launch_translate(
         },
         None => None,
     };
+    let reasoning = match field_value(&fields, "reasoning") {
+        Some(raw) => match parse_dashboard_reasoning(&raw) {
+            Some(mode) => Some(mode),
+            None => return Ok(bad_request("unsupported reasoning mode")),
+        },
+        None => None,
+    };
     let no_cache = match field_value(&fields, "no_cache") {
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "true" | "1" | "on" => true,
@@ -175,8 +182,8 @@ async fn launch_translate(
     if let Some(profile) = profile {
         command.arg("--profile").arg(profile);
     }
-    if provider == "deepseek" {
-        command.arg("--no-thinking");
+    if let Some(reasoning) = reasoning {
+        command.arg("--reasoning").arg(reasoning.as_str());
     }
     // Advanced tuning from the wizard, each validated before forwarding so the
     // child never receives arbitrary argv from the browser.
@@ -383,6 +390,11 @@ async fn estimate_translate(
         },
         None => None,
     };
+    if let Some(raw) = field_value(&fields, "reasoning")
+        && parse_dashboard_reasoning(&raw).is_none()
+    {
+        return Ok(bad_request("unsupported reasoning mode"));
+    }
     let compact_prompts = match field_value(&fields, "compact_prompts") {
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "true" | "1" | "on" => Some(true),
@@ -502,6 +514,18 @@ fn parse_dashboard_double_check(raw: &str) -> Option<bookforge_core::DoubleCheck
         "formatting" => Some(bookforge_core::DoubleCheckMode::Formatting),
         "semantic" => Some(bookforge_core::DoubleCheckMode::Semantic),
         "full" => Some(bookforge_core::DoubleCheckMode::Full),
+        _ => None,
+    }
+}
+
+fn parse_dashboard_reasoning(raw: &str) -> Option<bookforge_core::ReasoningMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(bookforge_core::ReasoningMode::Auto),
+        "off" => Some(bookforge_core::ReasoningMode::Off),
+        "on" => Some(bookforge_core::ReasoningMode::On),
+        "low" => Some(bookforge_core::ReasoningMode::Low),
+        "medium" => Some(bookforge_core::ReasoningMode::Medium),
+        "high" => Some(bookforge_core::ReasoningMode::High),
         _ => None,
     }
 }

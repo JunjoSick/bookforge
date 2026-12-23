@@ -367,7 +367,7 @@ async fn run_provider_doctor(
         model: effective_model.to_string(),
         timeout_seconds,
         provider_max_attempts: 1,
-        thinking_disabled: true,
+        reasoning_mode: bookforge_core::ReasoningMode::Off,
         retry_after_policy: RetryAfterPolicy::None,
         max_backoff_seconds: 5,
         max_idle_per_host: 1,

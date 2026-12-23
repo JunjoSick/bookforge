@@ -988,7 +988,7 @@ fn build_text_scorer(args: &Args, endpoint: &Endpoint) -> Result<TextScorer> {
         // Adjudication is a side quest: fail the item fast rather than paying
         // for long retry storms.
         provider_max_attempts: 3,
-        thinking_disabled: true,
+        reasoning_mode: bookforge_core::ReasoningMode::Off,
         retry_after_policy: RetryAfterPolicy::JitteredExponential,
         max_backoff_seconds: 30,
         max_idle_per_host: 4,

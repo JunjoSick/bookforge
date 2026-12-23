@@ -152,7 +152,7 @@ impl TranslationProfile {
                     validation_max_attempts: 3,
                     retry_after_policy: RetryAfterPolicy::JitteredExponential,
                     max_backoff_seconds: 60,
-                    thinking_disabled: false,
+                    reasoning_mode: ReasoningMode::Auto,
                     model_context_tokens: None,
                     max_output_tokens: None,
                     batch_max_output_tokens: None,
@@ -207,7 +207,7 @@ impl TranslationProfile {
                     validation_max_attempts: 1,
                     retry_after_policy: RetryAfterPolicy::JitteredExponential,
                     max_backoff_seconds: 30,
-                    thinking_disabled: false,
+                    reasoning_mode: ReasoningMode::Auto,
                     model_context_tokens: None,
                     max_output_tokens: None,
                     batch_max_output_tokens: None,
@@ -262,7 +262,7 @@ impl TranslationProfile {
                     validation_max_attempts: 1,
                     retry_after_policy: RetryAfterPolicy::JitteredExponential,
                     max_backoff_seconds: 10,
-                    thinking_disabled: false,
+                    reasoning_mode: ReasoningMode::Auto,
                     model_context_tokens: None,
                     max_output_tokens: None,
                     batch_max_output_tokens: None,
@@ -317,7 +317,7 @@ impl TranslationProfile {
                     validation_max_attempts: 1,
                     retry_after_policy: RetryAfterPolicy::RespectHeader,
                     max_backoff_seconds: 90,
-                    thinking_disabled: false,
+                    reasoning_mode: ReasoningMode::Auto,
                     model_context_tokens: None,
                     max_output_tokens: None,
                     batch_max_output_tokens: None,
@@ -372,7 +372,7 @@ impl TranslationProfile {
                     validation_max_attempts: 1,
                     retry_after_policy: RetryAfterPolicy::None,
                     max_backoff_seconds: 5,
-                    thinking_disabled: false,
+                    reasoning_mode: ReasoningMode::Auto,
                     model_context_tokens: None,
                     max_output_tokens: None,
                     batch_max_output_tokens: None,
@@ -427,7 +427,7 @@ impl TranslationProfile {
                     validation_max_attempts: 1,
                     retry_after_policy: RetryAfterPolicy::None,
                     max_backoff_seconds: 5,
-                    thinking_disabled: true,
+                    reasoning_mode: ReasoningMode::Off,
                     model_context_tokens: None,
                     max_output_tokens: None,
                     batch_max_output_tokens: None,
@@ -511,8 +511,8 @@ impl ResolvedRunSettings {
         if let Some(v) = overrides.adaptive_concurrency {
             self.adaptive_concurrency = v;
         }
-        if let Some(v) = overrides.thinking_disabled {
-            self.provider.thinking_disabled = v;
+        if let Some(v) = overrides.reasoning_mode {
+            self.provider.reasoning_mode = v;
         }
         if let Some(v) = overrides.model_context_tokens {
             self.provider.model_context_tokens = Some(v);
@@ -583,12 +583,66 @@ pub struct ProviderRuntimeConfig {
     pub validation_max_attempts: usize,
     pub retry_after_policy: RetryAfterPolicy,
     pub max_backoff_seconds: u64,
-    pub thinking_disabled: bool,
+    pub reasoning_mode: ReasoningMode,
     pub model_context_tokens: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub batch_max_output_tokens: Option<u32>,
     pub json_mode: JsonMode,
     pub max_idle_per_host: usize,
+}
+
+/// Explicit reasoning / thinking control forwarded to supported providers.
+///
+/// * `Auto` omits any reasoning/thinking field and inherits the upstream default.
+/// * `Off` explicitly suppresses reasoning (`thinking.type = "disabled"` on
+///   DeepSeek, `reasoning.enabled = false` on OpenRouter,
+///   `reasoning_effort = "none"` on OpenAI).
+/// * `On` explicitly enables reasoning at the provider's default effort
+///   (`thinking.type = "enabled"` on DeepSeek, `reasoning.enabled = true` on
+///   OpenRouter, `reasoning_effort = "medium"` on OpenAI).
+/// * `Low`, `Medium`, and `High` explicitly enable reasoning with that effort
+///   on OpenRouter (`reasoning.effort`) and OpenAI (`reasoning_effort`), and
+///   send `thinking.type = "enabled"` on DeepSeek.
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningMode {
+    #[default]
+    Auto,
+    Off,
+    On,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn is_disabled(self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::On | Self::Low | Self::Medium | Self::High)
+    }
+
+    pub fn from_thinking_disabled(thinking_disabled: bool) -> Self {
+        if thinking_disabled {
+            Self::Off
+        } else {
+            Self::Auto
+        }
+    }
 }
 
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
@@ -685,7 +739,7 @@ impl ProviderPreset {
                     batch_max_items: Some(48),
                     compact_prompts: Some(true),
                     adaptive_concurrency: Some(true),
-                    thinking_disabled: Some(true),
+                    reasoning_mode: Some(ReasoningMode::Off),
                     json_mode: Some(JsonMode::Auto),
                     max_idle_per_host: Some(8),
                     ..Default::default()
@@ -711,7 +765,7 @@ impl ProviderPreset {
                     adaptive_batch_sizing: Some(true),
                     compact_prompts: Some(true),
                     adaptive_concurrency: Some(true),
-                    thinking_disabled: Some(true),
+                    reasoning_mode: Some(ReasoningMode::Off),
                     json_mode: Some(JsonMode::Auto),
                     max_idle_per_host: Some(64),
                     ..Default::default()
@@ -736,7 +790,7 @@ impl ProviderPreset {
                     batch_max_items: Some(32),
                     compact_prompts: Some(true),
                     adaptive_concurrency: Some(false),
-                    thinking_disabled: Some(true),
+                    reasoning_mode: Some(ReasoningMode::Off),
                     json_mode: Some(JsonMode::Auto),
                     max_idle_per_host: Some(4),
                     ..Default::default()
@@ -762,7 +816,7 @@ impl ProviderPreset {
                     adaptive_batch_sizing: Some(true),
                     compact_prompts: Some(true),
                     adaptive_concurrency: Some(true),
-                    thinking_disabled: Some(true),
+                    reasoning_mode: Some(ReasoningMode::Off),
                     json_mode: Some(JsonMode::Auto),
                     max_idle_per_host: Some(16),
                     ..Default::default()
@@ -788,7 +842,7 @@ impl ProviderPreset {
                     adaptive_batch_sizing: Some(true),
                     compact_prompts: Some(true),
                     adaptive_concurrency: Some(true),
-                    thinking_disabled: Some(true),
+                    reasoning_mode: Some(ReasoningMode::Off),
                     json_mode: Some(JsonMode::Auto),
                     max_idle_per_host: Some(64),
                     ..Default::default()
@@ -812,7 +866,7 @@ impl ProviderPreset {
                     batch_max_items: Some(24),
                     compact_prompts: Some(true),
                     adaptive_concurrency: Some(false),
-                    thinking_disabled: Some(true),
+                    reasoning_mode: Some(ReasoningMode::Off),
                     json_mode: Some(JsonMode::Auto),
                     max_idle_per_host: Some(2),
                     ..Default::default()
@@ -836,7 +890,7 @@ impl ProviderPreset {
                     batch_max_items: Some(24),
                     compact_prompts: Some(true),
                     adaptive_concurrency: Some(false),
-                    thinking_disabled: Some(true),
+                    reasoning_mode: Some(ReasoningMode::Off),
                     json_mode: Some(JsonMode::Auto),
                     max_idle_per_host: Some(2),
                     ..Default::default()
@@ -887,7 +941,7 @@ pub struct ProviderPresetRuntimeOverrides {
     pub adaptive_batch_sizing: Option<bool>,
     pub compact_prompts: Option<bool>,
     pub adaptive_concurrency: Option<bool>,
-    pub thinking_disabled: Option<bool>,
+    pub reasoning_mode: Option<ReasoningMode>,
     pub model_context_tokens: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub batch_max_output_tokens: Option<u32>,
@@ -1026,11 +1080,36 @@ mod tests {
         for preset in [ProviderPreset::DeepSeekFree, ProviderPreset::DeepSeekPaid] {
             let resolved = preset.resolve().expect("preset should resolve");
             assert_eq!(
-                resolved.runtime.thinking_disabled,
-                Some(true),
+                resolved.runtime.reasoning_mode,
+                Some(ReasoningMode::Off),
                 "translation presets should reserve output tokens for translated prose"
             );
         }
+    }
+
+    #[test]
+    fn reasoning_mode_helpers_match_wire_semantics() {
+        assert!(!ReasoningMode::Auto.is_disabled());
+        assert!(!ReasoningMode::Auto.is_enabled());
+        assert!(ReasoningMode::Off.is_disabled());
+        assert!(!ReasoningMode::Off.is_enabled());
+        for mode in [
+            ReasoningMode::On,
+            ReasoningMode::Low,
+            ReasoningMode::Medium,
+            ReasoningMode::High,
+        ] {
+            assert!(!mode.is_disabled(), "{mode:?}");
+            assert!(mode.is_enabled(), "{mode:?}");
+        }
+        assert_eq!(
+            ReasoningMode::from_thinking_disabled(false),
+            ReasoningMode::Auto
+        );
+        assert_eq!(
+            ReasoningMode::from_thinking_disabled(true),
+            ReasoningMode::Off
+        );
     }
 
     #[test]
@@ -1054,6 +1133,7 @@ mod tests {
             adaptive_concurrency: true,
             compact_prompts: true,
             thinking_disabled: true,
+            reasoning_mode: Some(ReasoningMode::Off),
             json_mode: "Auto".to_string(),
             model_context_tokens: None,
             max_output_tokens: None,
