@@ -405,6 +405,24 @@ test('review preserves segment-list scroll position on selection, supports searc
     await page.keyboard.press('Alt+ArrowRight');
     await expect(page.locator('.rev-bar .ref')).toContainText('Chapter 15');
 
+    // Searching in the left pane filters rows without resetting right-pane editor or losing search focus.
+    await page.evaluate(() => { document.querySelector('#rev-main .rev-bar').dataset.keepAlive = 'yes'; });
+    const revSearch = page.locator('#rev-search-input');
+    await revSearch.click();
+    await revSearch.fill('passage 15');
+    await expect(revSearch).toBeFocused();
+    await expect(page.locator('#rev-rows .rev-row')).toHaveCount(1);
+    await expect(page.locator('.rev-bar .ref')).toContainText('Chapter 15');
+    const keptMain = await page.evaluate(() => document.querySelector('#rev-main .rev-bar').dataset.keepAlive);
+    expect(keptMain).toBe('yes');
+    await revSearch.fill('');
+
+    // At 1024px desktop width with BookBar wrapping, Review stays locked to viewport height (no outer scroll).
+    await page.setViewportSize({ width: 1024, height: 760 });
+    await expect(page.locator('#shell')).toHaveClass(/screen-review/);
+    const verticalOverflow = await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight);
+    expect(verticalOverflow).toBeLessThanOrEqual(1);
+
     // Sidebar preview text strips raw <m1> formatting markers.
     const previews = await page.locator('#rev-rows .rev-row .prev').allTextContents();
     expect(previews.some(t => /<\/?m\d+>/.test(t))).toBe(false);
@@ -438,8 +456,10 @@ test('knowledge base CRUD works end-to-end across Glossary, Styles, and Entities
     await expect(page.locator('#st_table .gl-row')).toHaveCount(1);
     await page.locator('#st_table .row-action').first().click();
     await expect(page.getByRole('button', { name: 'Save changes', exact: true })).toBeVisible();
+    await expect(page.locator('#st_scope')).toBeDisabled();
     await page.getByRole('button', { name: 'Save changes', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Add sheet', exact: true })).toBeVisible();
+    await expect(page.locator('#st_scope')).toBeEnabled();
     await page.locator('#st_table .row-action.danger').first().click();
     await expect(page.locator('#st_table')).toContainText('No style sheets stored yet.');
 

@@ -146,9 +146,14 @@ const App = {
 };
 
 function freshWizard() {
-  return { step:0, file:null, fileName:"", fileSize:0, from:"", to:"Italian", quality:"balanced",
-    provider:"deepseek", model:"deepseek-v4-flash", profile:"balanced",
-    advancedOpen:false, concurrency:4, qa:"suspicious", context:3, validate:false,
+  const rec = QUALITY.find(q => q.id === "balanced") || QUALITY[0];
+  const opt = providerOption(rec.provider);
+  const model = (opt && Array.isArray(opt.models) && opt.models.length)
+    ? (opt.models.includes(rec.model) ? rec.model : (opt.default_model || opt.models[0]))
+    : rec.model;
+  return { step:0, file:null, fileName:"", fileSize:0, from:"", to:"Italian", quality:rec.id,
+    provider:rec.provider, model, profile:rec.profile,
+    advancedOpen:false, concurrency:4, qa:rec.qa, context:rec.context, validate:false,
     apiKey:"", baseUrl:"", estimate:null, status:"" };
 }
 
@@ -175,6 +180,7 @@ function applyShellState() {
   if (shell) {
     shell.classList.toggle("sidebar-collapsed", !!App.sidebarCollapsed);
     shell.classList.toggle("drawer-open", !!App.drawerOpen);
+    shell.classList.toggle("screen-review", App.screen === "review");
   }
   const backdrop = $("#drawer-backdrop");
   if (backdrop) backdrop.hidden = !App.drawerOpen;
@@ -220,10 +226,7 @@ function bfGo(screen, opts) {
 function bfStartNew() {
   if (!confirmLeaveDirtyReview("wizard")) return;
   invalidateWizardEstimate();
-  const w = freshWizard();
-  const ds = providerOption("deepseek");
-  if (ds && ds.models && ds.models.includes("deepseek-flash")) w.model = "deepseek-flash";
-  App.wizard = w;
+  App.wizard = freshWizard();
   App.screen = "wizard";
   App.drawerOpen = false;
   closeStream();
@@ -360,6 +363,7 @@ function bfSwitchBook(id) {
 }
 
 function render() {
+  applyShellState();
   renderNav();
   renderBookBar();
   const stage = $("#stage");
@@ -632,7 +636,7 @@ function renderWizard(stage) {
       <div class="wizsummary">
         <div class="kicker">Edition plan</div>
         <div class="t">${esc(summaryTitle)}</div>
-        <div class="m">${esc(w.from || "auto")} → ${esc(w.to || "?")}<br>${esc(qualityName(w.quality))} · ${esc(w.model)}</div>
+        <div class="m" id="wiz-summary-m">${esc(w.from || "auto")} → ${esc(w.to || "?")}<br>${esc(qualityName(w.quality))} · ${esc(w.model)}</div>
       </div>
     </div>
     <div class="wizpanel">
@@ -665,6 +669,16 @@ function bfWizGo(i) {
 }
 function bfWizBack() { syncWizInputs(); App.wizard.status = ""; if (App.wizard.step > 0) { App.wizard.step--; renderWizard($("#stage")); } }
 
+function syncWizardSummary() {
+  const w = App.wizard; if (!w) return;
+  const sum = $("#wiz-summary-m");
+  if (sum) sum.innerHTML = `${esc(w.from || "auto")} → ${esc(w.to || "?")}<br>${esc(qualityName(w.quality))} · ${esc(w.model)}`;
+  const eng = $("#wiz-fact-engine");
+  if (eng) eng.textContent = `${w.provider} · ${w.model}`;
+  const qual = $("#wiz-fact-quality");
+  if (qual) qual.textContent = `${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}`;
+}
+
 function renderWizBody() {
   const w = App.wizard, body = $("#wizbody"); if (!body) return;
   if (w.step === 0) {
@@ -679,10 +693,10 @@ function renderWizBody() {
     const chips = ["Italian","Spanish","French","German","Japanese","Korean","Portuguese","Chinese (Simplified)"];
     body.innerHTML = `<div class="lang-row">
         <div class="col"><label class="field-label" for="w_from">Translate from</label>
-          <input class="inp" id="w_from" list="langs" placeholder="Auto-detect" value="${esc(w.from)}"></div>
+          <input class="inp" id="w_from" list="langs" placeholder="Auto-detect" value="${esc(w.from)}" oninput="App.wizard.from=this.value.trim();syncWizardSummary()"></div>
         <button type="button" class="swap" aria-label="Swap languages" title="Swap source and target" onclick="bfSwapLangs()">⇄</button>
         <div class="col"><label class="field-label" for="w_to">Into</label>
-          <input class="inp" id="w_to" list="langs" placeholder="Type a language…" value="${esc(w.to)}"></div>
+          <input class="inp" id="w_to" list="langs" placeholder="Type a language…" value="${esc(w.to)}" oninput="App.wizard.to=this.value.trim();syncWizardSummary()"></div>
       </div>
       <datalist id="langs">${(App.options.languages || []).map(l => `<option value="${esc(l)}">`).join("")}</datalist>
       <div class="field-label">Popular targets</div>
@@ -704,6 +718,7 @@ function renderWizBody() {
   } else {
     renderReviewStep(body);
   }
+  syncWizardSummary();
 }
 
 function wizardEstimateKey(w) {
@@ -811,8 +826,8 @@ function renderReviewStep(body) {
   const needsBase = opt.requires_base_url === true;
   const facts = [
     { k:"Languages", v:`${w.from || "Auto-detect"} → ${w.to || "?"}` },
-    { k:"Quality & profile", v:`${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}` },
-    { k:"Engine", v:`${w.provider} · ${w.model}`, mono:true },
+    { k:"Quality & profile", v:`${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}`, id:"wiz-fact-quality" },
+    { k:"Engine", v:`${w.provider} · ${w.model}`, mono:true, id:"wiz-fact-engine" },
   ];
   const est = w.estimate;
   const providerChips = (App.options.providers || []).map(p =>
@@ -820,7 +835,7 @@ function renderReviewStep(body) {
   const models = (opt.models || []).map(m =>
     `<button type="button" class="modelcard ${w.model === m ? "on" : ""}" aria-pressed="${w.model === m ? "true" : "false"}" onclick="bfPickModel('${esc(m)}')"><div style="min-width:0"><div class="ml">${esc(m)}</div></div></button>`).join("");
   body.innerHTML = `
-    <div class="facts">${facts.map(f => `<div class="fact"><div class="k">${esc(f.k)}</div><div class="v ${f.mono ? "mono" : ""}">${esc(f.v)}</div></div>`).join("")}</div>
+    <div class="facts">${facts.map(f => `<div class="fact"><div class="k">${esc(f.k)}</div><div class="v ${f.mono ? "mono" : ""}"${f.id ? ` id="${f.id}"` : ""}>${esc(f.v)}</div></div>`).join("")}</div>
     <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
     <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen ? "true" : "false"}" onclick="bfToggleAdvanced()">
       <span><span style="color:var(--accent)">⚙</span> Advanced — provider, model, concurrency, QA, context, validation</span>
@@ -835,7 +850,7 @@ function renderReviewStep(body) {
       <div class="modelcards">${models || `<div class="keyline">No preset models</div>`}</div>
       <div style="display:flex;align-items:center;gap:10px;margin:6px 0 14px;flex-wrap:wrap">
         <label for="w_modelid" style="font:500 12px var(--sans);color:var(--muted);white-space:nowrap">Custom model ID</label>
-        <input class="inp" id="w_modelid" style="flex:1 1 220px" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();invalidateWizardEstimate()" onchange="requestEstimate()">
+        <input class="inp" id="w_modelid" style="flex:1 1 220px" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();invalidateWizardEstimate();syncWizardSummary()" onchange="syncWizardSummary();requestEstimate()">
       </div>
       <div class="adv-grid">
         <div class="adv-cell">
@@ -851,6 +866,7 @@ function renderReviewStep(body) {
         <button type="button" class="adv-cell" aria-pressed="${w.validate ? "true" : "false"}" onclick="bfToggleValidate()"><span>Validate output</span><span class="val" style="${w.validate ? "color:var(--good)" : ""}">${w.validate ? "On" : "Off"}</span></button>
       </div>
     </div>`;
+  syncWizardSummary();
   if (w.file && !w.estimate) requestEstimate();
 }
 function bfToggleAdvanced() { syncWizInputs(); App.wizard.advancedOpen = !App.wizard.advancedOpen; renderReviewStep($("#wizbody")); }
@@ -1560,6 +1576,22 @@ async function refreshRuntimeSettings() {
 }
 function setLive(on, txt) { const dt = $("#livedot"), tx = $("#livetxt"); if (dt) dt.classList.toggle("on", on); if (tx) tx.textContent = txt; }
 
+function syncProgressControls(status, summary, runtime) {
+  const st = badgeClass(status);
+  const isRunning = st === "running" || st === "translating";
+  const isPaused = st === "paused";
+  const hasUnresolved = Boolean(
+    (summary && (summary.needs_review || summary.failed || summary.retry_pending)) ||
+    st === "needsreview" || st === "failed"
+  );
+  const canResume = isPaused || st === "stopped" || st === "failed" || st === "needsreview" || Boolean(runtime && runtime.resumable_work);
+  const pauseBtn = $("#pausebtn"), resumeBtn = $("#resumebtn"), stopBtn = $("#stopbtn"), retryBtn = $("#retrybtn");
+  if (pauseBtn) pauseBtn.disabled = !isRunning;
+  if (stopBtn) stopBtn.disabled = !(isRunning || isPaused);
+  if (resumeBtn) resumeBtn.disabled = isRunning || !canResume;
+  if (retryBtn) retryBtn.disabled = !hasUnresolved;
+}
+
 function updateState(s, detailHint) {
   const meta = detailHint || App.selectedJob || {};
   const summary = (meta && meta.summary && s.finished) ? meta.summary : null;
@@ -1571,12 +1603,15 @@ function updateState(s, detailHint) {
   const failed = summary ? summary.failed : (s.failed || 0);
   const p = pct(done, total);
 
-  if (s.paused) setProgressStatus("paused");
-  else if (s.finished) {
+  if (s.paused) {
+    setProgressStatus("paused");
+    syncProgressControls("paused", summary || { needs_review: needsReview, failed }, App.runtimeSettings);
+  } else if (s.finished) {
     const resolvedStatus = (meta && meta.status && meta.status !== "running")
       ? meta.status
       : (failed > 0 ? "failed" : needsReview > 0 ? "needs_review" : "done");
     setProgressStatus(resolvedStatus);
+    syncProgressControls(resolvedStatus, summary || { needs_review: needsReview, failed }, App.runtimeSettings);
   }
 
   const fill = $("#barfill"); if (fill) fill.style.width = p + "%";
@@ -1729,15 +1764,7 @@ async function refreshProgressHero(id, attempt) {
     if (slot && d.output_exists && d.download_url && d.status !== "running") {
       slot.innerHTML = `<a class="btn btn-primary" id="download-epub-btn" href="${esc(d.download_url)}" download="${esc(d.download_filename || "book.epub")}">${d.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`;
     }
-    const st = badgeClass(d.status);
-    const isRunning = st === "running" || st === "translating";
-    const isPaused = st === "paused";
-    const hasUnresolved = Boolean((d.summary && (d.summary.needs_review || d.summary.failed || d.summary.retry_pending)) || st === "needsreview" || st === "failed");
-    const pauseBtn = $("#pausebtn"), resumeBtn = $("#resumebtn"), stopBtn = $("#stopbtn"), retryBtn = $("#retrybtn");
-    if (pauseBtn) pauseBtn.disabled = !isRunning;
-    if (stopBtn) stopBtn.disabled = !(isRunning || isPaused);
-    if (resumeBtn) resumeBtn.disabled = isRunning || !(isPaused || st === "stopped" || st === "failed" || st === "needsreview");
-    if (retryBtn) retryBtn.disabled = !hasUnresolved;
+    syncProgressControls(d.status, d.summary, App.runtimeSettings);
     if ((d.status === "running" || !d.output_exists) && attempt < 20) {
       setTimeout(() => refreshProgressHero(id, attempt + 1), 300);
     }
@@ -1799,8 +1826,10 @@ function bfResumeWithKey(id) {
 async function bfJobControl(id, command, apiKey) {
   const toast = $("#toast");
   const buttons = ["#pausebtn","#resumebtn","#stopbtn"].map(sel => $(sel)).filter(Boolean);
+  const prevDisabled = buttons.map(b => b.disabled);
   buttons.forEach(b => b.disabled = true);
   if (toast) toast.textContent = command + " requested…";
+  let nextStatus = null;
   try {
     const request = { method: "POST" };
     if (command === "resume") {
@@ -1810,18 +1839,26 @@ async function bfJobControl(id, command, apiKey) {
     const r = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/" + command, request);
     const j = await r.json();
     if (r.ok) {
-      if (command === "pause") setProgressStatus("paused");
+      if (command === "pause") nextStatus = "paused";
       if (command === "resume") {
-        setProgressStatus("running");
+        nextStatus = "running";
         if (App.validation) delete App.validation[id];
       }
-      if (command === "stop") setProgressStatus("stopped");
+      if (command === "stop") nextStatus = "stopped";
+      if (nextStatus) {
+        setProgressStatus(nextStatus);
+        if (App.selectedJob && App.selectedJob.id === id) {
+          App.selectedJob.status = nextStatus;
+          renderBookBar();
+        }
+      }
       let message = `${command} requested`;
       if (command === "resume" && j.mode === "signaled") message = "Resume signaled to the live worker.";
       if (command === "resume" && j.mode === "spawned") message = `Resume worker started${j.pid ? " (PID " + j.pid + ")" : ""}.`;
       if (command === "resume" && j.mode === "launching") message = "A resume worker is already starting.";
       if (toast) toast.textContent = message;
       setTimeout(refreshRuntimeSettings, 350);
+      setTimeout(() => refreshProgressHero(id, 0), 350);
     } else if (command === "resume" && j.requires_api_key) {
       showResumeKeyEntry(id, j, toast);
     } else {
@@ -1830,7 +1867,12 @@ async function bfJobControl(id, command, apiKey) {
   } catch (e) {
     if (toast) toast.textContent = `${command} failed`;
   }
-  buttons.forEach(b => b.disabled = false);
+  const resolvedStatus = nextStatus || (App.selectedJob && App.selectedJob.id === id ? App.selectedJob.status : null);
+  if (resolvedStatus) {
+    syncProgressControls(resolvedStatus, App.selectedJob && App.selectedJob.summary, App.runtimeSettings);
+  } else {
+    buttons.forEach((b, idx) => { b.disabled = prevDisabled[idx]; });
+  }
 }
 
 /* ---------------- Review Studio ---------------- */
@@ -1966,6 +2008,49 @@ function segNeedsCheck(seg) {
   return Boolean((seg.soft_warnings || []).length || (seg.status !== "succeeded" && seg.status !== "skipped_cached"));
 }
 
+function reviewDocCounts(doc) {
+  const segs = (doc && doc.segments) || [];
+  let succeeded = 0, cached = 0, needs_review = 0, failed = 0, retry_pending = 0;
+  for (const s of segs) {
+    if (s.status === "succeeded") succeeded++;
+    else if (s.status === "skipped_cached") cached++;
+    else if (s.status === "needs_review") needs_review++;
+    else if (s.status === "failed") failed++;
+    else if (s.status === "retry_pending") retry_pending++;
+  }
+  return {
+    total_segments: segs.length,
+    done: succeeded + cached + needs_review + failed,
+    succeeded, cached, needs_review, failed, retry_pending,
+  };
+}
+function syncReviewJobMeta(id, doc, jobMeta) {
+  const counts = doc ? reviewDocCounts(doc) : ((jobMeta && jobMeta.summary) || {});
+  const merged = Object.assign({ id, book_title: doc && doc.source_book_title }, jobMeta || {}, counts, { summary: counts });
+  App.selectedJob = merged;
+  if (Array.isArray(App.jobs)) {
+    const idx = App.jobs.findIndex(j => j.id === id);
+    if (idx >= 0) {
+      App.jobs[idx] = Object.assign({}, App.jobs[idx], {
+        status: merged.status || App.jobs[idx].status,
+        output_exists: merged.output_exists != null ? merged.output_exists : App.jobs[idx].output_exists,
+        output_is_draft: merged.output_is_draft != null ? merged.output_is_draft : App.jobs[idx].output_is_draft,
+        download_url: merged.download_url != null ? merged.download_url : App.jobs[idx].download_url,
+        download_filename: merged.download_filename || App.jobs[idx].download_filename,
+        done: counts.done,
+        total_segments: counts.total_segments,
+        succeeded: counts.succeeded,
+        cached: counts.cached,
+        needs_review: counts.needs_review,
+        failed: counts.failed,
+        retry_pending: counts.retry_pending,
+      });
+    }
+  }
+  renderNav();
+  renderBookBar();
+}
+
 async function renderReview(stage) {
   const id = App.selected;
   if (!id) { placeholder(stage, "Review studio", "Side-by-side source and translation editor."); return; }
@@ -1988,9 +2073,7 @@ async function renderReview(stage) {
     hintOpen: false, hintText: "", notice: "", canResume: false, resumeKeyPrompt: null,
     drafts: reviewDraftsFor(id),
   };
-  App.selectedJob = Object.assign({ id, book_title: doc.source_book_title }, jobMeta || {}, (jobMeta && jobMeta.summary) || {});
-  renderNav();
-  renderBookBar();
+  syncReviewJobMeta(id, doc, jobMeta);
   drawReview(true);
   if (jobMeta && jobMeta.status === "running") refreshReviewWhileRunning(id, 0);
 }
@@ -2006,6 +2089,7 @@ async function refreshReviewWhileRunning(id, attempt) {
       if (App.screen !== "review" || App.selected !== id || !App.review || App.review.jobId !== id) return;
       if (r.ok) App.review.doc = await r.json();
       if (jr && jr.ok) App.review.jobMeta = await jr.json();
+      syncReviewJobMeta(id, App.review.doc, App.review.jobMeta);
       drawReview(false);
       if (App.review.jobMeta && App.review.jobMeta.status === "running") refreshReviewWhileRunning(id, attempt + 1);
     } catch (_) {}
@@ -2026,8 +2110,29 @@ function bfReviewNav(d) {
   App.review.hintOpen = false; App.review.hintText = ""; App.review.notice = ""; App.review.canResume = false;
   drawReview(false, true);
 }
-function bfReviewFilter(f) { captureActiveReviewDraft(); App.review.filter = f; drawReview(false); }
-function bfReviewSearch(q) { captureActiveReviewDraft(); App.review.search = String(q || ""); drawReview(false); }
+function bfReviewFilter(f) {
+  captureActiveReviewDraft();
+  App.review.filter = f;
+  const existingFilters = $("#rev-filters"), existingRows = $("#rev-rows");
+  if (existingFilters && existingRows) {
+    existingFilters.innerHTML = buildReviewMetaAndFiltersHtml(App.review).filtersHtml;
+    existingRows.innerHTML = buildReviewRowsHtml(App.review);
+    existingRows.scrollTop = 0;
+    return;
+  }
+  drawReview(false);
+}
+function bfReviewSearch(q) {
+  captureActiveReviewDraft();
+  App.review.search = String(q || "");
+  const existingRows = $("#rev-rows");
+  if (existingRows) {
+    existingRows.innerHTML = buildReviewRowsHtml(App.review);
+    existingRows.scrollTop = 0;
+    return;
+  }
+  drawReview(false);
+}
 
 async function bfReviewFlag() {
   captureActiveReviewDraft();
@@ -2085,8 +2190,7 @@ async function bfReviewSave() {
     if (status) status.textContent = R.notice;
     const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(App.selected) + "/review");
     if (refreshed.ok) R.doc = await refreshed.json();
-    App.selectedJob = Object.assign({ id: App.selected, book_title: R.doc && R.doc.source_book_title }, R.jobMeta || {});
-    renderBookBar();
+    syncReviewJobMeta(App.selected, R.doc, R.jobMeta);
     drawReview(false);
   } catch (e) { if (status) status.textContent = e.message || "correction failed"; }
   finally { if (button) button.disabled = false; }
@@ -2129,6 +2233,7 @@ async function bfReviewRetrySubmit() {
     const unresolved = body.unresolved != null ? Number(body.unresolved) : segs.filter(s => s.status === "failed" || s.status === "needs_review" || s.status === "retry_pending").length;
     R.hintOpen = false; R.hintText = ""; R.canResume = true; R.resumeKeyPrompt = null;
     R.notice = `Retry queued (${unresolved} unresolved · ${queued} queued).`;
+    syncReviewJobMeta(App.selected, R.doc, R.jobMeta);
     drawReview(false);
   } catch (e) { if (status) status.textContent = e.message || "retry request failed"; }
 }
@@ -2149,6 +2254,7 @@ async function bfReviewRetryAll() {
     R.notice = retried > 0 || queued > 0
       ? `Queued ${retried} segment${retried === 1 ? "" : "s"} for retry (${unresolved} unresolved · ${queued} queued).`
       : (unresolved > 0 ? `No new segments queued (${unresolved} unresolved).` : "No failed or needs-review segments to retry.");
+    syncReviewJobMeta(id, R.doc, R.jobMeta);
     drawReview(false);
   } catch (e) { if (status) status.textContent = e.message || "retry failed"; }
 }
@@ -2169,6 +2275,7 @@ async function bfReviewResumeNow(apiKey) {
       else if (j.mode === "spawned") R.notice = `Resume worker started${j.pid ? " (PID " + j.pid + ")" : ""}.`;
       else if (j.mode === "launching") R.notice = "A resume worker is already starting.";
       else R.notice = "Resume requested.";
+      syncReviewJobMeta(id, R.doc, R.jobMeta);
       drawReview(false);
     } else if (j.requires_api_key) {
       R.resumeKeyPrompt = j;
@@ -2468,8 +2575,9 @@ function drawValidation(rep) {
   const blockingErrors = bfErrors + (preExistingOnly ? 0 : (baseline ? baseline.new_error_count : ecErrors));
   const preExistingCount = baseline ? (baseline.pre_existing_error_count || 0) : 0;
   const warnings = msgs.filter(m => m.severity === "warning").length;
-  const overall = blockingErrors ? "bad" : (preExistingOnly ? "good" : warnings ? "warn" : "good");
+  const overall = blockingErrors ? "bad" : warnings ? "warn" : "good";
   const title = blockingErrors ? "Validation failed"
+    : (preExistingOnly && warnings) ? `Passed with ${warnings} warning${warnings === 1 ? "" : "s"} (0 new EPUBCheck regressions)`
     : preExistingOnly ? "Passed (0 new EPUBCheck regressions)"
     : warnings ? `Passed with ${warnings} warning${warnings === 1 ? "" : "s"}`
     : "Passed";
@@ -2697,8 +2805,8 @@ function renderStyles(stage) {
       </div>
       <div class="kb-form-grid" style="margin-bottom:12px">
         <div><label class="field-label" for="st_target">Target language</label><input class="inp" id="st_target" list="langopts" placeholder="e.g. Italian" value="${esc(ed.targetLanguage)}"></div>
-        <div><label class="field-label" for="st_scope">Scope</label><select class="inp" id="st_scope" onchange="bfStylePickScope(this.value)">${STYLE_SCOPE_KINDS.map(([k, l]) => `<option value="${k}" ${ed.scope === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-        ${ed.scope !== "global" ? `<div><label class="field-label" for="st_scope_id">${ed.scope === "book" ? "Book ID" : "Series ID"}</label><input class="inp" id="st_scope_id" placeholder="Required scope identifier" value="${esc(ed.scopeId)}"></div>` : ""}
+        <div><label class="field-label" for="st_scope">Scope</label><select class="inp" id="st_scope" onchange="bfStylePickScope(this.value)" ${ed.editing ? "disabled" : ""}>${STYLE_SCOPE_KINDS.map(([k, l]) => `<option value="${k}" ${ed.scope === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+        ${ed.scope !== "global" ? `<div><label class="field-label" for="st_scope_id">${ed.scope === "book" ? "Book ID" : "Series ID"}</label><input class="inp" id="st_scope_id" placeholder="Required scope identifier" value="${esc(ed.scopeId)}" ${ed.editing ? "disabled" : ""}></div>` : ""}
       </div>
       <div>
         <label class="field-label" for="st_content">Style TOML</label>

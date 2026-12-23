@@ -651,3 +651,165 @@ test('entities scope selector toggles scope ID input and preserves typed fields'
   assert.ok(html.includes('id="en_scope_id"'), 'selecting series scope must render scope ID input');
   assert.ok(html.includes('value="Frodo"'), 'switching scope must preserve typed entity name');
 });
+
+test('review search and filter preserve right-pane DOM and scrollTop without rebuilding editor', async () => {
+  const d = await dashboard();
+  const rowsEl = { innerHTML: '', scrollTop: 55 };
+  const filtersEl = { innerHTML: '' };
+  const mainEl = { innerHTML: '<sentinel-editor/>' };
+  const scrollEl = { scrollTop: 240 };
+  d.nodes.set('#rev-rows', rowsEl);
+  d.nodes.set('#rev-filters', filtersEl);
+  d.nodes.set('#rev-main', mainEl);
+  d.nodes.set('#rev-scroll', scrollEl);
+  d.run(`
+    App.selected = "job_s";
+    App.screen = "review";
+    App.review = {
+      jobId: "job_s",
+      idx: 0,
+      filter: "all",
+      search: "",
+      drafts: {},
+      jobMeta: { id: "job_s", status: "needs_review" },
+      doc: {
+        source_book_title: "Search Book",
+        source_language: "English",
+        target_language: "Italian",
+        totals: {},
+        segments: [
+          { segment_id: "s1", chapter_id: "c1", chapter_title: "Harbor", ordinal: 1, status: "succeeded", source_text: "Lantern", target_text: "Lanterna", blocks: [{ block_id: "b1", source_text: "Lantern", target_text: "Lanterna" }] },
+          { segment_id: "s2", chapter_id: "c2", chapter_title: "Lighthouse", ordinal: 2, status: "needs_review", source_text: "Beacon", target_text: "Faro", blocks: [{ block_id: "b2", source_text: "Beacon", target_text: "Faro" }] },
+        ],
+      },
+    };
+  `);
+
+  d.context.bfReviewSearch('Lighthouse');
+  assert.ok(rowsEl.innerHTML.includes('Lighthouse'));
+  assert.ok(!rowsEl.innerHTML.includes('Harbor'));
+  assert.equal(mainEl.innerHTML, '<sentinel-editor/>', 'typing in search must not rewrite #rev-main');
+  assert.equal(scrollEl.scrollTop, 240, 'typing in search must preserve #rev-scroll scrollTop');
+
+  d.context.bfReviewSearch('');
+  d.context.bfReviewFilter('warnings');
+  assert.ok(rowsEl.innerHTML.includes('Lighthouse'));
+  assert.ok(!rowsEl.innerHTML.includes('Harbor'));
+  assert.equal(mainEl.innerHTML, '<sentinel-editor/>', 'switching filter must not rewrite #rev-main');
+  assert.equal(scrollEl.scrollTop, 240, 'switching filter must preserve #rev-scroll scrollTop');
+});
+
+test('bfJobControl maintains state-aware disabled buttons after pause, resume, and stop', async () => {
+  const d = await dashboard();
+  const pauseBtn = { disabled: false };
+  const resumeBtn = { disabled: true };
+  const stopBtn = { disabled: false };
+  const retryBtn = { disabled: true };
+  const pill = { textContent: '', className: '' };
+  d.nodes.set('#pausebtn', pauseBtn);
+  d.nodes.set('#resumebtn', resumeBtn);
+  d.nodes.set('#stopbtn', stopBtn);
+  d.nodes.set('#retrybtn', retryBtn);
+  d.nodes.set('#progpill', pill);
+  d.run('App.selected = "job_ctrl"; App.selectedJob = { id: "job_ctrl", status: "running", summary: { needs_review: 0, failed: 0, retry_pending: 0 } };');
+  d.respond(() => ({ ok: true, json: async () => ({ mode: 'signaled' }) }));
+
+  await d.context.bfJobControl('job_ctrl', 'pause');
+  assert.equal(pauseBtn.disabled, true, 'Pause must stay disabled while paused');
+  assert.equal(resumeBtn.disabled, false, 'Resume must be enabled while paused');
+  assert.equal(stopBtn.disabled, false, 'Stop must remain enabled while paused');
+
+  await d.context.bfJobControl('job_ctrl', 'resume');
+  assert.equal(pauseBtn.disabled, false, 'Pause must be enabled while running');
+  assert.equal(resumeBtn.disabled, true, 'Resume must stay disabled while running');
+  assert.equal(stopBtn.disabled, false, 'Stop must remain enabled while running');
+
+  await d.context.bfJobControl('job_ctrl', 'stop');
+  assert.equal(pauseBtn.disabled, true, 'Pause must stay disabled while stopped');
+  assert.equal(resumeBtn.disabled, false, 'Resume must be enabled while stopped');
+  assert.equal(stopBtn.disabled, true, 'Stop must stay disabled while stopped');
+});
+
+test('bfReviewSave updates sidebar, bookbar, and library job counts immediately', async () => {
+  const d = await dashboard();
+  const bookbar = { innerHTML: '', hidden: true };
+  d.nodes.set('#bookbar', bookbar);
+  d.run(`
+    App.selected = "job_fix";
+    App.screen = "review";
+    App.jobs = [{ id: "job_fix", book_title: "Draft Book", status: "needs_review", target_lang: "Italian", needs_review: 1, failed: 0, retry_pending: 0, done: 1, total_segments: 1 }];
+  `);
+  let resolved = false;
+  d.respond(url => {
+    if (url.endsWith('/translation')) {
+      resolved = true;
+      return { ok: true, json: async () => ({ job_status: 'succeeded', output_exists: true, output_is_draft: false, download_url: '/api/jobs/job_fix/epub', download_filename: 'Draft.epub' }) };
+    }
+    if (url.endsWith('/review')) {
+      return {
+        ok: true,
+        json: async () => ({
+          source_book_title: 'Draft Book',
+          source_language: 'English',
+          target_language: 'Italian',
+          totals: {},
+          segments: [{
+            segment_id: 'seg_1', chapter_id: 'c1', ordinal: 1,
+            status: resolved ? 'succeeded' : 'needs_review',
+            flagged: false, human_corrected: resolved,
+            source_text: 'Hello', target_text: resolved ? 'Salve' : 'Ciao',
+            blocks: [{ block_id: 'b1', source_text: 'Hello', target_text: resolved ? 'Salve' : 'Ciao' }],
+          }],
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ id: 'job_fix', status: 'needs_review', output_exists: true, output_is_draft: true, download_url: '/api/jobs/job_fix/epub', summary: { total_segments: 1, done: 1, succeeded: 0, cached: 0, needs_review: 1, failed: 0, retry_pending: 0 } }) };
+  });
+
+  await d.context.renderReview(d.nodes.get('#stage'));
+  assert.ok(d.nodes.get('#nav').innerHTML.includes('tab-pill warn">1<'), 'initial nav badge should show 1 unresolved');
+  assert.ok(bookbar.innerHTML.includes('Download draft EPUB'));
+
+  d.context.bfReviewDraftInput('seg_1', 'b1', 'Salve');
+  await d.context.bfReviewSave();
+  assert.equal(d.run('App.jobs[0].needs_review'), 0);
+  assert.equal(d.run('App.jobs[0].status'), 'succeeded');
+  assert.ok(!d.nodes.get('#nav').innerHTML.includes('tab-pill warn'), 'nav unresolved pill must clear after saving fix');
+  assert.ok(bookbar.innerHTML.includes('Download EPUB') && !bookbar.innerHTML.includes('Download draft EPUB'));
+});
+
+test('freshWizard aligns with balanced preset deepseek-flash, syncs wizard summary on model edits, validation surfaces warnings with pre-existing errors, and styles edit locks scope', async () => {
+  const d = await dashboard();
+  assert.equal(d.context.freshWizard().model, 'deepseek-flash');
+  const sumEl = { innerHTML: '' };
+  const engEl = { textContent: '' };
+  d.nodes.set('#wiz-summary-m', sumEl);
+  d.nodes.set('#wiz-fact-engine', engEl);
+  d.run('App.wizard = freshWizard(); App.wizard.provider = "mock"; App.wizard.model = "mock-prefix-target";');
+  d.context.syncWizardSummary();
+  assert.ok(sumEl.innerHTML.includes('mock-prefix-target'));
+  assert.equal(engEl.textContent, 'mock · mock-prefix-target');
+
+  d.context.drawValidation({
+    epubcheck: {
+      ran: true,
+      version: '5.3.0',
+      status: 'pre_existing_errors',
+      messages: [
+        { severity: 'error', code: 'RSC-005', location: 'ch1.xhtml(1,1)', text: 'legacy attribute' },
+        { severity: 'warning', code: 'RSC-017', location: 'ch1.xhtml(4,2)', text: 'minor warning' },
+      ],
+      baseline: { source_path: 'src.epub', source_error_count: 1, pre_existing_error_count: 1, new_error_count: 0, new_errors: [] },
+    },
+    bookforge_validators: { status: 'valid', xml_valid: true, files_checked: 2, messages: [] },
+  });
+  const valHtml = d.nodes.get('#stage').innerHTML;
+  assert.ok(valHtml.includes('val-icon warn'), 'warnings must still show warn icon even with pre-existing-only errors');
+  assert.ok(valHtml.includes('Passed with 1 warning (0 new EPUBCheck regressions)'), valHtml);
+
+  d.run('App.screen = "styles"; App.styles = { items: [], editor: { editing: 7, targetLanguage: "Italian", scope: "series", scopeId: "trilogy", content: "[meta]" } };');
+  d.context.renderStyles(d.nodes.get('#stage'));
+  const stHtml = d.nodes.get('#stage').innerHTML;
+  assert.match(stHtml, /id="st_scope"[^>]*disabled/, 'editing a style sheet must disable scope reassignment');
+  assert.match(stHtml, /id="st_scope_id"[^>]*disabled/, 'editing a style sheet must disable scope ID reassignment');
+});
