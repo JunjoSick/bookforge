@@ -65,6 +65,11 @@ async fn job_detail(
     let detail = tokio::task::spawn_blocking(move || -> Result<Option<JobDetail>> {
         let store = JobStore::open(store_path)?;
         let job = store.get_job(&lookup)?;
+        let summary = if job.is_some() {
+            store.summary(&lookup)?
+        } else {
+            None
+        };
         let events_path = events_path_for(job.as_ref(), &lookup);
         if job.is_none() && !events_path.exists() {
             return Ok(None);
@@ -76,7 +81,7 @@ async fn job_detail(
         for event in tailer.poll()? {
             run.fold(&event);
         }
-        Ok(Some(JobDetail::new(lookup, job, run.into_state())))
+        Ok(Some(JobDetail::new(lookup, job, summary, run.into_state())))
     })
     .await??;
 
@@ -1026,13 +1031,62 @@ async fn resolve_events_path(id: String, store_path: PathBuf) -> PathBuf {
 // Wire types
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct BookTitleCacheEntry {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+static BOOK_TITLE_CACHE: std::sync::LazyLock<Mutex<HashMap<BookTitleCacheEntry, Option<String>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Lightweight, cached EPUB metadata title lookup for library and progress
+/// cards. Reads only container.xml + package OPF via `inspect_epub` and skips
+/// non-file/symlink paths so polling `/api/jobs` stays fast and safe.
+fn book_title_for_job(job: &JobRecord) -> Option<String> {
+    let source_path = job
+        .input_snapshot_path
+        .as_deref()
+        .filter(|path| path.is_file())
+        .unwrap_or(job.input_path.as_path());
+    let meta = std::fs::symlink_metadata(source_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let cache_entry = BookTitleCacheEntry {
+        path: source_path.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    if let Ok(cache) = BOOK_TITLE_CACHE.lock()
+        && let Some(cached) = cache.get(&cache_entry)
+    {
+        return cached.clone();
+    }
+    let title = bookforge_epub::inspect_epub(source_path)
+        .ok()
+        .and_then(|info| info.title)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Ok(mut cache) = BOOK_TITLE_CACHE.lock() {
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(cache_entry, title.clone());
+    }
+    title
+}
+
 #[derive(Serialize)]
 struct JobListItem {
     id: String,
     status: String,
     provider: String,
     model: String,
+    source_lang: Option<String>,
     target_lang: String,
+    book_title: Option<String>,
     input_path: String,
     output_path: String,
     output_exists: bool,
@@ -1060,7 +1114,9 @@ impl JobListItem {
             status: summary.status.clone(),
             provider: job.provider.clone(),
             model: job.model.clone(),
+            source_lang: job.source_lang.clone(),
             target_lang: job.target_lang.clone(),
+            book_title: book_title_for_job(job),
             input_path: job.input_path.display().to_string(),
             output_path: job.output_path.display().to_string(),
             output_exists: export.exists,
@@ -1082,8 +1138,20 @@ impl JobListItem {
 }
 
 #[derive(Serialize)]
+struct JobDetailSummary {
+    total_segments: usize,
+    done: usize,
+    succeeded: usize,
+    cached: usize,
+    needs_review: usize,
+    failed: usize,
+    retry_pending: usize,
+}
+
+#[derive(Serialize)]
 struct JobDetail {
     id: String,
+    book_title: Option<String>,
     input_path: String,
     output_path: String,
     output_exists: bool,
@@ -1096,6 +1164,7 @@ struct JobDetail {
     source_lang: Option<String>,
     target_lang: String,
     status: String,
+    summary: Option<JobDetailSummary>,
     state: RunState,
 }
 
@@ -1280,7 +1349,12 @@ fn runtime_settings_view(
 }
 
 impl JobDetail {
-    fn new(id: String, job: Option<JobRecord>, state: RunState) -> Self {
+    fn new(
+        id: String,
+        job: Option<JobRecord>,
+        summary: Option<JobSummary>,
+        state: RunState,
+    ) -> Self {
         let provider = job
             .as_ref()
             .map(|j| j.provider.clone())
@@ -1301,9 +1375,23 @@ impl JobDetail {
             .map(|j| j.output_path.display().to_string())
             .or_else(|| state.output_path.clone())
             .unwrap_or_default();
+        let book_title = job.as_ref().and_then(book_title_for_job);
         let export = job.as_ref().map(|j| export_info_for_job(j, true));
+        let detail_summary = summary.map(|s| {
+            let done = s.succeeded + s.cached + s.needs_review + s.failed;
+            JobDetailSummary {
+                total_segments: s.total_segments,
+                done,
+                succeeded: s.succeeded,
+                cached: s.cached,
+                needs_review: s.needs_review,
+                failed: s.failed,
+                retry_pending: s.retry_pending,
+            }
+        });
         Self {
             id,
+            book_title,
             input_path,
             output_path,
             output_exists: export.as_ref().is_some_and(|e| e.exists),
@@ -1327,6 +1415,7 @@ impl JobDetail {
                     "running".into()
                 }
             }),
+            summary: detail_summary,
             state,
         }
     }

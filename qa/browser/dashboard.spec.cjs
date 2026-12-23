@@ -14,26 +14,46 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function buildMinimalEpub(destPath, title = 'Browser Fixture') {
+function buildMinimalEpub(destPath, title = 'Browser Fixture', chapterCount = 1) {
+  const manifestItems = [
+    '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+  ];
+  const spineItems = [];
+  const navItems = [];
   const entries = [
     ['mimetype', 'application/epub+zip'],
     [
       'META-INF/container.xml',
       '<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
     ],
+  ];
+
+  for (let i = 1; i <= chapterCount; i++) {
+    const id = `ch${i}`;
+    const href = `ch${i}.xhtml`;
+    manifestItems.push(`<item id="${id}" href="${href}" media-type="application/xhtml+xml"/>`);
+    spineItems.push(`<itemref idref="${id}"/>`);
+    navItems.push(`<li><a href="${href}">Chapter ${i}</a></li>`);
+    const heading = chapterCount === 1 ? 'Chapter One' : `Chapter ${i}`;
+    entries.push([
+      href,
+      `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><title>${heading}</title></head><body><h1>${heading}</h1><p>The lantern flickered beside the <em>wooden</em> pier in section ${i} while harbor bells rang.</p><p>A small sailboat drifted past the breakwater under pale clouds during passage ${i}.</p></body></html>`,
+    ]);
+  }
+
+  entries.splice(
+    2,
+    0,
     [
       'content.opf',
-      `<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:00000000-0000-4000-8000-000000000042</dc:identifier><dc:title>${title}</dc:title><dc:language>en</dc:language><meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`,
+      `<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:00000000-0000-4000-8000-000000000042</dc:identifier><dc:title>${title}</dc:title><dc:language>en</dc:language><meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata><manifest>${manifestItems.join('')}</manifest><spine>${spineItems.join('')}</spine></package>`,
     ],
     [
       'nav.xhtml',
-      '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en"><head><title>Contents</title></head><body><nav epub:type="toc"><h1>Contents</h1><ol><li><a href="ch1.xhtml">Chapter One</a></li></ol></nav></body></html>',
-    ],
-    [
-      'ch1.xhtml',
-      '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><title>Chapter One</title></head><body><h1>Chapter One</h1><p>The lantern flickered beside the <em>wooden</em> pier while harbor bells rang.</p><p>A small sailboat drifted past the breakwater under pale clouds.</p></body></html>',
-    ],
-  ];
+      `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en"><head><title>Contents</title></head><body><nav epub:type="toc"><h1>Contents</h1><ol>${navItems.join('')}</ol></nav></body></html>`,
+    ]
+  );
+
   const locals = [];
   const centrals = [];
   let offset = 0;
@@ -129,6 +149,15 @@ async function withServer(testInfo, fn) {
   }
 }
 
+async function navClick(page, label) {
+  const menuBtn = page.locator('#menu-toggle');
+  if (await menuBtn.isVisible()) {
+    await menuBtn.click();
+    await expect(page.locator('#shell')).toHaveClass(/drawer-open/);
+  }
+  await page.locator('#nav button.tab', { hasText: label }).first().click();
+}
+
 async function launchMockViaWizard(page, epubPath, modelName) {
   await page.getByRole('button', { name: '+ New translation', exact: true }).first().click();
   await page.locator('#fileinput').setInputFiles(epubPath);
@@ -151,6 +180,11 @@ test('real server exchanges a session, renders the library, and revokes sign-out
   page.on('pageerror', error => errors.push(error.message));
   await withServer(testInfo, async ({ bootstrap, origin }) => {
     expect((await page.request.get(`${origin}/api/jobs`)).status()).toBe(401);
+    // Unauthenticated root shows the styled editorial login page.
+    await page.goto(`${origin}/`);
+    await expect(page.locator('.auth-card')).toBeVisible();
+    await expect(page.locator('.auth-brand')).toContainText('BookForge dashboard');
+
     await page.goto(bootstrap);
     await expect(page.getByRole('heading', { name: 'Your library' })).toBeVisible();
     await expect(page).toHaveURL(`${origin}/`);
@@ -181,6 +215,7 @@ test('full reader workflow: upload, mock translate, review draft preservation, d
 
     // Wait for Progress to reach finished and expose authenticated EPUB download.
     await expect(page.locator('#download-epub-btn')).toBeVisible({ timeout: 15000 });
+    await expect(page.locator('.prog-hero .t')).toHaveText('Harbor Bells');
     const downloadHref = await page.locator('#download-epub-btn').getAttribute('href');
     expect(downloadHref).toMatch(/^\/api\/jobs\/.+\/epub$/);
     const dlResp = await page.request.get(`${origin}${downloadHref}`);
@@ -193,6 +228,7 @@ test('full reader workflow: upload, mock translate, review draft preservation, d
     // Open Review, pick the chapter segment containing <em> marker, edit draft, and Flag.
     await page.getByRole('button', { name: 'Open review →' }).click();
     await expect(page.locator('.rev-edit').first()).toBeVisible();
+    await expect(page.locator('#bookbar')).toBeVisible();
     const chapterRow = page.locator('.rev-row', { hasText: 'Chapter One' }).first();
     if (await chapterRow.count()) await chapterRow.click();
     await expect(page.locator('.rev-markers')).toContainText('Protected formatting markers intact');
@@ -218,13 +254,13 @@ test('full reader workflow: upload, mock translate, review draft preservation, d
     await expect(page.locator('#val-download-epub')).toBeVisible({ timeout: 10000 });
     expect(validatePosts).toBe(1);
 
-    await page.getByRole('button', { name: 'Review', exact: true }).click();
+    await page.getByRole('tab', { name: 'Review' }).click();
     await expect(page.locator('.rev-edit').first()).toBeVisible();
     await page.locator('.rev-edit').first().fill(draftVal + ' v2');
     await page.locator('#rev-save').click();
     await expect(page.locator('#rev-save-status')).toContainText('saved');
 
-    await page.getByRole('button', { name: 'Validation', exact: true }).click();
+    await page.getByRole('tab', { name: 'Validation' }).click();
     await expect(page.locator('#val-download-epub')).toBeVisible({ timeout: 10000 });
     expect(validatePosts).toBe(2);
     expect(errors).toEqual([]);
@@ -241,10 +277,6 @@ test('incomplete mock-malformed-json launch preserves draft EPUB, offers direct 
     await page.goto(bootstrap);
     await launchMockViaWizard(page, epubPath, 'mock-malformed-json');
 
-    // Depending on timing relative to the 150ms startup check, the browser
-    // lands either directly on Review (fast exit 3) or on Progress (finished
-    // shortly after). Neither may surface a 500 launch error, and both must
-    // preserve the draft EPUB and direct browser retry/resume controls.
     await expect(
       page.locator('#rev-unresolved-summary, #download-epub-btn').first()
     ).toBeVisible({ timeout: 15000 });
@@ -266,20 +298,21 @@ test('incomplete mock-malformed-json launch preserves draft EPUB, offers direct 
   });
 });
 
-test('keyboard focus reaches nav and upload, and 390/768/1024px layouts avoid horizontal overflow', async ({ page }, testInfo) => {
+test('keyboard focus reaches all sidebar nav tabs and upload, and 390/768/1024/1440px avoid overflow and overlap', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const epubPath = testInfo.outputPath('responsive.epub');
   buildMinimalEpub(epubPath, 'Responsive Book');
 
   await withServer(testInfo, async ({ bootstrap }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(bootstrap);
     await expect(page.getByRole('heading', { name: 'Your library' })).toBeVisible();
     await expect(page.locator('#nav button.tab')).toHaveCount(8);
 
-    // Keyboard Tab must reach every native navigation tab in order.
+    // Keyboard Tab must reach all 8 native navigation buttons in sidebar order.
     const focusedTabs = new Set();
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 18; i++) {
       await page.keyboard.press('Tab');
       const info = await page.evaluate(() => {
         const el = document.activeElement;
@@ -289,7 +322,17 @@ test('keyboard focus reaches nav and upload, and 390/768/1024px layouts avoid ho
     }
     expect(focusedTabs.size).toBe(8);
 
-    // Create one completed job so Review can be checked across all 3 viewports.
+    // Theme toggle persists across reload; sidebar collapses and expands cleanly.
+    await page.locator('.sidebar-foot .themetoggle').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await page.locator('#rail-toggle').click();
+    await expect(page.locator('#shell')).toHaveClass(/sidebar-collapsed/);
+    await page.locator('#rail-toggle').click();
+    await expect(page.locator('#shell')).not.toHaveClass(/sidebar-collapsed/);
+
+    // Create one completed job so all book screens can be verified across viewports.
     await launchMockViaWizard(page, epubPath, 'mock-prefix-target');
     await expect(page.locator('#download-epub-btn')).toBeVisible({ timeout: 15000 });
 
@@ -300,12 +343,13 @@ test('keyboard focus reaches nav and upload, and 390/768/1024px layouts avoid ho
     const dropFocused = await page.evaluate(() => document.activeElement && document.activeElement.id === 'epub-dropzone');
     expect(dropFocused).toBe(true);
 
-    // Check 390, 768, and 1024px widths on Library, Wizard, and Review.
-    for (const width of [390, 768, 1024]) {
+    // Verify zero horizontal overflow across 390, 768, 1024, and 1440px on all key screens.
+    for (const width of [390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 844 });
-      for (const screenBtn of ['Library', 'Review']) {
-        await page.getByRole('button', { name: screenBtn, exact: true }).click();
+      for (const screenBtn of ['Library', 'Progress', 'Review', 'Validation', 'Audiobooks', 'Glossary', 'Styles', 'Entities']) {
+        await navClick(page, screenBtn);
         if (screenBtn === 'Review') await expect(page.locator('.rev-edit').first()).toBeVisible();
+        if (screenBtn === 'Validation') await expect(page.locator('.val-hero')).toBeVisible({ timeout: 10000 });
         const metrics = await page.evaluate(() => ({
           scrollWidth: document.documentElement.scrollWidth,
           innerWidth: window.innerWidth,
@@ -313,12 +357,105 @@ test('keyboard focus reaches nav and upload, and 390/768/1024px layouts avoid ho
         expect(metrics.scrollWidth, `${screenBtn} at ${width}px`).toBeLessThanOrEqual(metrics.innerWidth);
       }
       if (width === 390) {
+        await navClick(page, 'Review');
+        await expect(page.locator('.rev-edit').first()).toBeVisible();
         const box = await page.locator('.rev-edit').first().boundingBox();
         const saveBox = await page.locator('#rev-save').boundingBox();
         expect(box.width).toBeGreaterThanOrEqual(280);
         expect(saveBox.x + saveBox.width).toBeLessThanOrEqual(390);
       }
     }
+    expect(errors).toEqual([]);
+  });
+});
+
+test('review preserves segment-list scroll position on selection, supports search and Alt+Arrow navigation', async ({ page }, testInfo) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const epubPath = testInfo.outputPath('long-book.epub');
+  buildMinimalEpub(epubPath, 'Long Scroll Novel', 18);
+
+  await withServer(testInfo, async ({ bootstrap }) => {
+    await page.setViewportSize({ width: 1280, height: 760 });
+    await page.goto(bootstrap);
+    await launchMockViaWizard(page, epubPath, 'mock-prefix-target');
+    await expect(page.locator('#download-epub-btn')).toBeVisible({ timeout: 20000 });
+
+    // Library search and filter find the book cleanly by OPF title.
+    await navClick(page, 'Library');
+    await expect(page.locator('.book-title', { hasText: 'Long Scroll Novel' })).toBeVisible();
+    await page.locator('#lib-search-input').fill('Long Scroll');
+    await expect(page.locator('.book-card')).toHaveCount(1);
+    await page.locator('.book-title-btn', { hasText: 'Long Scroll Novel' }).click();
+
+    // Scroll down the Review segment list, click a lower segment, verify scrollTop does not reset to 0.
+    await expect(page.locator('#rev-rows .rev-row').nth(14)).toBeVisible();
+    const scrolledTop = await page.evaluate(() => {
+      const list = document.querySelector('#rev-rows');
+      list.scrollTop = list.scrollHeight;
+      return list.scrollTop;
+    });
+    expect(scrolledTop).toBeGreaterThan(80);
+    await page.locator('#rev-rows .rev-row').nth(14).click();
+    const afterClickTop = await page.evaluate(() => document.querySelector('#rev-rows').scrollTop);
+    expect(afterClickTop).toBeGreaterThan(80);
+    await expect(page.locator('.rev-bar .ref')).toContainText('Chapter 14');
+
+    // Alt+ArrowRight advances cleanly to Chapter 15.
+    await page.keyboard.press('Alt+ArrowRight');
+    await expect(page.locator('.rev-bar .ref')).toContainText('Chapter 15');
+
+    // Sidebar preview text strips raw <m1> formatting markers.
+    const previews = await page.locator('#rev-rows .rev-row .prev').allTextContents();
+    expect(previews.some(t => /<\/?m\d+>/.test(t))).toBe(false);
+    expect(errors).toEqual([]);
+  });
+});
+
+test('knowledge base CRUD works end-to-end across Glossary, Styles, and Entities with scope ID toggle', async ({ page }, testInfo) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+
+  await withServer(testInfo, async ({ bootstrap }) => {
+    await page.setViewportSize({ width: 1280, height: 840 });
+    await page.goto(bootstrap);
+
+    // Glossary add & remove.
+    await navClick(page, 'Glossary');
+    await page.locator('#gl_src').fill('Harbor Watch');
+    await page.locator('#gl_tgt').fill('Guardia del Porto');
+    await page.getByRole('button', { name: 'Add term', exact: true }).click();
+    await expect(page.locator('#gl_table')).toContainText('Harbor Watch');
+    await expect(page.locator('#gl_table')).toContainText('Guardia del Porto');
+    await page.locator('#gl_table .row-action.danger').first().click();
+    await expect(page.locator('#gl_table')).not.toContainText('Harbor Watch');
+
+    // Styles: starter template button, add, edit, save resets editor back to add mode, delete.
+    await navClick(page, 'Styles');
+    await page.getByRole('button', { name: 'Insert starter TOML template', exact: true }).click();
+    await expect(page.locator('#st_content')).toHaveValue(/schema_version = 1/);
+    await page.getByRole('button', { name: 'Add sheet', exact: true }).click();
+    await expect(page.locator('#st_table .gl-row')).toHaveCount(1);
+    await page.locator('#st_table .row-action').first().click();
+    await expect(page.getByRole('button', { name: 'Save changes', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Add sheet', exact: true })).toBeVisible();
+    await page.locator('#st_table .row-action.danger').first().click();
+    await expect(page.locator('#st_table')).toContainText('No style sheets stored yet.');
+
+    // Entities: changing Scope from Global to Series reveals #en_scope_id while preserving form text.
+    await navClick(page, 'Entities');
+    await page.locator('#en_source').fill('Captain Vera');
+    await page.locator('#en_target').fill('Capitana Vera');
+    await page.locator('#en_scope').selectOption('series');
+    await expect(page.locator('#en_scope_id')).toBeVisible();
+    await expect(page.locator('#en_source')).toHaveValue('Captain Vera');
+    await page.locator('#en_scope_id').fill('harbor-trilogy');
+    await page.getByRole('button', { name: 'Add entity', exact: true }).click();
+    await expect(page.locator('#en_table')).toContainText('Captain Vera');
+    await expect(page.locator('#en_table')).toContainText('Capitana Vera');
+    await page.locator('#en_table .row-action.danger').first().click();
+    await expect(page.locator('#en_table')).toContainText('No entities stored yet.');
     expect(errors).toEqual([]);
   });
 });

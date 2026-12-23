@@ -10,16 +10,16 @@ function bfSignedOut() {
   const old = $("#auth-notice"); if (old) return;
   const banner = document.createElement("div");
   banner.id = "auth-notice";
-  banner.style.cssText = "position:fixed;left:0;right:0;top:0;z-index:9999;padding:12px 18px;background:#7a1f1f;color:#fff;font:500 13px system-ui,sans-serif;text-align:center";
+  banner.setAttribute("role", "alert");
+  banner.style.cssText = "position:fixed;left:0;right:0;top:0;z-index:9999;padding:12px 18px;background:#8c2b1c;color:#fff;font:500 13px system-ui,sans-serif;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.25)";
   banner.textContent = "Dashboard session expired or signed out — run `bookforge serve` again and open the sign-in link it prints.";
   document.body.appendChild(banner);
 }
-// Sign out: the server forgets this session and expires the cookie; the clean
-// reload then lands on the login screen.
 async function bfSignOut() {
   try { await bfFetch("/api/auth/logout", { method: "POST" }); } catch (e) {}
   location.replace("/");
 }
+
 const $ = (sel, el) => (el || document).querySelector(sel);
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 function esc(value) { return String(value == null ? "" : value).replace(/[&<>"']/g, ch => ESC[ch]); }
@@ -27,10 +27,56 @@ function num(n) { return (n || 0).toLocaleString(); }
 function pct(done, total) { return total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0; }
 function shorten(s, n) { s = s || ""; return s.length > n ? s.slice(0, n - 1) + "…" : s; }
 function badgeClass(status) { return (status || "").toLowerCase().replace(/[^a-z]/g, ""); }
+function stripMarkers(s) { return String(s || "").replace(/<\/?[mer]\d+\s*\/?>/g, "").replace(/\s+/g, " ").trim(); }
+function baseFilename(path) { return String(path || "").split(/[\\/]/).pop() || ""; }
 function titleFromPath(path) {
-  let base = String(path || "").split(/[\\/]/).pop() || "book";
-  base = base.replace(/\.epub$/i, "").replace(/^\d{6,}-/, "").replace(/[._-]+/g, " ").trim();
+  let base = baseFilename(path) || "book";
+  base = base
+    .replace(/\.epub$/i, "")
+    .replace(/^\d{6,}-(?:\d+-)?/, "")
+    .replace(/\b(z[\s._-]*lib(?:rary)?[\s._-]*sk|1lib[\s._-]*sk|z-lib\.org)\b/gi, "")
+    .replace(/[._-]+/g, " ")
+    .replace(/[,\s]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   return base ? base.charAt(0).toUpperCase() + base.slice(1) : "Untitled";
+}
+function displayBookTitle(job) {
+  if (!job) return "Untitled";
+  if (job.book_title && String(job.book_title).trim()) return String(job.book_title).trim();
+  if (job.input_path) return titleFromPath(job.input_path);
+  return job.id || "Untitled";
+}
+function coverTone(title) {
+  let h = 0;
+  const s = String(title || "B");
+  for (let i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) >>> 0;
+  return "cover-t" + (h % 5);
+}
+function fmtStatus(status) {
+  const raw = String(status || "").trim();
+  const key = badgeClass(raw);
+  switch (key) {
+    case "succeeded": case "done": case "completed": return "Completed";
+    case "needsreview": return "Needs review";
+    case "running": return "Translating";
+    case "paused": return "Paused";
+    case "stopped": return "Stopped";
+    case "failed": case "error": return "Failed";
+    case "retrypending": return "Retry queued";
+    case "stitching": return "Stitching";
+    case "starting": return "Starting";
+    case "cancelled": return "Cancelled";
+    case "succeededwithwarnings": return "Completed with warnings";
+    default: return raw ? raw.replace(/_/g, " ") : "Unknown";
+  }
+}
+function fmtBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!n || !Number.isFinite(n)) return "";
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+  if (n >= 1024) return Math.round(n / 1024) + " KB";
+  return n + " B";
 }
 function fmtDur(secs) {
   secs = Math.round(secs);
@@ -44,25 +90,37 @@ function elapsedSecs(s) {
     return (s.last_timestamp_ms - s.first_timestamp_ms) / 1000;
   return 0;
 }
-// Rate and ETA describe this invocation's fresh work only: cache hits and
-// checkpoints restored by a resume are progress, not throughput.
 function runCompleted(s) { return s.run_completed_segments ?? Math.max(0, (s.done_segments || 0) - (s.cached || 0)); }
 function segPerMin(s) { const e = elapsedSecs(s); return e > 0 ? runCompleted(s) / e * 60 : 0; }
 function etaSecs(s) { const total = s.run_total_segments ?? Math.max(0, (s.total_segments || 0) - (s.cached || 0)); const r = Math.max(0, total - runCompleted(s)); const pm = segPerMin(s); return !s.finished && pm > 0 ? r / (pm / 60) : 0; }
 function fmtCost(v) { return v == null ? "n/a" : "$" + Number(v).toFixed(2); }
 
+function initialTheme() {
+  const saved = localStorage.getItem("bf-theme");
+  if (saved === "light" || saved === "dark") return saved;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    try { if (window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark"; } catch (_) {}
+  }
+  return "light";
+}
+
 const QUALITY = [
-  { id:"economy",  name:"Economy",  desc:"Fast, very cheap. Good for drafts.", profile:"fastest",  provider:"deepseek", model:"deepseek-v4-flash" },
-  { id:"balanced", name:"Balanced", desc:"Strong quality, sensible price.",   profile:"balanced", provider:"deepseek", model:"deepseek-v4-flash", rec:true },
-  { id:"finest",   name:"Finest",   desc:"Top models, literary register.",    profile:"safe",     provider:"openrouter", model:"openrouter/auto" },
+  { id:"economy",  name:"Economy",  desc:"Fastest throughput at minimal cost. Ideal for quick reading drafts.", profile:"fastest",  provider:"deepseek",   model:"deepseek-flash", qa:"off",        context:1 },
+  { id:"balanced", name:"Balanced", desc:"Strong literary fidelity with automatic QA checks on flagged passages.", profile:"balanced", provider:"deepseek",   model:"deepseek-flash", qa:"suspicious", context:3, rec:true },
+  { id:"finest",   name:"Finest",   desc:"Highest-register literary care with full-book QA and wider context.",   profile:"safe",     provider:"openrouter", model:"openrouter/auto", qa:"all",       context:5 },
 ];
 
 const App = {
   screen: "library",
-  theme: localStorage.getItem("bf-theme") || "light",
+  theme: initialTheme(),
+  sidebarCollapsed: localStorage.getItem("bf-sidebar") === "collapsed",
+  drawerOpen: false,
   jobs: [],
   audiobooks: [],
+  libraryFilter: "all",
+  libraryQuery: "",
   selected: null,
+  selectedJob: null,
   es: null,
   options: { languages: ["English","Italian","Spanish","French","German"], providers: [], audio_providers: [], ffmpeg_available: false },
   providerKeys: {},
@@ -79,10 +137,16 @@ const App = {
   runtimeJob: null,
   runtimeRefreshPending: false,
   reviewDrafts: {},
+  reviewPositions: {},
+  validationFilter: "all",
+  validationGroupByRule: true,
+  glossaryQuery: "",
+  stylesQuery: "",
+  entitiesQuery: "",
 };
 
 function freshWizard() {
-  return { step:0, file:null, fileName:"", from:"", to:"Italian", quality:"balanced",
+  return { step:0, file:null, fileName:"", fileSize:0, from:"", to:"Italian", quality:"balanced",
     provider:"deepseek", model:"deepseek-v4-flash", profile:"balanced",
     advancedOpen:false, concurrency:4, qa:"suspicious", context:3, validate:false,
     apiKey:"", baseUrl:"", estimate:null, status:"" };
@@ -100,10 +164,35 @@ function freshAudioWizard() {
 
 function applyTheme() {
   document.documentElement.setAttribute("data-theme", App.theme);
-  $("#sun").classList.toggle("on", App.theme === "light");
-  $("#moon").classList.toggle("on", App.theme === "dark");
+  const sun = $("#sun"), moon = $("#moon");
+  if (sun) sun.classList.toggle("on", App.theme === "light");
+  if (moon) moon.classList.toggle("on", App.theme === "dark");
 }
 function bfTheme() { App.theme = App.theme === "dark" ? "light" : "dark"; localStorage.setItem("bf-theme", App.theme); applyTheme(); }
+
+function applyShellState() {
+  const shell = $("#shell");
+  if (shell) {
+    shell.classList.toggle("sidebar-collapsed", !!App.sidebarCollapsed);
+    shell.classList.toggle("drawer-open", !!App.drawerOpen);
+  }
+  const backdrop = $("#drawer-backdrop");
+  if (backdrop) backdrop.hidden = !App.drawerOpen;
+  const menuBtn = $("#menu-toggle");
+  if (menuBtn) menuBtn.setAttribute("aria-expanded", App.drawerOpen ? "true" : "false");
+  const railBtn = $("#rail-toggle");
+  if (railBtn) {
+    railBtn.setAttribute("aria-label", App.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar");
+    railBtn.title = App.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
+  }
+}
+function bfToggleSidebar() {
+  App.sidebarCollapsed = !App.sidebarCollapsed;
+  localStorage.setItem("bf-sidebar", App.sidebarCollapsed ? "collapsed" : "expanded");
+  applyShellState();
+}
+function bfToggleDrawer() { App.drawerOpen = !App.drawerOpen; applyShellState(); }
+function bfCloseDrawer() { if (!App.drawerOpen) return; App.drawerOpen = false; applyShellState(); }
 
 function confirmLeaveDirtyReview(nextScreen, opts) {
   if (App.screen !== "review" || !App.review) return true;
@@ -119,9 +208,40 @@ function confirmLeaveDirtyReview(nextScreen, opts) {
   if (App.review) App.review.drafts = {};
   return true;
 }
-function bfGo(screen, opts) { if (!confirmLeaveDirtyReview(screen, opts)) return; Object.assign(App, opts || {}); App.screen = screen; if (screen !== "progress") closeStream(); render(); }
-function bfStartNew() { if (!confirmLeaveDirtyReview("wizard")) return; invalidateWizardEstimate(); App.wizard = freshWizard(); App.screen = "wizard"; closeStream(); render(); }
-function bfStartAudiobook() { if (!confirmLeaveDirtyReview("audiobook")) return; App.audioWizard = freshAudioWizard(); App.audioSelected = null; localStorage.removeItem("bf-audiobook-id"); App.screen = "audiobook"; closeStream(); render(); }
+function bfGo(screen, opts) {
+  if (!confirmLeaveDirtyReview(screen, opts)) return;
+  Object.assign(App, opts || {});
+  App.screen = screen;
+  App.drawerOpen = false;
+  if (screen !== "progress") closeStream();
+  applyShellState();
+  render();
+}
+function bfStartNew() {
+  if (!confirmLeaveDirtyReview("wizard")) return;
+  invalidateWizardEstimate();
+  const w = freshWizard();
+  const ds = providerOption("deepseek");
+  if (ds && ds.models && ds.models.includes("deepseek-flash")) w.model = "deepseek-flash";
+  App.wizard = w;
+  App.screen = "wizard";
+  App.drawerOpen = false;
+  closeStream();
+  applyShellState();
+  render();
+}
+function bfStartAudiobook() {
+  if (!confirmLeaveDirtyReview("audiobook")) return;
+  App.audioWizard = freshAudioWizard();
+  App.audioSelected = null;
+  localStorage.removeItem("bf-audiobook-id");
+  App.screen = "audiobook";
+  App.drawerOpen = false;
+  closeStream();
+  applyShellState();
+  render();
+}
+
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("beforeunload", e => {
     if (App.screen === "review" && dirtyReviewDraftCount() > 0) {
@@ -129,17 +249,119 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
       e.returnValue = "";
     }
   });
+  window.addEventListener("keydown", e => {
+    if (e.key === "Escape" && App.drawerOpen) { bfCloseDrawer(); return; }
+    if (App.screen === "review" && App.review && App.review.doc) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        bfReviewSave();
+        return;
+      }
+      if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); bfReviewNav(-1); return; }
+      if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); bfReviewNav(1); return; }
+    }
+  });
 }
 
-const NAV = [["library","Library"],["audiobook","Audiobooks"],["progress","Progress"],["review","Review"],["validation","Validation"],["glossary","Glossary"],["styles","Styles"],["entities","Entities"]];
+/* ---------------- Navigation & Contextual Book Workspace Bar ---------------- */
+const NAV_ICONS = {
+  library: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
+  audiobook: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>`,
+  progress: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>`,
+  review: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`,
+  validation: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>`,
+  glossary: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="9" y1="8" x2="16" y2="8"/><line x1="9" y1="12" x2="14" y2="12"/></svg>`,
+  styles: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/></svg>`,
+  entities: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+};
+const NAV_GROUPS = [
+  { label: "Studio", items: [["library","Library"],["audiobook","Audiobooks"]] },
+  { label: "Book workspace", bookScoped: true, items: [["progress","Progress"],["review","Review"],["validation","Validation"]] },
+  { label: "Knowledge base", items: [["glossary","Glossary"],["styles","Styles"],["entities","Entities"]] },
+];
+
+function activeJobSummary() {
+  if (!App.selected) return null;
+  const fromList = (App.jobs || []).find(j => j.id === App.selected);
+  if (fromList) return Object.assign({}, fromList, App.selectedJob && App.selectedJob.id === App.selected ? App.selectedJob : {});
+  if (App.selectedJob && App.selectedJob.id === App.selected) return App.selectedJob;
+  return { id: App.selected };
+}
+
 function renderNav() {
+  const nav = $("#nav");
+  if (!nav) return;
   const active = App.screen === "wizard" ? "library" : App.screen;
-  $("#nav").innerHTML = NAV.map(([id,label]) =>
-    `<button type="button" class="tab ${id===active?"active":""}" ${id===active?'aria-current="page"':""} onclick="bfGo('${id}')">${label}</button>`).join("");
+  const job = activeJobSummary();
+  const bookTitle = job ? shorten(displayBookTitle(job), 20) : "";
+  const unresolved = job ? ((job.failed || 0) + (job.needs_review || 0) + (job.retry_pending || 0)) : 0;
+
+  nav.innerHTML = NAV_GROUPS.map(group => {
+    const hint = group.bookScoped && bookTitle ? `<span class="nav-book-hint" title="${esc(displayBookTitle(job))}">${esc(bookTitle)}</span>` : "";
+    const btns = group.items.map(([id, label]) => {
+      const isCur = id === active;
+      let pill = "";
+      if (id === "library" && (App.jobs || []).length) pill = `<span class="tab-pill">${App.jobs.length}</span>`;
+      else if (id === "review" && unresolved > 0) pill = `<span class="tab-pill warn">${unresolved}</span>`;
+      return `<button type="button" class="tab${isCur ? " active" : ""}" ${isCur ? 'aria-current="page"' : ""} title="${esc(label)}" onclick="bfGo('${id}')">${NAV_ICONS[id] || ""}<span class="tab-label">${label}</span>${pill}</button>`;
+    }).join("");
+    return `<div class="nav-group-label"><span>${group.label}</span>${hint}</div>${btns}`;
+  }).join("");
+}
+
+function renderBookBar() {
+  const bar = $("#bookbar");
+  if (!bar) return;
+  const isBookScreen = App.screen === "progress" || App.screen === "review" || App.screen === "validation";
+  if (!isBookScreen || !App.selected) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  const job = activeJobSummary() || { id: App.selected };
+  const title = displayBookTitle(job);
+  const st = badgeClass(job.status);
+  const unresolved = (job.failed || 0) + (job.needs_review || 0) + (job.retry_pending || 0);
+  const langs = job.target_lang ? `${job.source_lang || "auto"} → ${job.target_lang}` : "";
+  const switcher = (App.jobs || []).length > 1
+    ? `<select class="book-switcher" aria-label="Switch active book" onchange="bfSwitchBook(this.value)">${App.jobs.map(j =>
+        `<option value="${esc(j.id)}" ${j.id === App.selected ? "selected" : ""}>${esc(shorten(displayBookTitle(j), 32))}</option>`).join("")}</select>`
+    : "";
+  const tabs = [["progress","Progress"],["review","Review"],["validation","Validation"]].map(([id, label]) => {
+    const active = App.screen === id;
+    const count = id === "review" && unresolved > 0 ? ` <span class="tab-pill warn">${unresolved}</span>` : "";
+    return `<button type="button" role="tab" aria-selected="${active ? "true" : "false"}" class="bookbar-tab${active ? " active" : ""}" onclick="bfGo('${id}')">${label}${count}</button>`;
+  }).join("");
+
+  const dlId = App.screen === "review" ? ' id="rev-download-epub"' : "";
+  const dlLabel = job.output_is_draft ? "Download draft EPUB" : "Download EPUB";
+  bar.hidden = false;
+  bar.innerHTML = `
+    <div class="bookbar-id">
+      <div class="bookbar-cover ${coverTone(title)}">${esc(title.charAt(0).toUpperCase())}</div>
+      <div class="bookbar-meta">
+        <div class="bookbar-title-row">
+          <span class="bookbar-title">${esc(title)}</span>
+          ${job.status ? `<span class="badge ${st}">${esc(fmtStatus(job.status))}</span>` : ""}
+        </div>
+        <div class="bookbar-sub">${esc([langs, job.model].filter(Boolean).join(" · ") || job.id)}</div>
+      </div>
+    </div>
+    <div class="bookbar-tabs" role="tablist" aria-label="Book workspace views">${tabs}</div>
+    <div class="bookbar-actions">
+      ${switcher}
+      ${job.output_exists && job.download_url && job.status !== "running"
+        ? `<a class="btn btn-ghost btn-sm"${dlId} href="${esc(job.download_url)}" download="${esc(job.download_filename || "book.epub")}">${dlLabel}</a>` : ""}
+    </div>`;
+}
+function bfSwitchBook(id) {
+  if (!id || id === App.selected) return;
+  bfGo(App.screen, { selected: id, selectedJob: null });
 }
 
 function render() {
   renderNav();
+  renderBookBar();
   const stage = $("#stage");
   switch (App.screen) {
     case "library": return renderLibrary(stage);
@@ -157,13 +379,169 @@ function render() {
 
 /* ---------------- Library ---------------- */
 function jobDone(st) { return st === "succeeded" || st === "done" || st === "completed"; }
-async function renderLibrary(stage) {
+function renderLibrary(stage) {
   stage.innerHTML = `<div class="wrap">
-    <div class="pagehead"><div><h1>Your library</h1><p>Pick up a translation or audiobook, review a finished book, or start a new one.</p></div>
-      <div class="library-actions"><button class="btn btn-ghost" onclick="bfStartAudiobook()">+ New audiobook</button><button class="btn btn-primary" onclick="bfStartNew()">+ New translation</button></div></div>
-    <div class="book-grid" id="grid"><div class="empty">Loading…</div></div></div>`;
+    <div class="pagehead">
+      <div><h1>Your library</h1><p>Open a translation workspace, inspect quality findings, or narrate a finished edition.</p></div>
+    </div>
+    <div id="lib-summary"></div>
+    <div class="lib-toolbar" id="lib-toolbar">
+      <div class="lib-search">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input class="inp" id="lib-search-input" type="search" aria-label="Search library" placeholder="Search title, language, or model…" value="${esc(App.libraryQuery || "")}" oninput="bfLibSearch(this.value)">
+      </div>
+      <div class="lib-filters" id="lib-filters"></div>
+    </div>
+    <div class="book-grid" id="grid"><div class="empty">Loading…</div></div>
+  </div>`;
+  drawLibraryFilters();
   loadLibraryJobs();
 }
+function bfLibFilter(f) { App.libraryFilter = f; drawLibraryFilters(); drawLibraryGrid(); }
+function bfLibSearch(q) { App.libraryQuery = String(q || ""); drawLibraryGrid(); }
+
+function drawLibraryFilters() {
+  const host = $("#lib-filters");
+  if (!host) return;
+  const jobs = App.jobs || [], audiobooks = App.audiobooks || [];
+  const total = jobs.length + audiobooks.length;
+  const activeCount = jobs.filter(j => ["running","paused"].includes(badgeClass(j.status))).length;
+  const reviewCount = jobs.filter(j => ["needsreview","failed","stopped","retrypending"].includes(badgeClass(j.status))).length;
+  const doneCount = jobs.filter(j => jobDone(badgeClass(j.status))).length;
+  const pills = [
+    ["all", `All (${total})`],
+    ["active", `In progress (${activeCount})`],
+    ["review", `Needs review (${reviewCount})`],
+    ["done", `Completed (${doneCount})`],
+    ["audio", `Audiobooks (${audiobooks.length})`],
+  ];
+  host.innerHTML = pills.map(([id, label]) =>
+    `<button type="button" class="chip ${App.libraryFilter === id ? "on" : ""}" aria-pressed="${App.libraryFilter === id ? "true" : "false"}" onclick="bfLibFilter('${id}')">${esc(label)}</button>`).join("");
+
+  const sum = $("#lib-summary");
+  if (sum) {
+    if (!total) { sum.innerHTML = ""; return; }
+    sum.innerHTML = `<div class="lib-summary">
+      <div class="lib-metric"><div class="k">Books</div><div class="v">${num(jobs.length)}</div></div>
+      <div class="lib-metric"><div class="k">Completed</div><div class="v good">${num(doneCount)}</div></div>
+      <div class="lib-metric"><div class="k">Needs review</div><div class="v ${reviewCount ? "warn" : ""}">${num(reviewCount)}</div></div>
+      <div class="lib-metric"><div class="k">Audiobooks</div><div class="v">${num(audiobooks.length)}</div></div>
+    </div>`;
+  }
+}
+
+function drawLibraryGrid() {
+  const grid = $("#grid");
+  if (!grid || App.screen !== "library") return;
+  const q = (App.libraryQuery || "").trim().toLowerCase();
+  const f = App.libraryFilter || "all";
+
+  const filteredJobs = (f === "audio") ? [] : (App.jobs || []).filter(j => {
+    const st = badgeClass(j.status);
+    if (f === "active" && !["running","paused"].includes(st)) return false;
+    if (f === "review" && !["needsreview","failed","stopped","retrypending"].includes(st)) return false;
+    if (f === "done" && !jobDone(st)) return false;
+    if (q) {
+      const hay = [displayBookTitle(j), j.input_path, j.target_lang, j.source_lang, j.provider, j.model, j.status].join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const filteredAudio = (f !== "all" && f !== "audio") ? [] : (App.audiobooks || []).filter(a => {
+    if (!q) return true;
+    const hay = [a.title, a.input_path, a.synthesis_id, a.status, a.id].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+
+  const translationCards = filteredJobs.map(j => {
+    const p = pct(j.done, j.total_segments);
+    const st = badgeClass(j.status);
+    const done = jobDone(st);
+    const needsAttention = st === "needsreview" || (j.needs_review || 0) > 0 || (j.failed || 0) > 0;
+    const barCls = done && !needsAttention ? "good" : (st === "failed" || st === "error" ? "bad" : (needsAttention ? "warn" : ""));
+    const action = done ? "Review →" : (st === "needsreview") ? "Review issues →" : (st === "failed" || st === "error") ? "Inspect →" : (p > 0 ? "View progress →" : "Open →");
+    const title = displayBookTitle(j);
+    const langs = j.source_lang ? `${j.source_lang} → ${j.target_lang}` : j.target_lang;
+    const segDetail = [];
+    if (j.total_segments) segDetail.push(`${j.done}/${j.total_segments} segments`);
+    if (j.needs_review) segDetail.push(`${j.needs_review} review`);
+    if (j.failed) segDetail.push(`${j.failed} failed`);
+    const dlBtn = j.output_exists && j.download_url
+      ? `<a class="btn btn-ghost btn-sm narrate-action" href="${esc(j.download_url)}" download="${esc(j.download_filename || "book.epub")}">${j.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
+      : "";
+    return `<article class="book-card">
+      <div class="book-top">
+        <div class="cover ${coverTone(title)}">${esc(title.charAt(0).toUpperCase())}</div>
+        <div class="book-main">
+          <button type="button" class="book-title-btn" onclick="bfOpenJob('${esc(j.id)}','${st}')">
+            <div class="book-title">${esc(title)}</div>
+          </button>
+          <div class="book-sub">${esc(langs)} · ${esc(j.provider)} / ${esc(j.model)}</div>
+          <div class="book-meta">
+            <span class="badge ${st}">${esc(fmtStatus(j.status))}</span>
+            <span class="mono">${esc(segDetail.join(" · ") || `${j.done}/${j.total_segments}`)}</span>
+          </div>
+        </div>
+      </div>
+      <div class="book-progress">
+        <div class="book-progress-row"><span>${esc(j.download_filename || baseFilename(j.output_path) || "Translation edition")}</span><span>${p}%</span></div>
+        <div class="bar-track"><div class="bar-fill ${barCls}" style="width:${p}%"></div></div>
+      </div>
+      <div class="book-actions">
+        <button type="button" class="btn btn-ghost btn-sm" onclick="bfOpenJob('${esc(j.id)}','${st}')"><span class="book-action">${esc(action)}</span></button>
+        ${st === "needsreview" ? `<button type="button" class="btn btn-subtle btn-sm" onclick="bfGo('progress',{selected:'${esc(j.id)}'})">Progress</button>` : ""}
+        ${dlBtn}
+        ${done ? `<button type="button" class="btn btn-subtle btn-sm" onclick="bfNarrateJob('${esc(j.id)}')">Narrate this book</button>` : ""}
+      </div>
+    </article>`;
+  }).join("");
+
+  const audiobookCards = filteredAudio.map(a => {
+    const warnings = audioWarnings(a);
+    let status = a.status || a.process_status || "starting";
+    if (status === "succeeded" && a.process_status === "running") status = "stitching";
+    const terminal = audioTerminal(status);
+    const p = pct(a.completed_chunks, a.total_chunks);
+    const label = audioStatusLabel(status, warnings);
+    const st = badgeClass(label);
+    const title = a.title || titleFromPath(a.input_path || a.id);
+    const action = status === "succeeded" ? "Listen →" : terminal ? "Inspect →" : "View progress →";
+    return `<article class="book-card">
+      <div class="book-top">
+        <div class="cover audio-cover" aria-hidden="true">♪</div>
+        <div class="book-main">
+          <button type="button" class="book-title-btn" onclick="bfOpenAudiobook('${esc(a.id)}')">
+            <div class="book-title">${esc(title)}</div>
+          </button>
+          <div class="book-sub">Audiobook · ${esc(a.synthesis_id || "planning")}</div>
+          <div class="book-meta">
+            <span class="badge ${esc(st)}">${esc(fmtStatus(label))}</span>
+            <span class="mono">${esc(a.completed_chunks || 0)}/${esc(a.total_chunks || "?")} chunks · ${esc(a.chapters || 0)} ch</span>
+          </div>
+        </div>
+      </div>
+      <div class="book-progress">
+        <div class="book-progress-row"><span>Audiobook edition</span><span>${p}%</span></div>
+        <div class="bar-track"><div class="bar-fill ${terminal && status === "succeeded" ? "good" : ""}" style="width:${esc(p)}%"></div></div>
+      </div>
+      <div class="book-actions">
+        <button type="button" class="btn btn-ghost btn-sm" onclick="bfOpenAudiobook('${esc(a.id)}')"><span class="book-action">${esc(action)}</span></button>
+      </div>
+    </article>`;
+  }).join("");
+
+  const addCard = `<button type="button" class="add-card" onclick="bfStartNew()">
+    <span class="plus" aria-hidden="true">＋</span><b>Translate a new book</b><span>Drop an EPUB to begin a new edition</span>
+  </button>`;
+
+  const emptyFilter = !translationCards && !audiobookCards && ((App.jobs || []).length + (App.audiobooks || []).length > 0)
+    ? `<div class="empty" style="grid-column:1/-1">No books match your current filter. <button type="button" class="btn btn-ghost btn-sm" style="margin-left:8px" onclick="App.libraryFilter='all';App.libraryQuery='';const inp=$('#lib-search-input');if(inp)inp.value='';drawLibraryFilters();drawLibraryGrid()">Reset filters</button></div>`
+    : "";
+
+  grid.innerHTML = translationCards + audiobookCards + emptyFilter + addCard;
+}
+
 async function loadLibraryJobs() {
   let jobs = [], audiobooks = [];
   try {
@@ -175,53 +553,17 @@ async function loadLibraryJobs() {
   if (!Array.isArray(audiobooks)) audiobooks = [];
   App.jobs = jobs;
   App.audiobooks = audiobooks;
-  const grid = $("#grid");
-  if (!grid || App.screen !== "library") return;
-  const translationCards = jobs.map(j => {
-    const p = pct(j.done, j.total_segments);
-    const st = badgeClass(j.status);
-    const done = jobDone(st);
-    const action = done ? "Review →" : (st === "failed" || st === "error") ? "Inspect →" : (p > 0 ? "View progress →" : "Open →");
-    const title = titleFromPath(j.input_path);
-    const dlBtn = j.output_exists && j.download_url
-      ? `<a class="narrate-action" href="${esc(j.download_url)}" download="${esc(j.download_filename || "book.epub")}" onclick="event.stopPropagation()">${j.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
-      : "";
-    return `<div class="book-card" onclick="bfOpenJob('${esc(j.id)}','${st}')">
-      <div class="cover">${esc(title.charAt(0))}</div>
-      <div class="book-main">
-        <div class="book-title">${esc(title)}</div>
-        <div class="book-sub">${esc(j.provider)} / ${esc(j.model)}</div>
-        <div class="book-meta"><span class="badge ${st}">${esc(j.status)}</span><span class="mono">${j.done}/${j.total_segments} · ${esc(j.target_lang)}</span></div>
-        ${j.output_path ? `<div class="book-sub" style="font-size:11px;opacity:.8">${esc(j.output_path)}</div>` : ""}
-        <div class="bar-track" ${p?"":'style="opacity:0"'}><div class="bar-fill" style="width:${p}%;${done?"background:var(--good)":""}"></div></div>
-      </div>
-      <div class="book-actions"><span class="book-action">${esc(action)}</span>${dlBtn}${done?`<button class="narrate-action" onclick="event.stopPropagation();bfNarrateJob('${esc(j.id)}')">Narrate this book</button>`:""}</div></div>`;
-  }).join("");
-  const audiobookCards = audiobooks.map(a => {
-    const warnings = audioWarnings(a);
-    let status = a.status || a.process_status || "starting";
-    if (status === "succeeded" && a.process_status === "running") status = "stitching";
-    const terminal = audioTerminal(status);
-    const p = pct(a.completed_chunks, a.total_chunks);
-    const label = audioStatusLabel(status, warnings);
-    const st = badgeClass(label);
-    const title = a.title || titleFromPath(a.input_path || a.id);
-    const action = status === "succeeded" ? "Listen →" : terminal ? "Inspect →" : "View progress →";
-    return `<div class="book-card" onclick="bfOpenAudiobook('${esc(a.id)}')">
-      <div class="cover audio-cover">♪</div>
-      <div class="book-main">
-        <div class="book-title">${esc(title)}</div>
-        <div class="book-sub">Audiobook · ${esc(a.synthesis_id||"planning")}</div>
-        <div class="book-meta"><span class="badge ${esc(st)}">${esc(label)}</span><span class="mono">${esc(a.completed_chunks||0)}/${esc(a.total_chunks||"?")} · ${esc(a.chapters||0)} chapters</span></div>
-        <div class="bar-track" ${p?"":'style="opacity:0"'}><div class="bar-fill" style="width:${esc(p)}%;${terminal?"background:var(--good)":""}"></div></div>
-      </div>
-      <div class="book-actions"><span class="book-action">${esc(action)}</span></div></div>`;
-  }).join("");
-  grid.innerHTML = translationCards + audiobookCards + `<div class="add-card" onclick="bfStartNew()">
-      <div class="plus">＋</div><b>Translate a new book</b><span>Drop an EPUB to begin</span></div>`;
+  renderNav();
+  if (App.screen === "library") {
+    drawLibraryFilters();
+    drawLibraryGrid();
+  } else {
+    renderBookBar();
+  }
 }
+
 function bfOpenJob(id, st) {
-  if (jobDone(st)) bfGo("review", { selected: id });
+  if (jobDone(st) || st === "needsreview") bfGo("review", { selected: id });
   else bfGo("progress", { selected: id });
 }
 function bfOpenAudiobook(id) {
@@ -237,7 +579,7 @@ async function bfNarrateJob(id) {
     const w = freshAudioWizard();
     w.sourceJobId = id;
     w.sourcePath = job.output_path;
-    w.fileName = titleFromPath(job.output_path) + ".epub";
+    w.fileName = displayBookTitle(job) + ".epub";
     App.audioWizard = w;
     App.audioSelected = null;
     localStorage.removeItem("bf-audiobook-id");
@@ -247,90 +589,126 @@ async function bfNarrateJob(id) {
   }
 }
 
-/* ---------------- Wizard ---------------- */
+/* ---------------- Translation Wizard ---------------- */
 const WIZ_STEPS = [
-  { label:"Book", hint:"Source file" },
-  { label:"Languages", hint:"Pair" },
-  { label:"Quality", hint:"Tier" },
-  { label:"Review & start", hint:"Confirm plan" },
+  { label:"Book", hint:"Source EPUB" },
+  { label:"Languages", hint:"Source & target" },
+  { label:"Quality", hint:"Tier & QA" },
+  { label:"Review & start", hint:"Estimate & launch" },
 ];
 const WIZ_META = [
-  ["Step 1 · Your book","Pick the source file","This is the EPUB BookForge will translate. Structure, footnotes and code blocks are protected."],
-  ["Step 2 · Languages","Choose the pair","Pick the source (or leave it to auto-detect) and the target language."],
-  ["Step 3 · Quality","How good, how cheap","Sets the model and pricing tier. Fine-tune the exact model under Advanced on the next step."],
-  ["Step 4 of 4 · Review","Ready when you are","Review the plan, then start. The job is checkpointed every chapter, so you can resume or retry anytime."],
+  ["Step 1 of 4 · Source book","Choose your EPUB","Structure, footnotes, links, and inline formatting markers are preserved automatically."],
+  ["Step 2 of 4 · Languages","Choose the language pair","Select a target language. Source language can be auto-detected from the book."],
+  ["Step 3 of 4 · Quality tier","Balance fidelity, QA, and cost","Each preset configures profile, QA verification, and context window. Override any detail on the next step."],
+  ["Step 4 of 4 · Confirm plan","Ready to translate","Review your rendered prompt estimate and launch. Progress is checkpointed every chapter."],
 ];
 function providerOption(id) { return (App.options.providers || []).find(p => p.id === id) || (App.options.providers || [])[0] || { id:"mock", models:[], requires_key:false, requires_base_url:false }; }
+
+function wizardStepComplete(w, idx) {
+  if (idx === 0) return !!w.file;
+  if (idx === 1) return !!(w.to && w.to.trim());
+  if (idx === 2) return w.step > 2;
+  return false;
+}
 
 function renderWizard(stage) {
   const w = App.wizard || (App.wizard = freshWizard());
   const meta = WIZ_META[w.step];
-  const rail = WIZ_STEPS.map((st,i) => {
-    const cls = i < w.step ? "done" : i === w.step ? "current" : "";
-    return `<button type="button" class="step ${cls}" ${i===w.step?'aria-current="step"':""} onclick="bfWizGo(${i})"><span class="dot">${i<w.step?"✓":i+1}</span>
-      <div style="flex:1"><div class="lbl">${st.label}</div><div class="hint">${st.hint}</div></div></button>`;
+  const rail = WIZ_STEPS.map((st, i) => {
+    const isCurrent = i === w.step;
+    const isDone = i < w.step && wizardStepComplete(w, i);
+    const isMissing = i < w.step && !wizardStepComplete(w, i);
+    const cls = isCurrent ? "current" : isDone ? "done" : isMissing ? "missing" : "";
+    return `<button type="button" class="step ${cls}" ${isCurrent ? 'aria-current="step"' : ""} onclick="bfWizGo(${i})">
+      <span class="dot">${isDone ? "✓" : isMissing ? "!" : i + 1}</span>
+      <div style="flex:1;min-width:0"><div class="lbl">${st.label}</div><div class="hint">${isMissing ? "Required" : st.hint}</div></div>
+    </button>`;
   }).join("");
+  const summaryTitle = w.fileName ? titleFromPath(w.fileName) : "No EPUB selected";
   stage.innerHTML = `<div class="wiz">
-    <div class="rail"><div class="kicker">New translation</div><div class="steps">${rail}</div>
-      <div class="wizsummary"><div class="kicker">Translating</div>
-        <div class="t">${esc(w.fileName ? titleFromPath(w.fileName) : "No file yet")}</div>
-        <div class="m">${esc((w.from||"auto"))} → ${esc(w.to||"?")} · ${esc(qualityName(w.quality))}</div></div></div>
-    <div class="wizpanel"><div class="kicker">${meta[0]}</div><h2>${meta[1]}</h2><div class="sub">${meta[2]}</div>
+    <div class="rail">
+      <div class="kicker">New translation</div>
+      <div class="steps">${rail}</div>
+      <div class="wizsummary">
+        <div class="kicker">Edition plan</div>
+        <div class="t">${esc(summaryTitle)}</div>
+        <div class="m">${esc(w.from || "auto")} → ${esc(w.to || "?")}<br>${esc(qualityName(w.quality))} · ${esc(w.model)}</div>
+      </div>
+    </div>
+    <div class="wizpanel">
+      <div class="kicker">${meta[0]}</div>
+      <h2>${meta[1]}</h2>
+      <div class="sub">${meta[2]}</div>
       <div class="wizbody" id="wizbody"></div>
       <div class="wizfoot">
-        <button class="btn btn-ghost" onclick="bfWizBack()" ${w.step===0?"hidden":""}>Back</button>
-        <span class="grow"></span><span class="launchstatus" id="launchstatus">${esc(w.status||"")}</span>
-        <button class="btn btn-primary" id="wiznext" style="padding:13px 26px;font-size:14px" onclick="bfWizNext()">${w.step===3?"Start translation":"Continue"}</button>
-      </div></div></div>`;
+        <button type="button" class="btn btn-ghost" onclick="bfWizBack()" ${w.step === 0 ? "hidden" : ""}>Back</button>
+        <span class="grow"></span>
+        <span class="launchstatus ${w.status ? "warn" : ""}" id="launchstatus" role="status">${esc(w.status || "")}</span>
+        <button type="button" class="btn btn-primary btn-lg" id="wiznext" onclick="bfWizNext()">${w.step === 3 ? "Start translation" : "Continue"}</button>
+      </div>
+    </div>
+  </div>`;
   renderWizBody();
 }
 function qualityName(id) { const q = QUALITY.find(q => q.id === id); return q ? q.name : id; }
-function bfWizGo(i) { syncWizInputs(); App.wizard.step = Math.max(0, Math.min(3, i)); renderWizard($("#stage")); }
-function bfWizBack() { syncWizInputs(); if (App.wizard.step > 0) { App.wizard.step--; renderWizard($("#stage")); } }
+function bfWizGo(i) {
+  syncWizInputs();
+  const w = App.wizard;
+  const target = Math.max(0, Math.min(3, i));
+  if (target > 0 && !w.file && target > w.step) {
+    toastWiz("Choose an EPUB file first.");
+    return;
+  }
+  w.status = "";
+  w.step = target;
+  renderWizard($("#stage"));
+}
+function bfWizBack() { syncWizInputs(); App.wizard.status = ""; if (App.wizard.step > 0) { App.wizard.step--; renderWizard($("#stage")); } }
 
 function renderWizBody() {
   const w = App.wizard, body = $("#wizbody"); if (!body) return;
   if (w.step === 0) {
-    body.innerHTML = `<button type="button" class="drop ${w.file?"has":""}" id="epub-dropzone" onclick="$('#fileinput').click()"
+    body.innerHTML = `<button type="button" class="drop ${w.file ? "has" : ""}" id="epub-dropzone" onclick="$('#fileinput').click()"
         ondragover="bfDragOver(event)" ondragenter="bfDragOver(event)" ondragleave="bfDragLeave(event)" ondrop="bfDropFile(event)">
-      ${w.file ? `<div class="fname">${esc(w.fileName)}</div><div style="color:var(--muted);font-size:12px;margin-top:6px">Click to choose a different file</div>`
-               : `<div>Drop an <b>EPUB</b> here or click to browse.</div>`}
-      </button><input type="file" id="fileinput" accept=".epub" hidden onchange="bfPickFile(this)">`;
+      <span class="drop-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></span>
+      ${w.file
+        ? `<div class="fname">${esc(w.fileName)}</div><div class="fmeta">${esc(fmtBytes(w.fileSize) || "EPUB ready")} · Click or drop another file to replace</div>`
+        : `<div>Drop an <b>EPUB</b> file here, or click to browse.</div><div class="fmeta">Your book stays on this machine except for text sent to your chosen provider.</div>`}
+    </button><input type="file" id="fileinput" accept=".epub" hidden onchange="bfPickFile(this)">`;
   } else if (w.step === 1) {
     const chips = ["Italian","Spanish","French","German","Japanese","Korean","Portuguese","Chinese (Simplified)"];
     body.innerHTML = `<div class="lang-row">
-        <div class="col"><label class="field-label" for="w_from" style="display:block">Translate from</label>
+        <div class="col"><label class="field-label" for="w_from">Translate from</label>
           <input class="inp" id="w_from" list="langs" placeholder="Auto-detect" value="${esc(w.from)}"></div>
-        <button type="button" class="swap" aria-label="Swap languages" onclick="bfSwapLangs()">⇄</button>
-        <div class="col"><label class="field-label" for="w_to" style="display:block">Into</label>
+        <button type="button" class="swap" aria-label="Swap languages" title="Swap source and target" onclick="bfSwapLangs()">⇄</button>
+        <div class="col"><label class="field-label" for="w_to">Into</label>
           <input class="inp" id="w_to" list="langs" placeholder="Type a language…" value="${esc(w.to)}"></div>
       </div>
-      <datalist id="langs">${(App.options.languages||[]).map(l=>`<option value="${esc(l)}">`).join("")}</datalist>
-      <div class="field-label">Quick pick</div>
-      <div class="chips">${chips.map(n=>`<button type="button" class="chip ${w.to===n?"on":""}" aria-pressed="${w.to===n?"true":"false"}" onclick="bfPickTo('${esc(n)}')">${esc(n)}</button>`).join("")}</div>`;
+      <datalist id="langs">${(App.options.languages || []).map(l => `<option value="${esc(l)}">`).join("")}</datalist>
+      <div class="field-label">Popular targets</div>
+      <div class="chips">${chips.map(n => `<button type="button" class="chip ${w.to === n ? "on" : ""}" aria-pressed="${w.to === n ? "true" : "false"}" onclick="bfPickTo('${esc(n)}')">${esc(n)}</button>`).join("")}</div>`;
   } else if (w.step === 2) {
-    body.innerHTML = `<div class="tiers">${QUALITY.map(q=>`
-      <button type="button" class="tier ${w.quality===q.id?"on":""} ${q.rec?"rec":""}" aria-pressed="${w.quality===q.id?"true":"false"}" onclick="bfPickTier('${q.id}')">
-        <div class="tbadge">${w.quality===q.id?"Selected":q.rec?"Recommended":""}</div>
-        <div class="tn">${q.name}</div><div class="td">${q.desc}</div>
-        <div class="tm">${esc(q.provider)} · ${esc(q.model)}</div></button>`).join("")}</div>
-      <p style="font:400 12.5px var(--sans);color:var(--muted)">You can override the provider and exact model under <b>Advanced</b> on the next step — including the offline <b>mock</b> provider for a dry run.</p>`;
+    body.innerHTML = `<div class="tiers">${QUALITY.map(q => `
+      <button type="button" class="tier ${w.quality === q.id ? "on" : ""} ${q.rec ? "rec" : ""}" aria-pressed="${w.quality === q.id ? "true" : "false"}" onclick="bfPickTier('${q.id}')">
+        <div class="tbadge">${w.quality === q.id ? "Selected" : q.rec ? "Recommended" : ""}</div>
+        <div class="tn">${q.name}</div>
+        <div class="td">${q.desc}</div>
+        <div class="tier-specs">
+          <span class="tier-spec">profile: ${esc(q.profile)}</span>
+          <span class="tier-spec">QA: ${esc(q.qa)}</span>
+          <span class="tier-spec">ctx: ${q.context}</span>
+        </div>
+        <div class="tm">${esc(q.provider)} · ${esc(q.model)}</div>
+      </button>`).join("")}</div>
+      <p class="keyline" style="font-size:12.5px">Need a specific provider, custom model ID, or the offline <b>mock</b> dry-run engine? Expand <b>Advanced</b> on the next step.</p>`;
   } else {
     renderReviewStep(body);
   }
 }
+
 function wizardEstimateKey(w) {
   if (!w) return "";
-  return [
-    w.fileName || "",
-    w.from || "",
-    w.to || "",
-    w.profile || "",
-    w.provider || "",
-    w.model || "",
-    w.qa || "",
-    String(w.context ?? ""),
-  ].join("\u001f");
+  return [w.fileName || "", w.from || "", w.to || "", w.profile || "", w.provider || "", w.model || "", w.qa || "", String(w.context ?? "")].join("\u001f");
 }
 function invalidateWizardEstimate() {
   App.estimateRequest += 1;
@@ -348,18 +726,17 @@ function syncWizInputs() {
   if (w.to.toLowerCase() === "toki pona" && w.qa === "suspicious") w.qa = "off";
   const key = $("#w_key"); if (key) w.apiKey = key.value;
   const base = $("#w_base"); if (base) w.baseUrl = base.value.trim();
-  const conc = $("#w_conc"); if (conc) w.concurrency = Math.max(1, Math.min(16, parseInt(conc.value,10) || 1));
+  const conc = $("#w_conc"); if (conc) w.concurrency = Math.max(1, Math.min(16, parseInt(conc.value, 10) || 1));
   const mid = $("#w_modelid"); if (mid && mid.value.trim()) w.model = mid.value.trim();
   if (wizardEstimateKey(w) !== before) invalidateWizardEstimate();
 }
 function bfPickFile(input) {
   const f = input.files && input.files[0];
   if (!f) return;
-  App.wizard.file = f; App.wizard.fileName = f.name; invalidateWizardEstimate();
+  App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.fileSize = f.size || 0; App.wizard.status = "";
+  invalidateWizardEstimate();
   renderWizard($("#stage"));
 }
-/* Drag-and-drop onto a .drop zone. dragover/dragenter must preventDefault or the
-   browser navigates to the dropped file instead of firing our drop handler. */
 function bfDragOver(e) { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = "copy"; e.currentTarget.classList.add("dragging"); }
 function bfDragLeave(e) { e.currentTarget.classList.remove("dragging"); }
 function bfDroppedEpub(e) {
@@ -372,8 +749,9 @@ function bfDroppedEpub(e) {
 }
 function bfDropFile(e) {
   const f = bfDroppedEpub(e);
-  if (!f) { toastWiz("drop an EPUB (.epub) file"); return; }
-  App.wizard.file = f; App.wizard.fileName = f.name; invalidateWizardEstimate();
+  if (!f) { toastWiz("Please drop an EPUB (.epub) file."); return; }
+  App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.fileSize = f.size || 0; App.wizard.status = "";
+  invalidateWizardEstimate();
   renderWizard($("#stage"));
 }
 function bfSwapLangs() { syncWizInputs(); const w = App.wizard; const t = w.from; w.from = w.to; w.to = t; invalidateWizardEstimate(); renderWizBody(); }
@@ -385,8 +763,12 @@ function bfPickTo(name) {
 }
 function bfPickTier(id) {
   const q = QUALITY.find(q => q.id === id); if (!q) return;
-  const w = App.wizard; w.quality = id; w.profile = q.profile; w.provider = q.provider; w.model = q.model;
-  invalidateWizardEstimate(); renderWizBody();
+  const w = App.wizard;
+  w.quality = id; w.profile = q.profile; w.provider = q.provider; w.model = q.model;
+  w.qa = (w.to.toLowerCase() === "toki pona" && q.qa === "suspicious") ? "off" : q.qa;
+  w.context = q.context;
+  invalidateWizardEstimate();
+  renderWizBody();
 }
 
 function fmtEstimatePrice(v) {
@@ -399,7 +781,7 @@ function fmtEstimatePrice(v) {
 
 function renderEstimateSummaryHtml(est, w) {
   if (!est) {
-    const label = w.file ? "…" : "add a file";
+    const label = w.file ? "Calculating…" : "Add a file";
     return `<div><div class="ck">Primary translation estimate</div><div class="cv" id="costv">${label}</div></div>
       <div class="cm"><span id="esttokens">—</span> tokens<br>${w.file ? "calculating from rendered prompts…" : "parses your EPUB"}</div>`;
   }
@@ -409,9 +791,7 @@ function renderEstimateSummaryHtml(est, w) {
   const passSummary = passEntries.length
     ? passEntries.map(([name, usd]) => `${esc(name)}: ${usd == null ? "unavailable" : "+" + fmtEstimatePrice(usd)}`).join(" · ")
     : "none";
-  const totalLabel = est.est_cost_usd_total == null
-    ? "Unavailable"
-    : fmtEstimatePrice(est.est_cost_usd_total);
+  const totalLabel = est.est_cost_usd_total == null ? "Unavailable" : fmtEstimatePrice(est.est_cost_usd_total);
   const overhead = est.prompt_overhead_tokens != null ? ` (${num(est.source_tokens || 0)} source + ${num(est.prompt_overhead_tokens)} prompt/context)` : "";
   const catalog = est.pricing_updated_at
     ? `${esc(est.pricing_source || "catalog")} · updated ${esc(est.pricing_updated_at)}`
@@ -419,7 +799,7 @@ function renderEstimateSummaryHtml(est, w) {
   return `<div>
       <div class="ck">Primary translation estimate</div>
       <div class="cv" id="costv">${primaryLabel}</div>
-      <div class="cm" id="estpasses" style="margin-top:4px">Optional passes (${esc(est.qa || w.qa)} QA): ${passSummary} · <b>Total incl. passes: ${totalLabel}</b></div>
+      <div class="cm-left" id="estpasses">Optional passes (${esc(est.qa || w.qa)} QA): ${passSummary} · <b>Total incl. passes: ${totalLabel}</b></div>
     </div>
     <div class="cm"><span id="esttokens">${num(totalTokens)}</span> rendered tokens${overhead}<br>${num(est.segments || 0)} segments · ${esc(est.profile || w.profile)} · ctx ${esc(String(est.context_window ?? w.context))}<br>${catalog}</div>`;
 }
@@ -430,46 +810,53 @@ function renderReviewStep(body) {
   const needsKey = opt.requires_key === true && App.providerKeys[w.provider] !== true;
   const needsBase = opt.requires_base_url === true;
   const facts = [
-    { k:"Languages", v:`${w.from||"auto"} → ${w.to||"?"}` },
-    { k:"Quality", v:qualityName(w.quality) },
-    { k:"Model", v:`${esc(w.provider)} · ${esc(w.model)}`, mono:true },
-    { k:"Profile", v:esc(w.profile) },
+    { k:"Languages", v:`${w.from || "Auto-detect"} → ${w.to || "?"}` },
+    { k:"Quality & profile", v:`${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}` },
+    { k:"Engine", v:`${w.provider} · ${w.model}`, mono:true },
   ];
   const est = w.estimate;
-  const providerChips = (App.options.providers||[]).map(p =>
-    `<button type="button" class="chip ${w.provider===p.id?"on":""}" aria-pressed="${w.provider===p.id?"true":"false"}" onclick="bfPickProvider('${p.id}')">${esc(p.label||p.id)}</button>`).join("");
-  const models = (opt.models||[]).map(m =>
-    `<button type="button" class="modelcard ${w.model===m?"on":""}" aria-pressed="${w.model===m?"true":"false"}" onclick="bfPickModel('${esc(m)}')"><div style="min-width:0"><div class="ml">${esc(m)}</div></div></button>`).join("");
+  const providerChips = (App.options.providers || []).map(p =>
+    `<button type="button" class="chip ${w.provider === p.id ? "on" : ""}" aria-pressed="${w.provider === p.id ? "true" : "false"}" onclick="bfPickProvider('${p.id}')">${esc(p.label || p.id)}</button>`).join("");
+  const models = (opt.models || []).map(m =>
+    `<button type="button" class="modelcard ${w.model === m ? "on" : ""}" aria-pressed="${w.model === m ? "true" : "false"}" onclick="bfPickModel('${esc(m)}')"><div style="min-width:0"><div class="ml">${esc(m)}</div></div></button>`).join("");
   body.innerHTML = `
-    <div class="facts">${facts.map(f=>`<div class="fact"><div class="k">${f.k}</div><div class="v ${f.mono?"mono":""}">${f.v}</div></div>`).join("")}</div>
+    <div class="facts">${facts.map(f => `<div class="fact"><div class="k">${esc(f.k)}</div><div class="v ${f.mono ? "mono" : ""}">${esc(f.v)}</div></div>`).join("")}</div>
     <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
-    <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen?"true":"false"}" onclick="bfToggleAdvanced()"><span><span style="color:var(--accent)">⚙</span> Advanced — provider, model, concurrency, QA, context, validation</span><span>${w.advancedOpen?"▾":"▸"}</span></button>
-    <div class="advbody" ${w.advancedOpen?"":"hidden"}>
+    <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen ? "true" : "false"}" onclick="bfToggleAdvanced()">
+      <span><span style="color:var(--accent)">⚙</span> Advanced — provider, model, concurrency, QA, context, validation</span>
+      <span>${w.advancedOpen ? "▾" : "▸"}</span>
+    </button>
+    <div class="advbody" ${w.advancedOpen ? "" : "hidden"}>
       <div class="field-label">Provider</div>
-      <div class="chips" style="margin-bottom:15px">${providerChips}</div>
-      ${needsBase?`<div class="field-label">Base URL</div><input class="inp" id="w_base" placeholder="https://api.example.com/v1" value="${esc(w.baseUrl)}" style="margin-bottom:15px">`:""}
-      ${needsKey?`<div class="field-label">API key</div><input class="inp" id="w_key" type="password" autocomplete="off" placeholder="Paste once for this session" value="${esc(w.apiKey)}"><div class="keyline">Read from the server environment or remembered for this server session.</div>`:""}
-      <div class="field-label" style="margin-top:15px">Model · ${esc((opt.label||opt.id))}</div>
-      <div class="modelcards">${models||`<div style="color:var(--faint);font-size:12px;padding:8px">No preset models</div>`}</div>
-      <div style="display:flex;align-items:center;gap:8px;margin:2px 0 6px">
-        <span style="font:400 11px var(--sans);color:var(--faint);white-space:nowrap">Or type any ID</span>
-        <input class="inp" id="w_modelid" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();invalidateWizardEstimate()" onchange="requestEstimate()"></div>
-      <div class="adv-grid" style="margin-top:6px">
-        <div class="adv-cell"><span>Concurrency</span><div class="stepper">
-          <div class="stepbtn" onclick="bfConc(-1)">−</div>
-          <input class="numin" id="w_conc" type="number" min="1" max="16" value="${w.concurrency}">
-          <div class="stepbtn" onclick="bfConc(1)">+</div></div></div>
-        <div class="adv-cell" onclick="bfCycleQa()"><span>QA pass</span><span class="val">${esc(w.qa)}</span></div>
-        <div class="adv-cell" onclick="bfCycleContext()"><span>Context window</span><span class="val">${w.context}</span></div>
-        <div class="adv-cell" onclick="bfToggleValidate()"><span>Validate output</span><span class="val" style="${w.validate?"color:var(--good)":""}">${w.validate?"On":"Off"}</span></div>
+      <div class="chips" style="margin-bottom:14px">${providerChips}</div>
+      ${needsBase ? `<label class="field-label" for="w_base">Base URL</label><input class="inp" id="w_base" placeholder="https://api.example.com/v1" value="${esc(w.baseUrl)}" style="margin-bottom:14px">` : ""}
+      ${needsKey ? `<label class="field-label" for="w_key">API key</label><input class="inp" id="w_key" type="password" autocomplete="off" placeholder="Paste once for this session" value="${esc(w.apiKey)}"><div class="keyline" style="margin-bottom:14px">Read from the server environment or kept in memory for this session only.</div>` : ""}
+      <div class="field-label">Model · ${esc(opt.label || opt.id)}</div>
+      <div class="modelcards">${models || `<div class="keyline">No preset models</div>`}</div>
+      <div style="display:flex;align-items:center;gap:10px;margin:6px 0 14px;flex-wrap:wrap">
+        <label for="w_modelid" style="font:500 12px var(--sans);color:var(--muted);white-space:nowrap">Custom model ID</label>
+        <input class="inp" id="w_modelid" style="flex:1 1 220px" placeholder="provider/model-name" value="${esc(w.model)}" oninput="App.wizard.model=this.value.trim();invalidateWizardEstimate()" onchange="requestEstimate()">
+      </div>
+      <div class="adv-grid">
+        <div class="adv-cell">
+          <label for="w_conc" style="font:500 12.5px var(--sans);color:var(--muted)">Concurrency</label>
+          <div class="stepper">
+            <button type="button" class="stepbtn" aria-label="Decrease concurrency" onclick="bfConc(-1)">−</button>
+            <input class="numin" id="w_conc" type="number" min="1" max="16" value="${w.concurrency}">
+            <button type="button" class="stepbtn" aria-label="Increase concurrency" onclick="bfConc(1)">+</button>
+          </div>
+        </div>
+        <button type="button" class="adv-cell" onclick="bfCycleQa()"><span>QA pass</span><span class="val">${esc(w.qa)}</span></button>
+        <button type="button" class="adv-cell" onclick="bfCycleContext()"><span>Context window</span><span class="val">${w.context}</span></button>
+        <button type="button" class="adv-cell" aria-pressed="${w.validate ? "true" : "false"}" onclick="bfToggleValidate()"><span>Validate output</span><span class="val" style="${w.validate ? "color:var(--good)" : ""}">${w.validate ? "On" : "Off"}</span></button>
       </div>
     </div>`;
   if (w.file && !w.estimate) requestEstimate();
 }
 function bfToggleAdvanced() { syncWizInputs(); App.wizard.advancedOpen = !App.wizard.advancedOpen; renderReviewStep($("#wizbody")); }
-function bfPickProvider(id) { syncWizInputs(); const w = App.wizard; w.provider = id; const opt = providerOption(id); w.model = opt.default_model || (opt.models||[])[0] || w.model; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
+function bfPickProvider(id) { syncWizInputs(); const w = App.wizard; w.provider = id; const opt = providerOption(id); w.model = opt.default_model || (opt.models || [])[0] || w.model; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
 function bfPickModel(m) { syncWizInputs(); App.wizard.model = m; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
-function bfConc(d) { const el = $("#w_conc"); if (!el) return; let v = (parseInt(el.value,10)||1) + d; v = Math.max(1, Math.min(16, v)); el.value = v; App.wizard.concurrency = v; }
+function bfConc(d) { const el = $("#w_conc"); if (!el) return; let v = (parseInt(el.value, 10) || 1) + d; v = Math.max(1, Math.min(16, v)); el.value = v; App.wizard.concurrency = v; }
 function bfCycleQa() { syncWizInputs(); const w = App.wizard; w.qa = w.qa === "off" ? "suspicious" : w.qa === "suspicious" ? "all" : "off"; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
 function bfCycleContext() { syncWizInputs(); const w = App.wizard; w.context = w.context >= 6 ? 0 : w.context + 1; invalidateWizardEstimate(); renderReviewStep($("#wizbody")); }
 function bfToggleValidate() { syncWizInputs(); App.wizard.validate = !App.wizard.validate; renderReviewStep($("#wizbody")); }
@@ -499,43 +886,38 @@ async function requestEstimate() {
     const r = await bfFetch("/api/estimate", fetchOpts);
     const j = await r.json();
     if (!r.ok) return;
-    if (
-      reqId === App.estimateRequest &&
-      App.screen === "wizard" &&
-      App.wizard === w &&
-      wizardEstimateKey(w) === requestKey
-    ) {
+    if (reqId === App.estimateRequest && App.screen === "wizard" && App.wizard === w && wizardEstimateKey(w) === requestKey) {
       w.estimate = j;
       const box = $("#costbox");
       if (box) box.innerHTML = renderEstimateSummaryHtml(j, w);
     }
   } catch (e) {} finally {
-    if (controller && App.estimateAbort === controller) {
-      App.estimateAbort = null;
-    }
+    if (controller && App.estimateAbort === controller) App.estimateAbort = null;
   }
 }
 
 async function bfWizNext() {
   syncWizInputs();
   const w = App.wizard;
-  if (w.step === 0) { if (!w.file) { toastWiz("choose an EPUB file"); return; } w.step = 1; return renderWizard($("#stage")); }
-  if (w.step === 1) { if (!w.to) { toastWiz("choose a target language"); return; } w.step = 2; return renderWizard($("#stage")); }
+  w.status = "";
+  if (w.step === 0) { if (!w.file) { toastWiz("Choose an EPUB file to continue."); return; } w.step = 1; return renderWizard($("#stage")); }
+  if (w.step === 1) { if (!w.to) { toastWiz("Choose a target language to continue."); return; } w.step = 2; return renderWizard($("#stage")); }
   if (w.step === 2) { w.step = 3; return renderWizard($("#stage")); }
   return launchTranslation();
 }
-function toastWiz(msg) { const el = $("#launchstatus"); if (el) el.textContent = msg; if (App.wizard) App.wizard.status = msg; }
+function toastWiz(msg) { const el = $("#launchstatus"); if (el) { el.textContent = msg; if (el.classList) el.classList.toggle("warn", !!msg); } if (App.wizard) App.wizard.status = msg; }
 
 async function launchTranslation() {
   const w = App.wizard;
+  if (!w.file) { w.step = 0; renderWizard($("#stage")); return toastWiz("Choose an EPUB file first."); }
   const opt = providerOption(w.provider);
-  if (opt.requires_base_url && !w.baseUrl) { w.advancedOpen = true; renderWizBody(); return toastWiz("base URL is required for this provider"); }
+  if (opt.requires_base_url && !w.baseUrl) { w.advancedOpen = true; renderWizBody(); return toastWiz("Base URL is required for this provider."); }
   if (w.launching) return;
   w.launching = true;
   const btn = $("#wiznext");
-  const reenable = () => { w.launching = false; if (btn) { btn.disabled = false; btn.style.opacity = ""; btn.textContent = "Start translation"; } };
-  if (btn) { btn.disabled = true; btn.style.opacity = ".6"; btn.textContent = "Starting…"; }
-  toastWiz("uploading…");
+  const reenable = () => { w.launching = false; if (btn) { btn.disabled = false; btn.textContent = "Start translation"; } };
+  if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
+  toastWiz("Uploading EPUB…");
   const fd = new FormData();
   fd.append("file", w.file);
   fd.append("target", w.to);
@@ -552,31 +934,29 @@ async function launchTranslation() {
   try {
     const r = await bfFetch("/api/translate", { method: "POST", body: fd });
     const j = await r.json();
-    if (!r.ok) { reenable(); toastWiz(j.error || "launch failed"); return; }
+    if (!r.ok) { reenable(); toastWiz(j.error || "Launch failed"); return; }
     await loadProviderStatus();
     if (j.job_id) {
-      toastWiz(j.completed_with_failures ? "finished with review items — opening review…" : "started — opening job…");
-      bfGo(j.completed_with_failures ? "review" : "progress", { selected: j.job_id });
+      toastWiz(j.completed_with_failures ? "Finished with review items — opening review…" : "Started — opening job…");
+      bfGo(j.completed_with_failures ? "review" : "progress", { selected: j.job_id, selectedJob: null });
       return;
     }
-    toastWiz("started — locating job…");
+    toastWiz("Started — locating job…");
     trySelectPending(j.input_path, 0, reenable);
-  } catch (e) { reenable(); toastWiz("launch failed"); }
+  } catch (e) { reenable(); toastWiz("Launch failed"); }
 }
 async function trySelectPending(inputPath, attempt, reenable) {
   if (attempt > 25) {
     if (typeof reenable === "function") reenable();
     const el = $("#launchstatus");
-    if (el) {
-      el.innerHTML = `Still locating job — <button class="btn btn-ghost" type="button" style="padding:2px 8px;font-size:12px" onclick="bfGo('library')">Open Library</button>`;
-    }
+    if (el) el.innerHTML = `Still locating job — <button class="btn btn-ghost btn-sm" type="button" onclick="bfGo('library')">Open Library</button>`;
     if (App.wizard) App.wizard.status = "Still locating job — open the Library to view it.";
     return;
   }
   let jobs = [];
   try { jobs = await (await bfFetch("/api/jobs")).json(); } catch (e) {}
   const match = jobs.find(j => j.input_path === inputPath);
-  if (match) { bfGo(match.status === "needs_review" && match.output_exists ? "review" : "progress", { selected: match.id }); return; }
+  if (match) { bfGo(match.status === "needs_review" && match.output_exists ? "review" : "progress", { selected: match.id, selectedJob: null }); return; }
   setTimeout(() => trySelectPending(inputPath, attempt + 1, reenable), 900);
 }
 
@@ -606,9 +986,6 @@ function audioProviderOption(id) {
       default_voice:"mock", formats:["wav"], default_format:"wav", requires_key:false,
       requires_voice:false, supports_auto_model:false, supports_instructions:false, supports_speed:true, max_chars:40000 };
 }
-// Per-model ceilings come from /api/options, which sources them from the same
-// Rust function the synthesis path uses. Do not reintroduce a table here: a
-// second copy of a provider's limits will drift from the first.
 function audioProviderMaxChars(provider, model) {
   const perModel = provider.model_max_chars || {};
   const limit = Number(perModel[model]);
@@ -624,14 +1001,14 @@ function bfAudioProvider(id) {
   renderAudiobook($("#stage"));
 }
 function bfAudioFormat(format) { syncAudioInputs(); App.audioWizard.format = format; renderAudiobook($("#stage")); }
-function bfAudioModel() { syncAudioInputs(); const w=App.audioWizard, p=audioProviderOption(w.provider); w.maxChars=Math.min(w.maxChars,audioProviderMaxChars(p,w.model)); w.estimate=null; renderAudiobook($("#stage")); }
+function bfAudioModel() { syncAudioInputs(); const w = App.audioWizard, p = audioProviderOption(w.provider); w.maxChars = Math.min(w.maxChars, audioProviderMaxChars(p, w.model)); w.estimate = null; renderAudiobook($("#stage")); }
 function bfAudioPickFile(input) {
   const file = input.files && input.files[0]; if (!file) return;
   App.audioWizard.file = file; App.audioWizard.fileName = file.name; App.audioWizard.sourceJobId = ""; App.audioWizard.sourcePath = ""; App.audioWizard.estimate = null; renderAudiobook($("#stage"));
 }
 function bfAudioDropFile(e) {
   const f = bfDroppedEpub(e);
-  if (!f) { audioToast("drop an EPUB (.epub) file"); return; }
+  if (!f) { audioToast("Please drop an EPUB (.epub) file."); return; }
   App.audioWizard.file = f; App.audioWizard.fileName = f.name; App.audioWizard.sourceJobId = ""; App.audioWizard.sourcePath = ""; App.audioWizard.estimate = null; renderAudiobook($("#stage"));
 }
 function syncAudioInputs() {
@@ -639,21 +1016,18 @@ function syncAudioInputs() {
   const model = $("#a_model"); if (model) w.model = model.value.trim();
   const voice = $("#a_voice"); if (voice) w.voice = voice.value.trim();
   const speed = $("#a_speed"); if (speed) w.speed = Number(speed.value) || 1;
-  const maxChars = $("#a_chars"); if (maxChars) w.maxChars = Math.max(1, Math.min(audioProviderMaxChars(audioProviderOption(w.provider), w.model), parseInt(maxChars.value,10)||2000));
-  const concurrency = $("#a_conc"); if (concurrency) w.concurrency = Math.max(1, Math.min(16, parseInt(concurrency.value,10)||4));
+  const maxChars = $("#a_chars"); if (maxChars) w.maxChars = Math.max(1, Math.min(audioProviderMaxChars(audioProviderOption(w.provider), w.model), parseInt(maxChars.value, 10) || 2000));
+  const concurrency = $("#a_conc"); if (concurrency) w.concurrency = Math.max(1, Math.min(16, parseInt(concurrency.value, 10) || 4));
   const instructions = $("#a_instructions"); if (instructions) w.instructions = instructions.value.trim();
   const baseUrl = $("#a_base"); if (baseUrl) w.baseUrl = baseUrl.value.trim();
   const key = $("#a_key"); if (key) w.apiKey = key.value;
   const stitch = $("#a_stitch"); if (stitch) w.stitch = stitch.checked;
   const m4b = $("#a_m4b"); if (m4b) w.m4b = m4b.checked;
-  const chapterGap = $("#a_gap_chapter"); if (chapterGap) w.chapterGap = Math.max(0, Math.min(10000, parseInt(chapterGap.value,10)||0));
+  const chapterGap = $("#a_gap_chapter"); if (chapterGap) w.chapterGap = Math.max(0, Math.min(10000, parseInt(chapterGap.value, 10) || 0));
   const single = $("#a_single"); if (single) w.single = single.checked;
   const loudnorm = $("#a_loudnorm"); if (loudnorm) w.loudnorm = loudnorm.checked;
   const seed = $("#a_seed"); if (seed) w.seed = seed.value.trim();
   const language = $("#a_language"); if (language) w.language = language.value.trim();
-  // AUDIO parity knobs (chapters / text normalization / timeout). The server
-  // re-validates everything through the same CLI parsers and capability
-  // matrix; the fields only pre-shape the payload.
   const chapters = $("#a_chapters"); if (chapters) w.chapters = chapters.value.trim();
   const norm = $("#a_text_normalization"); if (norm) w.textNormalization = norm.value;
   const timeout = $("#a_timeout"); if (timeout) w.timeoutSeconds = timeout.value.trim();
@@ -667,7 +1041,6 @@ function bfAudioEstimateDebounced() {
   if (App.audioEstimateTimer) clearTimeout(App.audioEstimateTimer);
   App.audioEstimateTimer = setTimeout(bfAudioEstimate, 300);
 }
-
 function audioEstimateHtml(estimate) {
   if (!estimate) return "";
   const parts = [`${num(estimate.chapters)} chapters`, `${num(estimate.chunks)} chunks`, `${num(estimate.characters)} characters`];
@@ -681,7 +1054,6 @@ function audioEstimateHtml(estimate) {
   }
   return parts.join(" · ");
 }
-
 async function bfAudioEstimate() {
   const w = App.audioWizard; if (!audioHasSource(w) || App.screen !== "audiobook" || App.audioSelected) return;
   syncAudioInputs();
@@ -690,7 +1062,7 @@ async function bfAudioEstimate() {
   if (w.model) fd.append("model", w.model);
   fd.append("max_chars", String(w.maxChars));
   try {
-    const response = await bfFetch("/api/audiobook/estimate", {method:"POST", body:fd});
+    const response = await bfFetch("/api/audiobook/estimate", { method:"POST", body:fd });
     const result = await response.json();
     if (!response.ok || request !== App.audioEstimateRequest || App.audioWizard !== w) throw new Error();
     w.estimate = result;
@@ -699,7 +1071,6 @@ async function bfAudioEstimate() {
     if (request === App.audioEstimateRequest) { w.estimate = null; const line = $("#audio-estimate"); if (line) line.hidden = true; }
   }
 }
-
 async function loadElevenLabsVoices() {
   if (App.audioVoices !== null || App.audioVoicesLoading) return;
   App.audioVoicesLoading = true;
@@ -724,79 +1095,93 @@ function renderAudiobook(stage) {
   const estimateLine = audioEstimateHtml(w.estimate);
   const needsKey = p.requires_key && App.providerKeys[`audio:${w.provider}`] !== true;
   const providerChips = (App.options.audio_providers || []).map(provider =>
-    `<div class="chip ${w.provider===provider.id?"on":""}" onclick="bfAudioProvider('${provider.id}')">${esc(provider.label)}</div>`).join("");
+    `<button type="button" class="chip ${w.provider === provider.id ? "on" : ""}" aria-pressed="${w.provider === provider.id ? "true" : "false"}" onclick="bfAudioProvider('${provider.id}')">${esc(provider.label)}</button>`).join("");
   const formatChips = (p.formats || []).map(format =>
-    `<div class="chip ${w.format===format?"on":""}" onclick="bfAudioFormat('${format}')">${format.toUpperCase()}</div>`).join("");
+    `<button type="button" class="chip ${w.format === format ? "on" : ""}" aria-pressed="${w.format === format ? "true" : "false"}" onclick="bfAudioFormat('${format}')">${format.toUpperCase()}</button>`).join("");
   const modelField = p.supports_auto_model
-    ? `<select class="inp" id="a_model" onchange="bfAudioModel()"><option value="" ${w.model===""?"selected":""}>Auto (recommended)</option>${(p.models||[]).map(model=>`<option value="${esc(model)}" ${w.model===model?"selected":""}>${esc(model)}</option>`).join("")}</select>`
+    ? `<select class="inp" id="a_model" onchange="bfAudioModel()"><option value="" ${w.model === "" ? "selected" : ""}>Auto (recommended)</option>${(p.models || []).map(model => `<option value="${esc(model)}" ${w.model === model ? "selected" : ""}>${esc(model)}</option>`).join("")}</select>`
     : `<input class="inp" id="a_model" value="${esc(w.model)}" list="audio-models" onchange="bfAudioModel()">`;
   const voices = w.provider === "elevenlabs" && Array.isArray(App.audioVoices) ? App.audioVoices : [];
   const voiceField = voices.length
-    ? `<select class="inp" id="a_voice"><option value="">Choose a voice</option>${voices.map(voice=>`<option value="${esc(voice.voice_id)}" ${w.voice===voice.voice_id?"selected":""}>${esc(voice.name)} — ${esc(voice.voice_id)}</option>`).join("")}</select>`
-    : `<input class="inp" id="a_voice" value="${esc(w.voice)}" placeholder="${p.requires_voice?"Required ElevenLabs voice ID":"Voice name"}">`;
-  stage.innerHTML = `<div class="wrap">
-    <div class="pagehead"><div><h1>Create an audiobook</h1><p>Narrate an original or translated EPUB directly. Translation is optional.</p></div>
-      <button class="btn btn-ghost" onclick="bfGo('library')">Back to library</button></div>
-    <div class="wizpanel" style="max-width:920px;margin:0 auto">
-      <div class="kicker">Source EPUB</div>
-      <button type="button" class="drop ${audioHasSource(w)?"has":""}" id="audio-dropzone" onclick="$('#audio-file').click()"
-          ondragover="bfDragOver(event)" ondragenter="bfDragOver(event)" ondragleave="bfDragLeave(event)" ondrop="bfAudioDropFile(event)">
-        ${w.sourceJobId ? `<div class="fname">${esc(w.sourcePath)}</div><div style="color:var(--muted);font-size:12px;margin-top:6px">Translated EPUB from the Library · click to choose another EPUB</div>`
-          : w.file ? `<div class="fname">${esc(w.fileName)}</div><div style="color:var(--muted);font-size:12px;margin-top:6px">Click to choose another EPUB</div>` : `<div>Drop an <b>EPUB</b> here or click to browse.</div>`}
-      </button><input type="file" id="audio-file" accept=".epub" hidden onchange="bfAudioPickFile(this)">
-      <div class="field-label" style="margin-top:20px">Speech provider</div><div class="chips">${providerChips}</div>
-      <div class="adv-grid" style="margin-top:18px">
-        <div><div class="field-label">Model</div>${modelField}</div>
-        <div><div class="field-label">${p.requires_voice?"Voice ID":"Voice"}</div>${voiceField}</div>
-        <div><div class="field-label">Speed</div><input class="inp" id="a_speed" type="number" min="0.25" max="4" step="0.05" value="${w.speed}" ${p.supports_speed?"":"disabled"}></div>
-        <div><div class="field-label">Characters per request</div><input class="inp" id="a_chars" type="number" min="1" max="${audioProviderMaxChars(p,w.model)}" value="${w.maxChars}" oninput="bfAudioEstimateDebounced()"></div>
-        <div><div class="field-label">Concurrency</div><input class="inp" id="a_conc" type="number" min="1" max="16" value="${w.concurrency}"></div>
-        <div><div class="field-label">Format</div><div class="chips">${formatChips}</div></div>
+    ? `<select class="inp" id="a_voice"><option value="">Choose a voice</option>${voices.map(voice => `<option value="${esc(voice.voice_id)}" ${w.voice === voice.voice_id ? "selected" : ""}>${esc(voice.name)} — ${esc(voice.voice_id)}</option>`).join("")}</select>`
+    : `<input class="inp" id="a_voice" value="${esc(w.voice)}" placeholder="${p.requires_voice ? "Required ElevenLabs voice ID" : "Voice name"}">`;
+  stage.innerHTML = `<div class="wrap wrap-wide">
+    <div class="pagehead">
+      <div><h1>Audiobook studio</h1><p>Narrate an original or translated EPUB with durable per-chunk checkpoints and chapter stitching.</p></div>
+    </div>
+    <div class="audio-studio">
+      <div class="audio-card">
+        <div class="field-label">Source EPUB</div>
+        <button type="button" class="drop ${audioHasSource(w) ? "has" : ""}" id="audio-dropzone" onclick="$('#audio-file').click()"
+            ondragover="bfDragOver(event)" ondragenter="bfDragOver(event)" ondragleave="bfDragLeave(event)" ondrop="bfAudioDropFile(event)">
+          ${w.sourceJobId ? `<div class="fname">${esc(w.sourcePath)}</div><div class="fmeta">Translated EPUB from Library · click to choose another EPUB</div>`
+            : w.file ? `<div class="fname">${esc(w.fileName)}</div><div class="fmeta">Click to choose another EPUB</div>`
+            : `<div>Drop an <b>EPUB</b> here or click to browse.</div>`}
+        </button><input type="file" id="audio-file" accept=".epub" hidden onchange="bfAudioPickFile(this)">
+
+        <div class="field-label" style="margin-top:20px">Speech provider</div>
+        <div class="chips">${providerChips}</div>
+
+        <div class="adv-grid" style="margin-top:18px">
+          <div><label class="field-label" for="a_model">Model</label>${modelField}</div>
+          <div><label class="field-label" for="a_voice">${p.requires_voice ? "Voice ID" : "Voice"}</label>${voiceField}</div>
+          <div><label class="field-label" for="a_speed">Speed</label><input class="inp" id="a_speed" type="number" min="0.25" max="4" step="0.05" value="${w.speed}" ${p.supports_speed ? "" : "disabled"}></div>
+          <div><label class="field-label" for="a_chars">Chars per request</label><input class="inp" id="a_chars" type="number" min="1" max="${audioProviderMaxChars(p, w.model)}" value="${w.maxChars}" oninput="bfAudioEstimateDebounced()"></div>
+          <div><label class="field-label" for="a_conc">Concurrency</label><input class="inp" id="a_conc" type="number" min="1" max="16" value="${w.concurrency}"></div>
+          <div><div class="field-label">Format</div><div class="chips">${formatChips}</div></div>
+        </div>
+        <datalist id="audio-models">${(p.models || []).map(model => `<option value="${esc(model)}">`).join("")}</datalist>
+
+        ${p.supports_instructions ? `<div style="margin-top:16px"><label class="field-label" for="a_instructions">Narration instructions</label><textarea class="inp" id="a_instructions" rows="3" placeholder="Tone, pronunciation, or delivery guidance">${esc(w.instructions)}</textarea></div>` : ""}
+        ${w.provider === "openai" ? `<div style="margin-top:16px"><label class="field-label" for="a_base">Optional OpenAI-compatible base URL</label><input class="inp" id="a_base" value="${esc(w.baseUrl)}" placeholder="https://api.openai.com/v1 or http://127.0.0.1:8880/v1"></div>` : ""}
+        ${needsKey ? `<div style="margin-top:16px"><label class="field-label" for="a_key">API key</label><input class="inp" id="a_key" type="password" autocomplete="off" placeholder="Held in memory for this dashboard session"><div class="keyline">Injected into the child process environment only — never written to disk or CLI args.</div></div>` : ""}
+
+        <details class="audio-advanced" ${w.advancedOpen ? "open" : ""} ontoggle="if(App.audioWizard)App.audioWizard.advancedOpen=this.open">
+          <summary>Advanced narration options</summary>
+          <div class="audio-advanced-body"><div class="adv-grid">
+            <div><label class="field-label" for="a_gap_chapter">Chapter pause</label><select class="inp" id="a_gap_chapter">
+              <option value="0" ${w.chapterGap === 0 ? "selected" : ""}>None</option>
+              <option value="600" ${w.chapterGap === 600 ? "selected" : ""}>Short (600ms)</option>
+              <option value="1200" ${w.chapterGap === 1200 ? "selected" : ""}>Medium (1200ms)</option>
+              <option value="2000" ${w.chapterGap === 2000 ? "selected" : ""}>Long (2000ms)</option>
+            </select></div>
+            <label class="audio-check"><input id="a_single" type="checkbox" ${w.single ? "checked" : ""}> Flat audio file for on-the-go</label>
+            <label class="audio-check"><input id="a_loudnorm" type="checkbox" ${w.loudnorm ? "checked" : ""}> Normalize loudness</label>
+            ${w.provider === "elevenlabs" ? `<div><label class="field-label" for="a_seed">Seed</label><input class="inp" id="a_seed" type="number" min="0" max="4294967295" step="1" value="${esc(w.seed)}" placeholder="unset"></div>
+            <div><label class="field-label" for="a_language">Language</label><input class="inp" id="a_language" value="${esc(w.language)}" placeholder="auto (from EPUB)"></div>` : ""}
+            <div><label class="field-label" for="a_chapters">Chapters subset</label><input class="inp" id="a_chapters" value="${esc(w.chapters)}" placeholder="all (e.g. 1-3,7)"></div>
+            ${p.supports_text_normalization ? `<div><label class="field-label" for="a_text_normalization">Text normalization</label><select class="inp" id="a_text_normalization">
+              ${["auto","on","off"].map(v => `<option value="${v}" ${w.textNormalization === v ? "selected" : ""}>${v}</option>`).join("")}
+            </select></div>` : ""}
+            <div><label class="field-label" for="a_timeout">Request timeout (s)</label><input class="inp" id="a_timeout" type="number" min="1" max="86400" step="1" value="${esc(w.timeoutSeconds)}" placeholder="120"></div>
+          </div></div>
+        </details>
       </div>
-      <datalist id="audio-models">${(p.models||[]).map(model=>`<option value="${esc(model)}">`).join("")}</datalist>
-      ${p.supports_instructions?`<div class="field-label" style="margin-top:18px">Narration instructions</div><textarea class="inp" id="a_instructions" rows="3" placeholder="Tone, pronunciation, or delivery guidance">${esc(w.instructions)}</textarea>`:""}
-      ${w.provider==="openai"?`<div class="field-label" style="margin-top:18px">Optional OpenAI-compatible base URL</div><input class="inp" id="a_base" value="${esc(w.baseUrl)}" placeholder="https://api.openai.com/v1 or http://127.0.0.1:8880/v1">`:""}
-      ${needsKey?`<div class="field-label" style="margin-top:18px">API key</div><input class="inp" id="a_key" type="password" autocomplete="off" placeholder="Held in memory for this dashboard session"><div class="keyline">The key is injected into the child process and is never put on the command line or disk.</div>`:""}
-      <div class="facts" style="margin-top:20px">
-        <label class="fact"><div class="k">Chapter files</div><div class="v"><input id="a_stitch" type="checkbox" ${w.stitch?"checked":""}> Stitch each chapter</div></label>
-        <label class="fact"><div class="k">Single book</div><div class="v"><input id="a_m4b" type="checkbox" ${w.m4b?"checked":""} ${App.options.ffmpeg_available?"":"disabled"}> Create M4B${App.options.ffmpeg_available?"":" (ffmpeg unavailable)"}</div></label>
+
+      <div class="audio-card audio-sticky">
+        <div class="field-label">Output packaging</div>
+        <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:16px">
+          <label class="audio-check"><input id="a_stitch" type="checkbox" ${w.stitch ? "checked" : ""}> Stitch each chapter</label>
+          <label class="audio-check"><input id="a_m4b" type="checkbox" ${w.m4b ? "checked" : ""} ${App.options.ffmpeg_available ? "" : "disabled"}> Create chaptered M4B${App.options.ffmpeg_available ? "" : " (ffmpeg unavailable)"}</label>
+        </div>
+        <div class="audio-estimate" id="audio-estimate" ${estimateLine ? "" : "hidden"}>${estimateLine}</div>
+        <div class="launchstatus" id="audio-status" style="margin-bottom:12px">${esc(w.status || "")}</div>
+        <button type="button" class="btn btn-primary btn-lg" style="width:100%" id="audio-launch" onclick="bfLaunchAudiobook()">Start audiobook</button>
       </div>
-      <details class="audio-advanced" ${w.advancedOpen?"open":""} ontoggle="if(App.audioWizard)App.audioWizard.advancedOpen=this.open">
-        <summary>Advanced</summary>
-        <div class="audio-advanced-body"><div class="adv-grid">
-          <div><div class="field-label">Chapter pause</div><select class="inp" id="a_gap_chapter">
-            <option value="0" ${w.chapterGap===0?"selected":""}>None</option>
-            <option value="600" ${w.chapterGap===600?"selected":""}>Short</option>
-            <option value="1200" ${w.chapterGap===1200?"selected":""}>Medium</option>
-            <option value="2000" ${w.chapterGap===2000?"selected":""}>Long</option>
-          </select></div>
-          <label class="audio-check"><input id="a_single" type="checkbox" ${w.single?"checked":""}> Flat audio file for on-the-go</label>
-          <label class="audio-check"><input id="a_loudnorm" type="checkbox" ${w.loudnorm?"checked":""}> Normalize loudness</label>
-          ${w.provider==="elevenlabs"?`<div><div class="field-label">Seed</div><input class="inp" id="a_seed" type="number" min="0" max="4294967295" step="1" value="${esc(w.seed)}" placeholder="unset"></div>
-          <div><div class="field-label">Language</div><input class="inp" id="a_language" value="${esc(w.language)}" placeholder="auto (from EPUB)"></div>`:""}
-          <div><div class="field-label">Chapters subset</div><input class="inp" id="a_chapters" value="${esc(w.chapters)}" placeholder="all (e.g. 1-3,7)"></div>
-          ${p.supports_text_normalization?`<div><div class="field-label">Text normalization</div><select class="inp" id="a_text_normalization">
-            ${["auto","on","off"].map(v=>`<option value="${v}" ${w.textNormalization===v?"selected":""}>${v}</option>`).join("")}
-          </select></div>`:""}
-          <div><div class="field-label">Request timeout (s)</div><input class="inp" id="a_timeout" type="number" min="1" max="86400" step="1" value="${esc(w.timeoutSeconds)}" placeholder="120"></div>
-        </div></div>
-      </details>
-      <div class="audio-estimate" id="audio-estimate" ${estimateLine?"":"hidden"}>${estimateLine}</div>
-      <div class="wizfoot" style="padding:22px 0 0"><span class="launchstatus" id="audio-status">${esc(w.status||"")}</span><span class="grow"></span>
-        <button class="btn btn-primary" id="audio-launch" onclick="bfLaunchAudiobook()">Start audiobook</button></div>
-    </div></div>`;
+    </div>
+  </div>`;
   if (w.provider === "elevenlabs" && App.providerKeys["audio:elevenlabs"] === true) loadElevenLabsVoices();
   if (audioHasSource(w) && !w.estimate) bfAudioEstimateDebounced();
 }
 
 async function bfLaunchAudiobook() {
   syncAudioInputs(); const w = App.audioWizard, p = audioProviderOption(w.provider);
-  if (!audioHasSource(w)) return audioToast("choose an EPUB file");
-  if (!w.model && !p.supports_auto_model) return audioToast("model is required");
-  if (p.requires_voice && !w.voice) return audioToast("ElevenLabs voice ID is required");
+  if (!audioHasSource(w)) return audioToast("Choose an EPUB file first.");
+  if (!w.model && !p.supports_auto_model) return audioToast("Model is required.");
+  if (p.requires_voice && !w.voice) return audioToast("ElevenLabs voice ID is required.");
   if (w.launching) return; w.launching = true;
-  const button = $("#audio-launch"); if (button) { button.disabled=true; button.textContent="Starting…"; }
-  audioToast("uploading and planning…");
+  const button = $("#audio-launch"); if (button) { button.disabled = true; button.textContent = "Starting…"; }
+  audioToast("Uploading and planning…");
   const fd = new FormData(); appendAudioSource(fd, w); fd.append("provider", w.provider);
   if (w.model) fd.append("model", w.model); fd.append("voice", w.voice); fd.append("format", w.format);
   fd.append("speed", String(w.speed)); fd.append("max_chars", String(w.maxChars)); fd.append("concurrency", String(w.concurrency));
@@ -810,15 +1195,21 @@ async function bfLaunchAudiobook() {
   if (w.provider === "elevenlabs" && w.seed) fd.append("seed", w.seed);
   if (w.provider === "elevenlabs" && w.language) fd.append("language", w.language);
   try {
-    const response = await bfFetch("/api/audiobook", {method:"POST", body:fd});
+    const response = await bfFetch("/api/audiobook", { method:"POST", body:fd });
     const result = await response.json();
-    if (!response.ok) { w.launching=false; if(button){button.disabled=false;button.textContent="Start audiobook";} return audioToast(result.error||"launch failed"); }
+    if (!response.ok) { w.launching = false; if (button) { button.disabled = false; button.textContent = "Start audiobook"; } return audioToast(result.error || "launch failed"); }
     await loadProviderStatus(); App.audioSelected = result.id; localStorage.setItem("bf-audiobook-id", result.id); renderAudiobook($("#stage"));
-  } catch (error) { w.launching=false; if(button){button.disabled=false;button.textContent="Start audiobook";} audioToast("launch failed"); }
+  } catch (error) { w.launching = false; if (button) { button.disabled = false; button.textContent = "Start audiobook"; } audioToast("launch failed"); }
 }
 
 async function renderAudiobookProgress(stage, id) {
-  stage.innerHTML = `<div class="wrap"><div class="pagehead"><div><h1>Audiobook progress</h1><p>Every completed chunk is durably checkpointed.</p></div><button class="btn btn-primary" onclick="bfStartAudiobook()">+ New audiobook</button></div><div class="wizpanel" id="audio-progress"><div class="empty">Loading…</div></div></div>`;
+  stage.innerHTML = `<div class="wrap">
+    <div class="pagehead">
+      <div><h1>Audiobook progress</h1><p>Every synthesized chunk is durably checkpointed for resume and stitching.</p></div>
+      <button type="button" class="btn btn-primary" onclick="bfStartAudiobook()">+ New audiobook</button>
+    </div>
+    <div class="audio-card" id="audio-progress"><div class="empty">Loading…</div></div>
+  </div>`;
   await pollAudiobook(id);
 }
 function audiobookChapterProgress(chunks) {
@@ -837,9 +1228,10 @@ function audiobookChapterProgress(chunks) {
 }
 async function pollAudiobook(id) {
   if (App.screen !== "audiobook" || App.audioSelected !== id) return;
-  let data; try { const response=await bfFetch(`/api/audiobooks/${encodeURIComponent(id)}`); data=await response.json(); if(!response.ok) throw new Error(); }
-  catch(error) { const panel=$("#audio-progress"); if(panel) panel.innerHTML=`<div class="empty">Could not load this audiobook operation.</div>`; return; }
-  const chunks = data.chunks || [], done = data.completed_chunks || 0, total = chunks.length, progress = pct(done,total);
+  let data;
+  try { const response = await bfFetch(`/api/audiobooks/${encodeURIComponent(id)}`); data = await response.json(); if (!response.ok) throw new Error(); }
+  catch (error) { const panel = $("#audio-progress"); if (panel) panel.innerHTML = `<div class="empty">Could not load this audiobook operation.</div>`; return; }
+  const chunks = data.chunks || [], done = data.completed_chunks || 0, total = chunks.length, progress = pct(done, total);
   const processStatus = data.process && data.process.status;
   let status = data.status || processStatus || "starting";
   if (status === "succeeded" && processStatus === "running") status = "stitching";
@@ -850,36 +1242,34 @@ async function pollAudiobook(id) {
   const chapters = audiobookChapterProgress(chunks);
   const chapterList = chapters.map(chapter => {
     const complete = chapter.total > 0 && chapter.done === chapter.total;
-    return `<div class="audio-chapter ${complete?"complete":""}"><span class="audio-chapter-check">${complete?"✓":""}</span><span class="audio-chapter-title">${esc(chapter.title)}</span><span class="audio-chapter-count">${chapter.done}/${chapter.total}</span></div>`;
+    return `<div class="audio-chapter ${complete ? "complete" : ""}"><span class="audio-chapter-check">${complete ? "✓" : ""}</span><span class="audio-chapter-title">${esc(chapter.title)}</span><span class="audio-chapter-count">${chapter.done}/${chapter.total}</span></div>`;
   }).join("");
   const autoSelected = data.process && data.process.auto_model === true;
   const failedChunks = chunks.filter(chunk => chunk.status === "failed").length;
   const panel = $("#audio-progress"); if (!panel) return;
   panel.innerHTML = `<div class="facts">
-      <div class="fact"><div class="k">Status</div><div class="v"><span class="badge ${esc(badgeClass(statusLabel))}">${esc(statusLabel)}</span></div></div>
-      <div class="fact"><div class="k">Provider</div><div class="v mono">${esc(data.synthesis_id||"planning")}</div></div>
-      <div class="fact"><div class="k">Model</div><div class="v mono">${esc(data.resolved_model||"planning")}${autoSelected&&data.resolved_model?" (auto-selected)":""}</div></div>
-      <div class="fact"><div class="k">Voice</div><div class="v">${esc(data.voice||"—")}</div></div>
-      <div class="fact"><div class="k">Progress</div><div class="v mono">${done}/${total||"?"}</div></div>
-    </div><div class="bar-track" style="margin:22px 0"><div class="bar-fill" style="width:${progress}%"></div></div>
-    ${status==="succeeded"&&warningList?`<div class="audio-warnings"><div class="audio-warnings-title">Succeeded with warnings</div>${warningList}</div>`:""}
-    ${chapterList?`<div class="audio-chapters"><div class="audio-chapters-head">Chapters</div><div class="audio-chapter-list">${chapterList}</div></div>`:""}
-    <div class="costbox"><div><div class="ck">Output</div><div class="mono" style="margin-top:8px;word-break:break-all">${esc(data.artifact||data.out_dir||"")}</div></div><div class="cm">${progress}% complete<br>${num(chunks.reduce((sum,chunk)=>sum+(chunk.chars||0),0))} characters planned</div></div>
-    ${failedChunks?`<div class="audio-warnings"><button class="btn btn-primary" onclick="bfAudiobookRetryFailed('${esc(id)}')">Retry ${failedChunks} failed chunk${failedChunks===1?"":"s"}</button></div>`:""}
-    <div class="facts"><div class="fact"><div class="k">Maintenance</div><div class="v"><span id="prune-info"></span>
-      <button class="btn btn-ghost" id="prune-preview-btn" onclick="bfPrunePreview('${esc(id)}')">Find stale files</button></div></div></div>
-    <div class="wizfoot" style="padding:18px 0 0"><span class="grow"></span>
-      ${!terminal?`<button class="btn btn-ghost" onclick="bfCancelAudiobook('${esc(id)}')">Cancel</button>`:""}
-      ${status==="succeeded"?`<audio class="audio-player" id="audio-player" controls preload="none"></audio>
-      <button class="btn btn-primary" id="artifact-download">Download ${data.artifact?"M4B":"audio ZIP"}</button>`:""}
-    </div>${data.error?`<div class="empty" style="color:var(--bad)">${esc(data.error)}</div>`:""}`;
+      <div class="fact"><div class="k">Status</div><div class="v"><span class="badge ${esc(badgeClass(statusLabel))}">${esc(fmtStatus(statusLabel))}</span></div></div>
+      <div class="fact"><div class="k">Provider</div><div class="v mono">${esc(data.synthesis_id || "planning")}</div></div>
+      <div class="fact"><div class="k">Model</div><div class="v mono">${esc(data.resolved_model || "planning")}${autoSelected && data.resolved_model ? " (auto-selected)" : ""}</div></div>
+      <div class="fact"><div class="k">Voice</div><div class="v">${esc(data.voice || "—")}</div></div>
+      <div class="fact"><div class="k">Chunks</div><div class="v mono">${done}/${total || "?"}</div></div>
+    </div>
+    <div class="bar-track" style="margin:18px 0"><div class="bar-fill ${status === "succeeded" ? "good" : ""}" style="width:${progress}%"></div></div>
+    ${status === "succeeded" && warningList ? `<div class="audio-warnings"><div class="audio-warnings-title">Succeeded with warnings</div>${warningList}</div>` : ""}
+    ${chapterList ? `<div class="audio-chapters"><div class="audio-chapters-head">Chapters (${chapters.length})</div><div class="audio-chapter-list scr">${chapterList}</div></div>` : ""}
+    <div class="costbox"><div><div class="ck">Output</div><div class="mono" style="margin-top:6px;word-break:break-all;font-size:12.5px">${esc(data.artifact || data.out_dir || "")}</div></div><div class="cm">${progress}% complete<br>${num(chunks.reduce((sum, chunk) => sum + (chunk.chars || 0), 0))} characters planned</div></div>
+    ${failedChunks ? `<div class="audio-warnings"><button type="button" class="btn btn-primary btn-sm" onclick="bfAudiobookRetryFailed('${esc(id)}')">Retry ${failedChunks} failed chunk${failedChunks === 1 ? "" : "s"}</button></div>` : ""}
+    <div class="facts"><div class="fact"><div class="k">Maintenance</div><div class="v" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span id="prune-info" style="font-size:13px;font-weight:400;color:var(--muted)"></span>
+      <button type="button" class="btn btn-ghost btn-sm" id="prune-preview-btn" onclick="bfPrunePreview('${esc(id)}')">Find stale files</button></div></div></div>
+    <div style="display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap;padding-top:16px;border-top:1px solid var(--line);margin-top:16px">
+      ${!terminal ? `<button type="button" class="btn btn-ghost" onclick="bfCancelAudiobook('${esc(id)}')">Cancel</button>` : ""}
+      ${status === "succeeded" ? `<audio class="audio-player" id="audio-player" controls preload="none"></audio>
+      <button type="button" class="btn btn-primary" id="artifact-download">Download ${data.artifact ? "M4B" : "audio ZIP"}</button>` : ""}
+    </div>${data.error ? `<div class="empty" style="color:var(--bad)">${esc(data.error)}</div>` : ""}`;
   hydrateArtifact(id, status === "succeeded");
-  if (!terminal) setTimeout(()=>pollAudiobook(id), 800);
+  if (!terminal) setTimeout(() => pollAudiobook(id), 800);
 }
 
-// Artifact playback/download must go through the authenticated API, which
-// plain audio `src=` / anchor `href=` navigation cannot. Fetch the bytes with
-// the header and hand the DOM a one-off blob: URL instead.
 const artifactUrls = new Map();
 function cachedArtifactUrl(key) { const url = artifactUrls.get(key); return url ? url.url : null; }
 async function hydrateArtifact(id, succeeded) {
@@ -921,44 +1311,31 @@ async function hydrateArtifact(id, succeeded) {
       };
     }
   } catch (e) {
-    if (player) player.outerHTML = `<div class="empty">Audio playback is unavailable for this book.</div>`;
+    if (player) player.outerHTML = `<div class="keyline">Audio playback is unavailable for this book.</div>`;
   }
 }
 async function bfCancelAudiobook(id) {
   try {
-    const response = await bfFetch(`/api/audiobooks/${encodeURIComponent(id)}/cancel`, {method:"POST"});
+    const response = await bfFetch(`/api/audiobooks/${encodeURIComponent(id)}/cancel`, { method:"POST" });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "cancel failed");
     pollAudiobook(id);
   } catch (error) {
-    const panel=$("#audio-progress"); if(panel) panel.insertAdjacentHTML("beforeend", `<div class="empty" style="color:var(--bad)">${esc(error.message||"cancel failed")}</div>`);
+    const panel = $("#audio-progress"); if (panel) panel.insertAdjacentHTML("beforeend", `<div class="empty" style="color:var(--bad)">${esc(error.message || "cancel failed")}</div>`);
   }
 }
-
-// Relaunch a finished-but-failed operation in place: the server re-reads the
-// recorded launch settings and passes the CLI's --retry-failed, so only
-// manifest-marked failed chunks can call the provider again.
 async function bfAudiobookRetryFailed(id) {
-  const panel = $("#audio-progress");
-  const info = $("#prune-info");
+  const panel = $("#audio-progress"), info = $("#prune-info");
   try {
-    const response = await bfFetch(`/api/audiobooks/${encodeURIComponent(id)}/retry-failed`, {
-      method: "POST",
-      body: "{}",
-    });
+    const response = await bfFetch(`/api/audiobooks/${encodeURIComponent(id)}/retry-failed`, { method:"POST", body:"{}" });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "retry request failed");
     if (info) info.textContent = "";
     pollAudiobook(id);
   } catch (error) {
-    if (panel) panel.insertAdjacentHTML("beforeend", `<div class="empty" style="color:var(--bad)">${esc(error.message||"retry request failed")}</div>`);
+    if (panel) panel.insertAdjacentHTML("beforeend", `<div class="empty" style="color:var(--bad)">${esc(error.message || "retry request failed")}</div>`);
   }
 }
-
-// Prune is deliberately two-step: preview first (dry run — counts only,
-// nothing deleted), then an explicit confirm executes the deletion and the
-// poll refreshes. `restricted` means the scan could only vouch for crash
-// debris (the recorded run used a chapter subset), so far less is offered.
 async function bfPrunePreview(id) {
   const info = $("#prune-info"), button = $("#prune-preview-btn");
   if (info) info.textContent = "scanning…";
@@ -967,14 +1344,13 @@ async function bfPrunePreview(id) {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "preview failed");
     if (button) button.remove();
-    const summary = result.restricted
-      ? `${num(result.stale_files)} crash-debris file(s)`
-      : `${num(result.stale_files)} stale file(s)`;
+    const summary = result.restricted ? `${num(result.stale_files)} crash-debris file(s)` : `${num(result.stale_files)} stale file(s)`;
     if (!result.stale_files) { if (info) info.textContent = "nothing to prune"; return; }
     const megabytes = Math.max(0.1, Math.round(result.stale_bytes / 1024 / 1024 * 10) / 10);
     if (info) info.innerHTML = `${esc(summary)} (~${megabytes} MB). `;
     const confirm = document.createElement("button");
-    confirm.className = "btn btn-ghost";
+    confirm.type = "button";
+    confirm.className = "btn btn-ghost btn-sm";
     confirm.textContent = `Delete ${num(result.stale_files)} file(s)`;
     confirm.onclick = () => bfPruneConfirm(id);
     if (info) info.appendChild(confirm);
@@ -985,9 +1361,7 @@ async function bfPrunePreview(id) {
 async function bfPruneConfirm(id) {
   const info = $("#prune-info");
   try {
-    const response = await bfFetch(`/api/audiobooks/${encodeURIComponent(id)}/prune`, {
-      method: "POST",
-    });
+    const response = await bfFetch(`/api/audiobooks/${encodeURIComponent(id)}/prune`, { method:"POST" });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "prune failed");
     if (info) info.textContent = `removed ${num(result.removed)} file(s)`;
@@ -999,7 +1373,10 @@ async function bfPruneConfirm(id) {
 /* ---------------- Progress ---------------- */
 async function renderProgress(stage) {
   const id = App.selected;
-  if (!id) { stage.innerHTML = `<div class="wrap"><div class="empty">Open a translation from the library to watch its progress.</div></div>`; return; }
+  if (!id) {
+    stage.innerHTML = `<div class="wrap"><div class="empty-card"><h2>No active book selected</h2><p>Choose a translation from your library to inspect live progress, telemetry, and runtime settings.</p><div class="empty-actions"><button type="button" class="btn btn-primary" onclick="bfGo('library')">Open Library</button><button type="button" class="btn btn-ghost" onclick="bfStartNew()">+ New translation</button></div></div></div>`;
+    return;
+  }
   stage.innerHTML = `<div class="wrap"><div class="empty">Loading job…</div></div>`;
   let d, runtime = null;
   try {
@@ -1010,69 +1387,129 @@ async function renderProgress(stage) {
     if (!jobResponse.ok) throw new Error();
     d = await jobResponse.json();
     if (runtimeResponse.ok) runtime = await runtimeResponse.json();
-  }
-  catch (e) { stage.innerHTML = `<div class="wrap"><div class="empty">Could not load this job.</div></div>`; return; }
+  } catch (e) { stage.innerHTML = `<div class="wrap"><div class="empty">Could not load this job.</div></div>`; return; }
+
+  App.selectedJob = Object.assign({ id }, d, d.summary || {});
   App.runtimeSettings = runtime;
   App.runtimeJob = id;
-  const title = titleFromPath(d.input_path);
+  renderNav();
+  renderBookBar();
+
+  const title = d.book_title || (d.input_path ? titleFromPath(d.input_path) : d.id);
+  const st = badgeClass(d.status);
+  const isRunning = st === "running" || st === "translating";
+  const isPaused = st === "paused";
+  const hasUnresolved = Boolean((d.summary && (d.summary.needs_review || d.summary.failed || d.summary.retry_pending)) || st === "needsreview" || st === "failed");
+  const canResume = isPaused || st === "stopped" || st === "failed" || st === "needsreview" || (runtime && runtime.resumable_work);
   const dlLink = d.output_exists && d.download_url && d.status !== "running"
     ? `<a class="btn btn-primary" id="download-epub-btn" href="${esc(d.download_url)}" download="${esc(d.download_filename || "book.epub")}">${d.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
     : "";
-  const exportLine = d.output_path ? `<div class="m" id="prog-output-path">Output: ${esc(d.output_path)}</div>` : "";
+  const exportName = baseFilename(d.output_path);
+  const exportLine = d.output_path ? `<span id="prog-output-path" title="${esc(d.output_path)}">Output: ${esc(exportName || d.output_path)}</span>` : "";
+
   stage.innerHTML = `<div class="wrap">
-    <div class="prog-hero"><div class="prog-cover">${esc(title.charAt(0))}</div>
-      <div class="h"><div class="t">${esc(d.id)}</div>
-        <div class="m">${esc(d.provider)} / ${esc(d.model)} · ${esc(d.source_lang||"auto")} → ${esc(d.target_lang)}</div>${exportLine}</div>
-      <span id="prog-download-slot">${dlLink}</span>
-      <span class="badge ${badgeClass(d.status)}" id="progpill">${esc(d.status)}</span></div>
+    <div class="prog-hero">
+      <div class="prog-cover ${coverTone(title)}">${esc(title.charAt(0).toUpperCase())}</div>
+      <div class="h">
+        <div class="t">${esc(title)}</div>
+        <div class="m">
+          <span>${esc(d.provider)} / ${esc(d.model)}</span>
+          <span>${esc(d.source_lang || "auto")} → ${esc(d.target_lang)}</span>
+          <span title="${esc(d.id)}">ID: ${esc(shorten(d.id, 18))}</span>
+          ${exportLine}
+        </div>
+      </div>
+      <div class="prog-hero-actions">
+        <span id="prog-download-slot">${dlLink}</span>
+        <span class="badge ${st}" id="progpill">${esc(fmtStatus(d.status))}</span>
+      </div>
+    </div>
+
     <div class="prog-card">
-      <div class="prog-top"><div class="prog-pct"><span id="pctv">0</span><small>%</small></div>
-        <div class="prog-eta" id="etav"></div></div>
+      <div class="prog-top">
+        <div class="prog-pct"><span id="pctv">0</span><small>%</small></div>
+        <div class="prog-eta" id="etav"></div>
+      </div>
       <div class="prog-bar" id="progbar"><i id="barfill" style="width:0%"></i></div>
-      <div class="prog-actions"><span class="live"><span class="dot" id="livedot"></span><span id="livetxt">connecting…</span></span>
+      <div class="prog-actions">
+        <span class="live"><span class="dot" id="livedot"></span><span id="livetxt">connecting…</span></span>
         <span class="grow" style="flex:1"></span>
-        <button class="btn btn-ghost" id="pausebtn" onclick="bfJobControl('${esc(d.id)}','pause')">Pause</button>
-        <button class="btn btn-ghost" id="resumebtn" onclick="bfJobControl('${esc(d.id)}','resume')">Resume</button>
-        <button class="btn btn-ghost" id="stopbtn" onclick="bfJobControl('${esc(d.id)}','stop')">Stop</button>
-        <button class="btn btn-ghost" onclick="bfGo('review',{selected:'${esc(d.id)}'})">Open review →</button>
-        <button class="btn btn-ghost" id="retrybtn" onclick="bfRetry('${esc(d.id)}')">Retry failed / needs-review</button></div></div>
+        <button type="button" class="btn btn-ghost btn-sm" id="pausebtn" ${isRunning ? "" : "disabled"} onclick="bfJobControl('${esc(d.id)}','pause')">Pause</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="resumebtn" ${canResume && !isRunning ? "" : "disabled"} onclick="bfJobControl('${esc(d.id)}','resume')">Resume</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="stopbtn" ${(isRunning || isPaused) ? "" : "disabled"} onclick="bfJobControl('${esc(d.id)}','stop')">Stop</button>
+        <button type="button" class="btn ${hasUnresolved ? "btn-primary" : "btn-ghost"} btn-sm" onclick="bfGo('review',{selected:'${esc(d.id)}'})">Open review →</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="retrybtn" ${hasUnresolved ? "" : "disabled"} onclick="bfRetry('${esc(d.id)}')">Retry failed / needs-review</button>
+      </div>
+      <div class="prog-toast" id="toast"></div>
+    </div>
+
     <div class="stat-grid" id="stats"></div>
     <div id="runtime-panel"></div>
-    <p class="sectlabel">Live activity</p>
-    <div class="logbox scr" id="events"><div class="logline">waiting…</div></div>
-    <div style="margin-top:16px"><p class="sectlabel">Issues</p><div class="logbox scr" id="issues"><div class="logline">none</div></div></div>
-    <span class="toast" id="toast" style="font:400 12px var(--sans);color:var(--muted)"></span>
-    </div>`;
+
+    <div class="log-split">
+      <div class="log-card">
+        <div class="log-card-head"><p class="sectlabel">Live activity</p><span class="badge" id="events-count">0</span></div>
+        <div class="logbox scr" id="events"><div class="logline">waiting…</div></div>
+      </div>
+      <div class="log-card">
+        <div class="log-card-head"><p class="sectlabel">Issues</p><span class="badge" id="issues-count">0</span></div>
+        <div class="logbox scr" id="issues"><div class="logline">none</div></div>
+      </div>
+    </div>
+  </div>`;
   drawRuntimeSettings(runtime);
-  updateState(d.state || {});
+  updateState(d.state || {}, d);
   openStream(id);
 }
-function runtimeOption(value, current, label) { return `<option value="${esc(value)}" ${value===current?"selected":""}>${esc(label||value)}</option>`; }
+
+function runtimeOption(value, current, label) { return `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${esc(label || value)}</option>`; }
 function drawRuntimeSettings(view) {
   const panel = $("#runtime-panel"); if (!panel) return;
-  if (!view) { panel.innerHTML = `<div class="prog-card"><div class="runtime-head"><div><div class="title">Runtime settings</div><div class="meta">No resumable run snapshot is available.</div></div></div></div>`; return; }
+  if (!view) {
+    panel.innerHTML = `<div class="prog-card" style="padding:16px 20px"><div class="runtime-head" style="margin-bottom:0"><div><div class="title">Runtime settings</div><div class="meta">No resumable run snapshot is available for this job.</div></div></div></div>`;
+    return;
+  }
   const e = view.effective || {}, ident = view.identity || {}, lease = view.lease || {};
   const disabled = view.editable ? "" : "disabled";
-  const boundaries = (view.next_boundary || []).map(v => v.replace(/_/g," ")).join(", ") || "none pending";
-  const leaseNote = lease.state === "fresh" ? `worker ${lease.pid || "?"} - applied r${view.applied_revision || 0}` : `${lease.state || "missing"} worker - Resume required`;
-  panel.innerHTML = `<div class="prog-card">
-    <div class="runtime-head"><div><div class="title">Runtime settings</div><div class="meta">revision r${view.revision || 0} - ${esc(leaseNote)} - boundary: ${esc(boundaries)}</div></div><span class="runtime-state ${esc(lease.state || "missing")}">${esc(view.application_state || "resume_required")}</span></div>
+  const boundaries = (view.next_boundary || []).map(v => v.replace(/_/g, " ")).join(", ") || "none pending";
+  const stateLabel = !view.editable && !view.resumable_work
+    ? "Read-only"
+    : (view.application_state === "live" ? "Live" : view.application_state === "next_boundary" ? "Next boundary" : "Resume required");
+  const stateClass = !view.editable && !view.resumable_work ? "" : (lease.state === "fresh" ? "live" : "warn");
+  const leaseNote = !view.editable && !view.resumable_work
+    ? `completed snapshot · revision r${view.revision || 0}`
+    : (lease.state === "fresh" ? `worker ${lease.pid || "?"} · applied r${view.applied_revision || 0} · boundary: ${boundaries}` : `${lease.state || "inactive"} worker · changes apply on resume`);
+
+  const formInner = `
     <div class="runtime-grid">
       <label class="runtime-field">Batch output tokens<input class="inp" id="rt-output" type="number" min="1" value="${e.batch_max_output_tokens == null ? "" : esc(e.batch_max_output_tokens)}" placeholder="provider default" ${disabled}></label>
       <label class="runtime-field">Batch max items<input class="inp" id="rt-items" type="number" min="1" value="${esc(e.batch_max_items)}" ${disabled}></label>
       <label class="runtime-field">Batch target tokens<input class="inp" id="rt-target" type="number" min="1" value="${esc(e.batch_target_tokens)}" ${disabled}></label>
       <label class="runtime-field">Concurrency<input class="inp" id="rt-concurrency" type="number" min="1" value="${esc(e.concurrency)}" ${disabled}></label>
       <label class="runtime-field">Provider attempts<input class="inp" id="rt-attempts" type="number" min="1" value="${esc(e.provider_max_attempts)}" ${disabled}></label>
-      <label class="runtime-field">QA<select class="inp" id="rt-qa" ${disabled}>${runtimeOption("off",e.qa,"Off")}${runtimeOption("suspicious",e.qa,"Suspicious")}${runtimeOption("all",e.qa,"All")}</select></label>
-      <label class="runtime-field">Double-check<select class="inp" id="rt-double" ${disabled}>${runtimeOption("Off",e.double_check,"Off")}${runtimeOption("Formatting",e.double_check,"Formatting")}${runtimeOption("Semantic",e.double_check,"Semantic")}${runtimeOption("Full",e.double_check,"Full")}</select></label>
-      <label class="runtime-field"><span>Validation</span><span class="runtime-check"><input id="rt-validate" type="checkbox" ${e.validate_output?"checked":""} ${disabled}> Validate output</span></label>
-      <label class="runtime-field"><span>Adaptive concurrency</span><span class="runtime-check"><input id="rt-adaptive-concurrency" type="checkbox" ${e.adaptive_concurrency?"checked":""} ${disabled}> Enabled</span></label>
-      <label class="runtime-field"><span>Adaptive batch sizing</span><span class="runtime-check"><input id="rt-adaptive-batch" type="checkbox" ${e.adaptive_batch_sizing?"checked":""} ${disabled}> Enabled</span></label>
+      <label class="runtime-field">QA<select class="inp" id="rt-qa" ${disabled}>${runtimeOption("off", e.qa, "Off")}${runtimeOption("suspicious", e.qa, "Suspicious")}${runtimeOption("all", e.qa, "All")}</select></label>
+      <label class="runtime-field">Double-check<select class="inp" id="rt-double" ${disabled}>${runtimeOption("Off", e.double_check, "Off")}${runtimeOption("Formatting", e.double_check, "Formatting")}${runtimeOption("Semantic", e.double_check, "Semantic")}${runtimeOption("Full", e.double_check, "Full")}</select></label>
+      <label class="runtime-field"><span>Validation</span><span class="runtime-check"><input id="rt-validate" type="checkbox" ${e.validate_output ? "checked" : ""} ${disabled}> Validate output</span></label>
+      <label class="runtime-field"><span>Adaptive concurrency</span><span class="runtime-check"><input id="rt-adaptive-concurrency" type="checkbox" ${e.adaptive_concurrency ? "checked" : ""} ${disabled}> Enabled</span></label>
+      <label class="runtime-field"><span>Adaptive batch sizing</span><span class="runtime-check"><input id="rt-adaptive-batch" type="checkbox" ${e.adaptive_batch_sizing ? "checked" : ""} ${disabled}> Enabled</span></label>
     </div>
-    <div class="runtime-identity">Immutable identity: ${esc(ident.provider || "-")} / ${esc(ident.model || "-")} - ${esc(ident.source_language || "auto")} to ${esc(ident.target_language || "-")} - ${esc(ident.profile || "-")} - prompt ${esc(ident.prompt_version || "-")}</div>
-    <div class="runtime-foot"><button class="btn btn-primary" id="runtime-save" onclick="bfSaveRuntimeSettings()" ${disabled}>Save runtime settings</button><span class="runtime-feedback" id="runtime-feedback">${view.editable ? "Changes apply at the named request, batch, or stage boundary." : (view.resumable_work ? "This job is not in an editable state." : "No resumable work remains.")}</span></div>
-  </div>`;
+    <div class="runtime-identity">Immutable identity: ${esc(ident.provider || "-")} / ${esc(ident.model || "-")} · ${esc(ident.source_language || "auto")} → ${esc(ident.target_language || "-")} · ${esc(ident.profile || "-")} · prompt ${esc(ident.prompt_version || "-")}</div>
+    <div class="runtime-foot">
+      <button type="button" class="btn btn-primary btn-sm" id="runtime-save" onclick="bfSaveRuntimeSettings()" ${disabled}>Save runtime settings</button>
+      <span class="runtime-feedback" id="runtime-feedback">${view.editable ? "Changes apply at the next request, batch, or stage boundary." : (view.resumable_work ? "Pause or resume the job to adjust runtime settings." : "Job finished — runtime snapshot is read-only.")}</span>
+    </div>`;
+
+  panel.innerHTML = `<details class="runtime-details" ${view.editable ? "open" : ""}>
+    <summary>
+      <div class="runtime-head" style="margin-bottom:0;flex:1">
+        <div><div class="title">Runtime settings</div><div class="meta">${esc(leaseNote)}</div></div>
+        <span class="runtime-state ${stateClass}">${esc(stateLabel)}</span>
+      </div>
+    </summary>
+    <div class="runtime-details-body">${formInner}</div>
+  </details>`;
 }
+
 function runtimePositiveInt(id, label, optional) {
   const el = $(id), raw = el ? el.value.trim() : "";
   if (optional && raw === "") return null;
@@ -1086,31 +1523,31 @@ async function bfSaveRuntimeSettings() {
   let values;
   try {
     values = {
-      batch_max_output_tokens: runtimePositiveInt("#rt-output","batch output tokens",true),
-      batch_max_items: runtimePositiveInt("#rt-items","batch max items",false),
-      batch_target_tokens: runtimePositiveInt("#rt-target","batch target tokens",false),
-      concurrency: runtimePositiveInt("#rt-concurrency","concurrency",false),
-      provider_max_attempts: runtimePositiveInt("#rt-attempts","provider attempts",false),
+      batch_max_output_tokens: runtimePositiveInt("#rt-output", "batch output tokens", true),
+      batch_max_items: runtimePositiveInt("#rt-items", "batch max items", false),
+      batch_target_tokens: runtimePositiveInt("#rt-target", "batch target tokens", false),
+      concurrency: runtimePositiveInt("#rt-concurrency", "concurrency", false),
+      provider_max_attempts: runtimePositiveInt("#rt-attempts", "provider attempts", false),
       qa: $("#rt-qa").value,
       double_check: $("#rt-double").value,
       validate_output: $("#rt-validate").checked,
       adaptive_concurrency: $("#rt-adaptive-concurrency").checked,
       adaptive_batch_sizing: $("#rt-adaptive-batch").checked,
     };
-  } catch (e) { if (feedback) { feedback.textContent=e.message; feedback.classList.add("bad"); } return; }
+  } catch (e) { if (feedback) { feedback.textContent = e.message; feedback.classList.add("bad"); } return; }
   const payload = {}, previous = view.effective || {};
   Object.keys(values).forEach(key => { if (values[key] !== previous[key] && !(key === "batch_max_output_tokens" && values[key] === null)) payload[key] = values[key]; });
-  if (!Object.keys(payload).length) { if (feedback) { feedback.textContent="No runtime settings changed."; feedback.classList.remove("bad"); } return; }
+  if (!Object.keys(payload).length) { if (feedback) { feedback.textContent = "No runtime settings changed."; feedback.classList.remove("bad"); } return; }
   if (button) button.disabled = true;
-  if (feedback) { feedback.textContent="Saving..."; feedback.classList.remove("bad"); }
+  if (feedback) { feedback.textContent = "Saving…"; feedback.classList.remove("bad"); }
   try {
-    const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/reconfigure`, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/reconfigure`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload) });
     const body = await r.json(); if (!r.ok) throw new Error(body.error || "runtime update failed");
     App.runtimeSettings = body; drawRuntimeSettings(body);
-    const next = (body.next_boundary || []).map(v => v.replace(/_/g," ")).join(", ");
-    const out = $("#runtime-feedback"); if (out) out.textContent = `Saved revision r${body.revision} - ${body.live ? (next || "live") : "Resume required"}`;
-  } catch (e) { if (feedback) { feedback.textContent=e.message || "runtime update failed"; feedback.classList.add("bad"); } }
-  finally { const current=$("#runtime-save"); if (current) current.disabled=false; }
+    const next = (body.next_boundary || []).map(v => v.replace(/_/g, " ")).join(", ");
+    const out = $("#runtime-feedback"); if (out) out.textContent = `Saved revision r${body.revision} — ${body.live ? (next || "live") : "Resume required"}`;
+  } catch (e) { if (feedback) { feedback.textContent = e.message || "runtime update failed"; feedback.classList.add("bad"); } }
+  finally { const current = $("#runtime-save"); if (current) current.disabled = false; }
 }
 async function refreshRuntimeSettings() {
   const id = App.selected;
@@ -1118,36 +1555,67 @@ async function refreshRuntimeSettings() {
   App.runtimeRefreshPending = true;
   try {
     const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/reconfigure`);
-    if (r.ok && App.screen === "progress" && App.selected === id) { App.runtimeSettings = await r.json(); App.runtimeJob=id; drawRuntimeSettings(App.runtimeSettings); }
-  } catch (_) {}
-  finally { App.runtimeRefreshPending=false; }
+    if (r.ok && App.screen === "progress" && App.selected === id) { App.runtimeSettings = await r.json(); App.runtimeJob = id; drawRuntimeSettings(App.runtimeSettings); }
+  } catch (_) {} finally { App.runtimeRefreshPending = false; }
 }
 function setLive(on, txt) { const dt = $("#livedot"), tx = $("#livetxt"); if (dt) dt.classList.toggle("on", on); if (tx) tx.textContent = txt; }
-function updateState(s) {
-  const total = s.total_segments || 0, done = s.done_segments || 0, p = pct(done, total);
-  const liveStatus = s.paused ? "paused" : (s.finished ? "done" : null);
-  if (liveStatus) setProgressStatus(liveStatus);
+
+function updateState(s, detailHint) {
+  const meta = detailHint || App.selectedJob || {};
+  const summary = (meta && meta.summary && s.finished) ? meta.summary : null;
+  const total = summary ? summary.total_segments : (s.total_segments || 0);
+  const done = summary ? summary.done : (s.done_segments || 0);
+  const succeeded = summary ? summary.succeeded : (s.succeeded || 0);
+  const cached = summary ? summary.cached : (s.cached || 0);
+  const needsReview = summary ? summary.needs_review : (s.needs_review || 0);
+  const failed = summary ? summary.failed : (s.failed || 0);
+  const p = pct(done, total);
+
+  if (s.paused) setProgressStatus("paused");
+  else if (s.finished) {
+    const resolvedStatus = (meta && meta.status && meta.status !== "running")
+      ? meta.status
+      : (failed > 0 ? "failed" : needsReview > 0 ? "needs_review" : "done");
+    setProgressStatus(resolvedStatus);
+  }
+
   const fill = $("#barfill"); if (fill) fill.style.width = p + "%";
   const pv = $("#pctv"); if (pv) pv.textContent = p;
-  const bar = $("#progbar"); if (bar) bar.classList.toggle("done", !!s.finished);
-  const etav = $("#etav"); if (etav) etav.innerHTML = `${done} / ${total} segments<br>${s.finished ? "Finished" : "about " + fmtDur(etaSecs(s)) + " remaining"}`;
+  const bar = $("#progbar");
+  if (bar) {
+    const isBad = !!s.finished && failed > 0;
+    const isWarn = !!s.finished && !isBad && (needsReview > 0 || badgeClass(meta.status) === "needsreview");
+    const isGood = !!s.finished && !isBad && !isWarn;
+    bar.classList.toggle("done", isGood);
+    bar.classList.toggle("warn", isWarn);
+    bar.classList.toggle("bad", isBad);
+  }
+  const etav = $("#etav");
+  if (etav) {
+    const finishText = failed > 0 ? `${failed} failed` : needsReview > 0 ? `Finished · ${needsReview} needs review` : "Finished";
+    etav.innerHTML = `${done} / ${total} segments<br>${s.finished ? esc(finishText) : "about " + fmtDur(etaSecs(s)) + " remaining"}`;
+  }
   const stats = [
-    ["done", num(done), ""], ["succeeded", num(s.succeeded || 0), "good"], ["cached", num(s.cached || 0), ""],
-    ["needs review", num(s.needs_review || 0), s.needs_review ? "warn" : ""],
-    ["failed", num(s.failed || 0), s.failed ? "bad" : ""],
+    ["done", num(done), ""], ["succeeded", num(succeeded), "good"], ["cached", num(cached), ""],
+    ["needs review", num(needsReview), needsReview ? "warn" : ""],
+    ["failed", num(failed), failed ? "bad" : ""],
     ["active", `${s.active_requests || 0}/${s.target_concurrency || 0}`, ""],
     ["seg/min", segPerMin(s).toFixed(1), ""], ["elapsed", fmtDur(elapsedSecs(s)), ""],
     ["tokens in", num(s.input_tokens), ""], ["tokens out", num(s.output_tokens), ""],
   ];
-  const box = $("#stats"); if (box) box.innerHTML = stats.map(([k,v,c]) => `<div class="stat"><div class="k">${esc(k)}</div><div class="v ${c}">${esc(v)}</div></div>`).join("");
+  const box = $("#stats"); if (box) box.innerHTML = stats.map(([k, v, c]) => `<div class="stat"><div class="k">${esc(k)}</div><div class="v ${c}">${esc(v)}</div></div>`).join("");
+  const issues = s.recent_issues || [];
   const ibox = $("#issues");
-  if (ibox) { const issues = s.recent_issues || [];
-    ibox.innerHTML = issues.length ? issues.slice().reverse().map(i => `<div class="logline ${i.level==="Error"?"bad":"warn"}">${i.level==="Error"?"✗":"⚠"} ${esc(i.kind)}: ${esc(shorten(i.message,120))}</div>`).join("") : `<div class="logline">none</div>`;
+  if (ibox) {
+    ibox.innerHTML = issues.length ? issues.slice().reverse().map(i => `<div class="logline ${i.level === "Error" ? "bad" : "warn"}">${i.level === "Error" ? "✗" : "⚠"} ${esc(i.kind)}: ${esc(shorten(i.message, 140))}</div>`).join("") : `<div class="logline">No issues recorded.</div>`;
   }
+  const icnt = $("#issues-count"); if (icnt) icnt.textContent = String(issues.length);
+  const evs = s.recent_events || [];
   const ebox = $("#events");
-  if (ebox) { const evs = s.recent_events || [];
+  if (ebox) {
     ebox.innerHTML = evs.length ? evs.slice().reverse().map(fmtEvent).join("") : `<div class="logline">waiting…</div>`;
   }
+  const ecnt = $("#events-count"); if (ecnt) ecnt.textContent = String(evs.length);
   const runtimeRevision = Number(s.runtime_config_revision || 0);
   if (runtimeRevision && (!App.runtimeSettings || runtimeRevision > Number(App.runtimeSettings.applied_revision || 0))) refreshRuntimeSettings();
   if (s.runtime_config_rejection) {
@@ -1155,36 +1623,38 @@ function updateState(s) {
     if (feedback) { feedback.textContent = `Rejected: ${s.runtime_config_rejection}`; feedback.classList.add("bad"); }
   }
 }
+
 function fmtEvent(ev) {
-  const key = Object.keys(ev)[0]; const v = ev[key] || {}; let cls = "", body = key;
+  const key = Object.keys(ev)[0]; const v = ev[key] || {}; let cls = "", body = key.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
   switch (key) {
-    case "SegmentFinished": body = `segment ${shorten(v.segment_id,18)} → ${v.status}`; if (v.status==="failed") cls="bad"; else if (v.status==="needs_review") cls="warn"; break;
-    case "SegmentStarted": body = `segment ${shorten(v.segment_id,18)} started`; break;
-    case "RequestStarted": { const audit = [v.runtime_config_revision == null ? null : `r${v.runtime_config_revision}`, v.provider_max_attempts == null ? null : `${v.provider_max_attempts} attempts`].filter(Boolean).join(" - "); body = `request started (${v.active_requests}/${v.target_concurrency})${audit ? " - " + audit : ""}`; break; }
-    case "RequestFinished": body = `request ${v.status} · ${v.latency_ms}ms`; if (v.status!=="ok"&&v.status!=="succeeded") cls="warn"; break;
-    case "StageStarted": body = `stage: ${v.stage}`; break;
-    case "StageFinished": body = `stage complete: ${v.stage}`; break;
+    case "SegmentFinished": body = `segment ${shorten(v.segment_id, 18)} → ${v.status}`; if (v.status === "failed") cls = "bad"; else if (v.status === "needs_review") cls = "warn"; else cls = "good"; break;
+    case "SegmentStarted": body = `segment ${shorten(v.segment_id, 18)} started`; break;
+    case "RequestStarted": { const audit = [v.runtime_config_revision == null ? null : `r${v.runtime_config_revision}`, v.provider_max_attempts == null ? null : `${v.provider_max_attempts} attempts`].filter(Boolean).join(" · "); body = `request started (${v.active_requests}/${v.target_concurrency})${audit ? " · " + audit : ""}`; break; }
+    case "RequestFinished": body = `request ${v.status} · ${v.latency_ms}ms`; if (v.status !== "ok" && v.status !== "succeeded") cls = "warn"; break;
+    case "StageStarted": body = `stage started: ${v.stage}`; break;
+    case "StageFinished": body = `stage complete: ${v.stage}`; cls = "good"; break;
     case "SegmentationFinished": body = `segmented into ${v.segment_count} segments`; break;
     case "CacheScanFinished": body = `cache scan: ${v.hits} hits / ${v.misses} misses`; break;
     case "ProgressRestored": body = `restored progress: ${v.succeeded} ok, ${v.cached} cached, ${v.needs_review} review, ${v.failed} failed`; break;
-    case "JobPaused": body = `paused`; cls="warn"; break;
-    case "JobResumed": body = `resumed`; cls="good"; break;
-    case "CheckpointFlushed": body = `checkpoint flushed (${v.flushed_count})`; break;
+    case "JobPaused": body = `job paused`; cls = "warn"; break;
+    case "JobResumed": body = `job resumed`; cls = "good"; break;
+    case "CheckpointQueued": body = `checkpoint queued${v.segment_id ? " (" + shorten(v.segment_id, 18) + ")" : ""}`; break;
+    case "CheckpointFlushed": body = `checkpoint flushed (${v.flushed_count ?? 1})`; break;
+    case "ArtifactWritten": body = `artifact written${v.kind ? ": " + v.kind : ""}`; cls = "good"; break;
+    case "BatchRepairStarted": body = `repair pass started${v.segment_id ? " (" + shorten(v.segment_id, 18) + ")" : ""}`; break;
+    case "BatchRepairFinished": body = `repair pass complete${v.segment_id ? " (" + shorten(v.segment_id, 18) + ")" : ""}`; break;
     case "ConcurrencyChanged": body = `concurrency ${v.previous} → ${v.current} (${v.reason})`; break;
-    case "RuntimeConfigChanged": body = `runtime r${v.revision}: ${(v.changed_fields || []).join(", ") || "updated"} -> ${(v.application || []).join(", ") || "next boundary"}`; cls="good"; break;
-    case "RuntimeConfigRejected": body = `runtime config rejected${v.revision == null ? "" : " r" + v.revision}: ${shorten(v.message || "invalid settings",90)}`; cls="bad"; break;
-    case "Warning": body = `⚠ ${v.kind}: ${shorten(v.message,90)}`; cls="warn"; break;
-    case "Error": body = `✗ ${v.kind}: ${shorten(v.message,90)}`; cls="bad"; break;
-    case "TranslationFinished": body = `finished: ${v.succeeded} ok, ${v.cached} cached, ${v.needs_review} review, ${v.failed} failed`; cls="good"; break;
+    case "RuntimeConfigChanged": body = `runtime r${v.revision}: ${(v.changed_fields || []).join(", ") || "updated"} -> ${(v.application || []).join(", ") || "next boundary"}`; cls = "good"; break;
+    case "RuntimeConfigRejected": body = `runtime config rejected${v.revision == null ? "" : " r" + v.revision}: ${shorten(v.message || "invalid settings", 90)}`; cls = "bad"; break;
+    case "Warning": body = `⚠ ${v.kind}: ${shorten(v.message, 110)}`; cls = "warn"; break;
+    case "Error": body = `✗ ${v.kind}: ${shorten(v.message, 110)}`; cls = "bad"; break;
+    case "TranslationFinished": body = `finished: ${v.succeeded} ok, ${v.cached} cached, ${v.needs_review} review, ${v.failed} failed`; cls = (v.failed || v.needs_review) ? "warn" : "good"; break;
   }
   return `<div class="logline ${cls}">${esc(body)}</div>`;
 }
+
 function openStream(id) {
   closeStream();
-  // Auth is cookie-based (HttpOnly, SameSite=Strict) and EventSource cannot
-  // carry extra headers anyway — so consume the SSE stream with fetch
-  // and parse the same wire format (event:/data: frames, blank-line
-  // separated, `:`-prefixed keepalive comments ignored).
   const controller = new AbortController();
   App.es = controller;
   const streamState = { id };
@@ -1193,9 +1663,7 @@ function openStream(id) {
 }
 async function consumeEventStream(state, controller) {
   try {
-    const response = await bfFetch("/api/jobs/" + encodeURIComponent(state.id) + "/events", {
-      signal: controller.signal,
-    });
+    const response = await bfFetch("/api/jobs/" + encodeURIComponent(state.id) + "/events", { signal: controller.signal });
     if (response.status === 401) { bfSignedOut(); setLive(false, "signed out"); return; }
     if (!response.ok || !response.body) throw new Error("stream unavailable");
     const reader = response.body.getReader();
@@ -1212,7 +1680,6 @@ async function consumeEventStream(state, controller) {
         handleSseFrame(state, frame);
       }
     }
-    // Stream ended server-side (crash/restart): retry like EventSource did.
     scheduleEventStreamRetry(state);
   } catch (e) {
     if (!controller.signal.aborted) scheduleEventStreamRetry(state);
@@ -1254,11 +1721,23 @@ async function refreshProgressHero(id, attempt) {
     const r = await bfFetch("/api/jobs/" + encodeURIComponent(id));
     if (!r.ok || App.screen !== "progress" || App.selected !== id) return;
     const d = await r.json();
+    App.selectedJob = Object.assign({ id }, d, d.summary || {});
+    renderBookBar();
     if (d.status) setProgressStatus(d.status);
+    if (d.state) updateState(d.state, d);
     const slot = $("#prog-download-slot");
     if (slot && d.output_exists && d.download_url && d.status !== "running") {
       slot.innerHTML = `<a class="btn btn-primary" id="download-epub-btn" href="${esc(d.download_url)}" download="${esc(d.download_filename || "book.epub")}">${d.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`;
     }
+    const st = badgeClass(d.status);
+    const isRunning = st === "running" || st === "translating";
+    const isPaused = st === "paused";
+    const hasUnresolved = Boolean((d.summary && (d.summary.needs_review || d.summary.failed || d.summary.retry_pending)) || st === "needsreview" || st === "failed");
+    const pauseBtn = $("#pausebtn"), resumeBtn = $("#resumebtn"), stopBtn = $("#stopbtn"), retryBtn = $("#retrybtn");
+    if (pauseBtn) pauseBtn.disabled = !isRunning;
+    if (stopBtn) stopBtn.disabled = !(isRunning || isPaused);
+    if (resumeBtn) resumeBtn.disabled = isRunning || !(isPaused || st === "stopped" || st === "failed" || st === "needsreview");
+    if (retryBtn) retryBtn.disabled = !hasUnresolved;
     if ((d.status === "running" || !d.output_exists) && attempt < 20) {
       setTimeout(() => refreshProgressHero(id, attempt + 1), 300);
     }
@@ -1284,7 +1763,7 @@ async function bfRetry(id) {
       const unresolved = j.unresolved != null ? Number(j.unresolved) : queued;
       if (toast) {
         if (retried > 0 || queued > 0) {
-          toast.innerHTML = `Queued ${retried} segment${retried === 1 ? "" : "s"} for retry (${unresolved} unresolved · ${queued} queued). <button class="btn btn-primary" id="retry-resume-now" type="button" style="margin-left:8px" onclick="bfJobControl('${esc(id)}','resume')">Resume now</button>`;
+          toast.innerHTML = `Queued ${retried} segment${retried === 1 ? "" : "s"} for retry (${unresolved} unresolved · ${queued} queued). <button class="btn btn-primary btn-sm" id="retry-resume-now" type="button" onclick="bfJobControl('${esc(id)}','resume')">Resume now</button>`;
         } else {
           toast.textContent = unresolved > 0
             ? `No new segments queued (${unresolved} unresolved).`
@@ -1298,14 +1777,14 @@ async function bfRetry(id) {
 function setProgressStatus(status) {
   const pill = $("#progpill");
   if (!pill) return;
-  pill.textContent = status;
+  pill.textContent = fmtStatus(status);
   pill.className = "badge " + badgeClass(status);
 }
 function showResumeKeyEntry(id, details, toast) {
   if (!toast) return;
   const provider = details.provider || "this provider";
   const env = details.api_key_env ? ` (${details.api_key_env})` : "";
-  toast.innerHTML = `API key for ${esc(provider)}${esc(env)} is unavailable. <input class="inp" id="resume-key" type="password" autocomplete="off" placeholder="Paste API key" style="display:inline-block;width:min(280px,55vw);margin-left:8px"><button class="btn btn-primary" id="resume-key-submit" type="button" style="margin-left:6px">Supply key &amp; resume</button>`;
+  toast.innerHTML = `API key for ${esc(provider)}${esc(env)} is unavailable. <input class="inp" id="resume-key" type="password" autocomplete="off" placeholder="Paste API key" style="display:inline-block;width:min(280px,55vw)"><button class="btn btn-primary btn-sm" id="resume-key-submit" type="button">Supply key &amp; resume</button>`;
   const input = $("#resume-key"), submit = $("#resume-key-submit");
   if (submit) submit.onclick = () => bfResumeWithKey(id);
   if (input) input.focus();
@@ -1319,7 +1798,7 @@ function bfResumeWithKey(id) {
 }
 async function bfJobControl(id, command, apiKey) {
   const toast = $("#toast");
-  const buttons = ["#pausebtn","#resumebtn","#stopbtn"].map(id => $(id)).filter(Boolean);
+  const buttons = ["#pausebtn","#resumebtn","#stopbtn"].map(sel => $(sel)).filter(Boolean);
   buttons.forEach(b => b.disabled = true);
   if (toast) toast.textContent = command + " requested…";
   try {
@@ -1354,10 +1833,10 @@ async function bfJobControl(id, command, apiKey) {
   buttons.forEach(b => b.disabled = false);
 }
 
-/* ---------------- Review / Validation / Glossary (wired in later milestones) ---------------- */
+/* ---------------- Review Studio ---------------- */
 function placeholder(stage, title, note) {
-  stage.innerHTML = `<div class="wrap"><div class="pagehead"><div><h1>${title}</h1><p>${note}</p></div></div>
-    <div class="empty">${App.selected ? "Loading…" : "Open a job from the library first."}</div></div>`;
+  stage.innerHTML = `<div class="wrap"><div class="pagehead"><div><h1>${esc(title)}</h1><p>${esc(note)}</p></div></div>
+    <div class="empty-card"><h2>${App.selected ? "Loading…" : "Select a book first"}</h2><p>${App.selected ? "Fetching book details…" : "Open any translation from your Library to inspect segments, edit translations, or run validation."}</p>${App.selected ? "" : `<div class="empty-actions"><button type="button" class="btn btn-primary" onclick="bfGo('library')">Open Library</button></div>`}</div></div>`;
 }
 function reviewDraftsFor(jobId) {
   App.reviewDrafts = App.reviewDrafts || {};
@@ -1366,9 +1845,7 @@ function reviewDraftsFor(jobId) {
 }
 function reviewBlockValue(R, seg, block) {
   const segDraft = R && R.drafts && seg && R.drafts[seg.segment_id];
-  if (segDraft && Object.prototype.hasOwnProperty.call(segDraft, block.block_id)) {
-    return segDraft[block.block_id];
-  }
+  if (segDraft && Object.prototype.hasOwnProperty.call(segDraft, block.block_id)) return segDraft[block.block_id];
   return block.target_text || "";
 }
 function syncSegmentDraftState(R, seg) {
@@ -1408,16 +1885,12 @@ function dirtyReviewDraftCount() {
   if (!R || !R.drafts) return 0;
   return Object.keys(R.drafts).filter(segId => R.drafts[segId] && Object.keys(R.drafts[segId]).length > 0).length;
 }
-function extractFormatMarkers(text) {
-  return String(text || "").match(/<\/?[mer]\d+\s*\/?>/g) || [];
-}
+function extractFormatMarkers(text) { return String(text || "").match(/<\/?[mer]\d+\s*\/?>/g) || []; }
 function missingFormatMarkers(sourceText, draftText) {
   const required = extractFormatMarkers(sourceText);
   if (!required.length) return [];
   const presentCounts = {};
-  for (const tok of extractFormatMarkers(draftText)) {
-    presentCounts[tok] = (presentCounts[tok] || 0) + 1;
-  }
+  for (const tok of extractFormatMarkers(draftText)) presentCounts[tok] = (presentCounts[tok] || 0) + 1;
   const missing = [];
   for (const tok of required) {
     if (presentCounts[tok] > 0) presentCounts[tok]--;
@@ -1433,7 +1906,7 @@ function renderMarkerGuardHtml(segmentId, block, currentValue) {
     return `<div class="rev-markers missing" id="rev-markers-${esc(block.block_id)}" role="alert">
       <span>Missing formatting markers:</span>
       ${missing.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}
-      <button type="button" class="btn btn-ghost" style="padding:2px 8px;font-size:11px;margin-left:auto" onclick="bfReviewRestoreMarkers('${esc(segmentId)}','${esc(block.block_id)}')">Restore missing</button>
+      <button type="button" class="btn btn-ghost btn-sm" style="margin-left:auto" onclick="bfReviewRestoreMarkers('${esc(segmentId)}','${esc(block.block_id)}')">Restore missing</button>
     </div>`;
   }
   return `<div class="rev-markers" id="rev-markers-${esc(block.block_id)}">
@@ -1464,7 +1937,7 @@ function bfReviewDraftInput(segmentId, blockId, value) {
   const badge = $("#rev-draft-badge");
   if (badge) {
     const hasDraft = seg ? segmentHasDraft(R, seg) : true;
-    badge.textContent = hasDraft ? " · unsaved draft" : "";
+    badge.textContent = hasDraft ? "unsaved draft" : "";
   }
   if (seg) {
     const block = (seg.blocks || []).find(b => b.block_id === blockId);
@@ -1474,7 +1947,7 @@ function bfReviewDraftInput(segmentId, blockId, value) {
       guard.className = missing.length ? "rev-markers missing" : "rev-markers";
       const required = extractFormatMarkers(block.source_text || "");
       guard.innerHTML = missing.length
-        ? `<span>Missing formatting markers:</span>${missing.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}<button type="button" class="btn btn-ghost" style="padding:2px 8px;font-size:11px;margin-left:auto" onclick="bfReviewRestoreMarkers('${esc(segmentId)}','${esc(blockId)}')">Restore missing</button>`
+        ? `<span>Missing formatting markers:</span>${missing.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}<button type="button" class="btn btn-ghost btn-sm" style="margin-left:auto" onclick="bfReviewRestoreMarkers('${esc(segmentId)}','${esc(block.block_id)}')">Restore missing</button>`
         : `<span>Protected formatting markers intact:</span>${required.map(tok => `<code class="rev-marker-chip">${esc(tok)}</code>`).join("")}`;
     }
   }
@@ -1489,9 +1962,13 @@ function segTag(seg, flagged, hasDraft) {
   if ((seg.soft_warnings || []).length) return { label:"check", cls:"warn" };
   return { label:"ok", cls:"" };
 }
+function segNeedsCheck(seg) {
+  return Boolean((seg.soft_warnings || []).length || (seg.status !== "succeeded" && seg.status !== "skipped_cached"));
+}
+
 async function renderReview(stage) {
   const id = App.selected;
-  if (!id) { placeholder(stage, "Review", "Side-by-side source and translation."); return; }
+  if (!id) { placeholder(stage, "Review studio", "Side-by-side source and translation editor."); return; }
   stage.innerHTML = `<div class="review"><div class="rev-empty">Loading review…</div></div>`;
   let doc, jobMeta = null;
   try {
@@ -1503,11 +1980,19 @@ async function renderReview(stage) {
     if (!r.ok) { stage.innerHTML = `<div class="wrap"><div class="empty">${esc(doc.error || "Review is not available for this job.")}</div></div>`; return; }
     if (jr && jr.ok) jobMeta = await jr.json();
   } catch (e) { stage.innerHTML = `<div class="wrap"><div class="empty">Could not load review.</div></div>`; return; }
-  App.review = { jobId: id, doc, jobMeta, idx: 0, filter: "all", hintOpen: false, hintText: "", notice: "", canResume: false, resumeKeyPrompt: null, drafts: reviewDraftsFor(id) };
-  drawReview();
-  if (jobMeta && jobMeta.status === "running") {
-    refreshReviewWhileRunning(id, 0);
-  }
+
+  const segs = doc.segments || [];
+  const savedIdx = App.reviewPositions[id] != null ? Math.min(Math.max(0, App.reviewPositions[id]), Math.max(0, segs.length - 1)) : 0;
+  App.review = {
+    jobId: id, doc, jobMeta, idx: savedIdx, filter: "all", search: "",
+    hintOpen: false, hintText: "", notice: "", canResume: false, resumeKeyPrompt: null,
+    drafts: reviewDraftsFor(id),
+  };
+  App.selectedJob = Object.assign({ id, book_title: doc.source_book_title }, jobMeta || {}, (jobMeta && jobMeta.summary) || {});
+  renderNav();
+  renderBookBar();
+  drawReview(true);
+  if (jobMeta && jobMeta.status === "running") refreshReviewWhileRunning(id, 0);
 }
 async function refreshReviewWhileRunning(id, attempt) {
   if (attempt >= 25 || App.screen !== "review" || App.selected !== id) return;
@@ -1521,26 +2006,39 @@ async function refreshReviewWhileRunning(id, attempt) {
       if (App.screen !== "review" || App.selected !== id || !App.review || App.review.jobId !== id) return;
       if (r.ok) App.review.doc = await r.json();
       if (jr && jr.ok) App.review.jobMeta = await jr.json();
-      drawReview();
-      if (App.review.jobMeta && App.review.jobMeta.status === "running") {
-        refreshReviewWhileRunning(id, attempt + 1);
-      }
+      drawReview(false);
+      if (App.review.jobMeta && App.review.jobMeta.status === "running") refreshReviewWhileRunning(id, attempt + 1);
     } catch (_) {}
   }, 300);
 }
-function bfReviewPick(i) { captureActiveReviewDraft(); App.review.idx = i; App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; App.review.canResume=false; drawReview(); }
-function bfReviewNav(d) { captureActiveReviewDraft(); const n = (App.review.doc.segments || []).length; App.review.idx = Math.max(0, Math.min(n - 1, App.review.idx + d)); App.review.hintOpen=false; App.review.hintText=""; App.review.notice=""; App.review.canResume=false; drawReview(); }
-function bfReviewFilter(f) { captureActiveReviewDraft(); App.review.filter = f; drawReview(); }
+function bfReviewPick(i) {
+  captureActiveReviewDraft();
+  App.review.idx = i;
+  App.reviewPositions[App.review.jobId] = i;
+  App.review.hintOpen = false; App.review.hintText = ""; App.review.notice = ""; App.review.canResume = false;
+  drawReview(false);
+}
+function bfReviewNav(d) {
+  captureActiveReviewDraft();
+  const n = (App.review.doc.segments || []).length;
+  App.review.idx = Math.max(0, Math.min(n - 1, App.review.idx + d));
+  App.reviewPositions[App.review.jobId] = App.review.idx;
+  App.review.hintOpen = false; App.review.hintText = ""; App.review.notice = ""; App.review.canResume = false;
+  drawReview(false, true);
+}
+function bfReviewFilter(f) { captureActiveReviewDraft(); App.review.filter = f; drawReview(false); }
+function bfReviewSearch(q) { captureActiveReviewDraft(); App.review.search = String(q || ""); drawReview(false); }
+
 async function bfReviewFlag() {
   captureActiveReviewDraft();
   const R = App.review, seg = R.doc.segments[R.idx]; if (!seg) return;
   const next = !seg.flagged;
   try {
     const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/segments/${encodeURIComponent(seg.segment_id)}/flag`, {
-      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({flagged:next})
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ flagged: next })
     });
     const body = await r.json(); if (!r.ok) throw new Error(body.error || "flag update failed");
-    seg.flagged = next; drawReview();
+    seg.flagged = next; drawReview(false);
   } catch (e) { window.alert(e.message || "flag update failed"); }
 }
 async function bfReviewSave() {
@@ -1565,7 +2063,7 @@ async function bfReviewSave() {
   if (button) button.disabled = true; if (status) status.textContent = "saving and rebuilding…";
   try {
     const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/segments/${encodeURIComponent(seg.segment_id)}/translation`, {
-      method: "POST", headers: { "Content-Type":"application/json" }, body: JSON.stringify({ blocks })
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ blocks })
     });
     const body = await r.json();
     if (!r.ok) throw new Error(body.error || "correction failed");
@@ -1587,7 +2085,9 @@ async function bfReviewSave() {
     if (status) status.textContent = R.notice;
     const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(App.selected) + "/review");
     if (refreshed.ok) R.doc = await refreshed.json();
-    drawReview();
+    App.selectedJob = Object.assign({ id: App.selected, book_title: R.doc && R.doc.source_book_title }, R.jobMeta || {});
+    renderBookBar();
+    drawReview(false);
   } catch (e) { if (status) status.textContent = e.message || "correction failed"; }
   finally { if (button) button.disabled = false; }
 }
@@ -1607,7 +2107,7 @@ function bfReviewRetryCancel() {
 async function bfReviewStopForRetry() {
   const status = $("#rev-save-status"); if (status) status.textContent = "requesting stop…";
   try {
-    const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/stop`, {method:"POST"});
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/stop`, { method:"POST" });
     const body = await r.json(); if (!r.ok) throw new Error(body.error || "stop failed");
     if (status) status.textContent = "Stop requested. Wait for the worker to stop, then queue the retry.";
   } catch (e) { if (status) status.textContent = e.message || "stop failed"; }
@@ -1620,7 +2120,7 @@ async function bfReviewRetrySubmit() {
   const status = $("#rev-save-status"); if (status) status.textContent = "queuing segment retry…";
   try {
     const r = await bfFetch(`/api/jobs/${encodeURIComponent(App.selected)}/segments/${encodeURIComponent(seg.segment_id)}/retry`, {
-      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({guidance})
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ guidance })
     });
     const body = await r.json(); if (!r.ok) throw new Error(body.error || "retry request failed");
     seg.status = "retry_pending";
@@ -1629,7 +2129,7 @@ async function bfReviewRetrySubmit() {
     const unresolved = body.unresolved != null ? Number(body.unresolved) : segs.filter(s => s.status === "failed" || s.status === "needs_review" || s.status === "retry_pending").length;
     R.hintOpen = false; R.hintText = ""; R.canResume = true; R.resumeKeyPrompt = null;
     R.notice = `Retry queued (${unresolved} unresolved · ${queued} queued).`;
-    drawReview();
+    drawReview(false);
   } catch (e) { if (status) status.textContent = e.message || "retry request failed"; }
 }
 async function bfReviewRetryAll() {
@@ -1637,7 +2137,7 @@ async function bfReviewRetryAll() {
   const R = App.review, id = App.selected; if (!R || !id) return;
   const status = $("#rev-save-status"); if (status) status.textContent = "queuing unresolved segments…";
   try {
-    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/retry`, { method:"POST" });
     const body = await r.json(); if (!r.ok) throw new Error(body.error || "retry failed");
     const retried = Number(body.retried || 0);
     const queued = body.retry_pending != null ? Number(body.retry_pending) : retried;
@@ -1649,7 +2149,7 @@ async function bfReviewRetryAll() {
     R.notice = retried > 0 || queued > 0
       ? `Queued ${retried} segment${retried === 1 ? "" : "s"} for retry (${unresolved} unresolved · ${queued} queued).`
       : (unresolved > 0 ? `No new segments queued (${unresolved} unresolved).` : "No failed or needs-review segments to retry.");
-    drawReview();
+    drawReview(false);
   } catch (e) { if (status) status.textContent = e.message || "retry failed"; }
 }
 async function bfReviewResumeNow(apiKey) {
@@ -1658,25 +2158,22 @@ async function bfReviewResumeNow(apiKey) {
   const status = $("#rev-save-status"); if (status) status.textContent = "resuming job…";
   try {
     const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/resume`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(apiKey ? { api_key: apiKey } : {}),
+      method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(apiKey ? { api_key: apiKey } : {})
     });
     const j = await r.json();
     if (r.ok) {
       if (App.validation) delete App.validation[id];
       if (R.jobMeta) R.jobMeta.status = "running";
-      R.resumeKeyPrompt = null;
-      R.canResume = false;
+      R.resumeKeyPrompt = null; R.canResume = false;
       if (j.mode === "signaled") R.notice = "Resume signaled to the live worker.";
       else if (j.mode === "spawned") R.notice = `Resume worker started${j.pid ? " (PID " + j.pid + ")" : ""}.`;
       else if (j.mode === "launching") R.notice = "A resume worker is already starting.";
       else R.notice = "Resume requested.";
-      drawReview();
+      drawReview(false);
     } else if (j.requires_api_key) {
       R.resumeKeyPrompt = j;
       R.notice = `API key required for ${j.provider || "provider"}${j.api_key_env ? " (" + j.api_key_env + ")" : ""}.`;
-      drawReview();
+      drawReview(false);
     } else {
       if (status) status.textContent = j.error || "resume failed";
     }
@@ -1689,29 +2186,15 @@ function bfReviewResumeWithKey() {
   if (input) input.value = "";
   bfReviewResumeNow(apiKey);
 }
-function drawReview() {
-  const R = App.review, doc = R.doc, segs = doc.segments || [];
+
+function buildReviewMetaAndFiltersHtml(R) {
+  const doc = R.doc, segs = doc.segments || [];
   const flaggedCount = segs.filter(seg => seg.flagged).length;
+  const checkCount = segs.filter(segNeedsCheck).length;
   const failedCount = segs.filter(seg => seg.status === "failed").length;
   const reviewCount = segs.filter(seg => seg.status === "needs_review").length;
   const retryQueuedCount = segs.filter(seg => seg.status === "retry_pending").length;
   const unresolvedCount = failedCount + reviewCount + retryQueuedCount;
-  const visible = segs.map((s, i) => ({ s, i })).filter(({ s }) => {
-    if (R.filter === "flagged") return !!s.flagged;
-    if (R.filter === "warnings") return (s.soft_warnings || []).length || (s.status !== "succeeded" && s.status !== "skipped_cached");
-    return true;
-  });
-  const filters = [["all", `All ${segs.length}`], ["warnings", "To check"], ["flagged", `Flagged ${flaggedCount}`]];
-  const rows = visible.map(({ s, i }) => {
-    const flagged = !!s.flagged;
-    const hasDraft = segmentHasDraft(R, s);
-    const tag = segTag(s, flagged, hasDraft);
-    const ref = `${s.chapter_title || s.chapter_id} ¶${s.ordinal}`;
-    return `<button type="button" class="rev-row ${i === R.idx ? "on" : ""}" ${i === R.idx ? 'aria-current="true"' : ""} onclick="bfReviewPick(${i})">
-      <div class="r"><span class="ref">${esc(shorten(ref, 24))}</span><span class="rev-tag ${tag.cls}">${tag.label}</span></div>
-      <div class="prev">${esc(shorten(s.target_text || "—", 150))}</div></button>`;
-  }).join("") || `<div style="padding:18px;color:var(--faint);font-size:12px">Nothing here.</div>`;
-  const cur = segs[R.idx];
   const title = doc.source_book_title || titleFromPath(App.selected);
   const langs = `${esc(doc.source_language || "auto")} → ${esc(doc.target_language)}`;
   const unresolvedParts = [];
@@ -1719,60 +2202,198 @@ function drawReview() {
   if (reviewCount) unresolvedParts.push(`${reviewCount} needs review`);
   if (retryQueuedCount) unresolvedParts.push(`${retryQueuedCount} queued`);
   const unresolvedSummary = unresolvedCount > 0
-    ? `<div class="m" id="rev-unresolved-summary" style="margin-top:6px;color:var(--warn)">${unresolvedCount} unresolved (${esc(unresolvedParts.join(" · "))})</div>
-       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
-         ${failedCount + reviewCount > 0 ? `<button class="btn btn-ghost" id="rev-retry-all" style="padding:4px 8px;font-size:12px" onclick="bfReviewRetryAll()">Retry all unresolved</button>` : ""}
-         ${retryQueuedCount > 0 || (R.jobMeta && ["paused","stopped","needs_review","failed"].includes(R.jobMeta.status)) ? `<button class="btn btn-primary" id="rev-resume-now" style="padding:4px 8px;font-size:12px" onclick="bfReviewResumeNow()">Resume now</button>` : ""}
+    ? `<div class="rev-unresolved-box">
+         <div class="m" id="rev-unresolved-summary">${unresolvedCount} unresolved (${esc(unresolvedParts.join(" · "))})</div>
+         <div class="rev-unresolved-actions">
+           ${failedCount + reviewCount > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="rev-retry-all" onclick="bfReviewRetryAll()">Retry all unresolved</button>` : ""}
+           ${retryQueuedCount > 0 || (R.jobMeta && ["paused","stopped","needs_review","failed"].includes(R.jobMeta.status)) ? `<button type="button" class="btn btn-primary btn-sm" id="rev-resume-now" onclick="bfReviewResumeNow()">Resume now</button>` : ""}
+         </div>
        </div>`
     : "";
-  let main;
-  if (!cur) {
-    main = `<div class="rev-empty">No translated segments yet.</div>`;
-  } else {
-    const flagged = !!cur.flagged;
-    const hasDraft = segmentHasDraft(R, cur);
-    const ref = `${cur.chapter_title || cur.chapter_id} ¶${cur.ordinal}`;
-    const notes = (cur.soft_warnings || []).map(w =>
-      `<div class="rev-note"><b>⚑ ${esc((w.kind || "note").replace(/_/g, " "))}</b> — ${esc(w.message || "")}</div>`).join("");
-    const blockEditors = (cur.blocks || []).map(block => {
-      const val = reviewBlockValue(R, cur, block);
-      const markerGuard = renderMarkerGuardHtml(cur.segment_id, block, val);
-      return `<div class="rev-block"><label class="rev-block-id" for="rev-edit-${esc(block.block_id)}">${esc(block.block_id)}</label>${markerGuard}<textarea class="rev-edit" id="rev-edit-${esc(block.block_id)}" data-block-id="${esc(block.block_id)}" oninput="bfReviewDraftInput('${esc(cur.segment_id)}','${esc(block.block_id)}',this.value)">${esc(val)}</textarea></div>`;
-    }).join("");
-    const hintPanel = `<div class="rev-hint" id="rev-hint-panel" ${R.hintOpen ? "" : "hidden"}><label for="rev-hint-text">Guidance for the next translation attempt (optional)</label><textarea id="rev-hint-text" oninput="App.review.hintText=this.value" placeholder="Explain terminology, tone, or a specific correction.">${esc(R.hintText || "")}</textarea><div class="note">Stop the job before queuing a retry. Running and paused jobs reject retry changes.</div><div class="actions"><button class="btn btn-primary" onclick="bfReviewRetrySubmit()">Queue retry</button><button class="btn btn-ghost" onclick="bfReviewRetryCancel()">Cancel</button><button class="btn btn-ghost" onclick="bfReviewStopForRetry()">Stop job</button></div></div>`;
-    const resumeInlineBtn = (R.canResume || retryQueuedCount > 0)
-      ? `<button class="btn btn-primary" id="rev-inline-resume" type="button" onclick="bfReviewResumeNow()">Resume now</button>`
-      : "";
-    const resumeKeyBox = R.resumeKeyPrompt
-      ? `<div class="rev-hint" id="rev-resume-key-panel"><label for="rev-resume-key">API key for ${esc(R.resumeKeyPrompt.provider || "provider")}${R.resumeKeyPrompt.api_key_env ? " (" + esc(R.resumeKeyPrompt.api_key_env) + ")" : ""}</label><input class="inp" id="rev-resume-key" type="password" autocomplete="off" placeholder="Paste API key"><div class="actions"><button class="btn btn-primary" id="rev-resume-key-submit" type="button" onclick="bfReviewResumeWithKey()">Supply key &amp; resume</button></div></div>`
-      : "";
-    main = `<div class="rev-bar"><span class="ref">${esc(ref)} · ${esc(cur.status)}${cur.human_corrected ? " · manual" : ""}<span id="rev-draft-badge">${hasDraft ? " · unsaved draft" : ""}</span></span>
-        <div class="rev-nav"><button class="rev-flag ${flagged ? "on" : ""}" onclick="bfReviewFlag()">⚑ ${flagged ? "Flagged" : "Flag"}</button>
-          <button class="rev-btn" onclick="bfReviewNav(-1)">←</button><button class="rev-btn" onclick="bfReviewNav(1)">→</button></div></div>
-      <div class="rev-cols scr">
-        <div class="rev-col"><div class="cl">Source · ${esc(doc.source_language || "auto")}</div><div class="rev-text">${esc(cur.source_text)}</div></div>
-        <div class="rev-col tgt"><div class="cl">Translation · ${esc(doc.target_language)}</div>${blockEditors}<div class="rev-save-row"><button class="btn btn-primary" id="rev-save" onclick="bfReviewSave()">Save & rebuild</button><button class="btn btn-ghost" onclick="bfReviewRetry()" ${cur.human_corrected ? "disabled" : ""}>Re-translate with hint</button>${resumeInlineBtn}<span class="rev-save-status" id="rev-save-status">${esc(R.notice || (cur.human_corrected ? "human correction saved" : ""))}</span></div>${resumeKeyBox}${hintPanel}${notes}</div>
-      </div>`;
-  }
-  $("#stage").innerHTML = `<div class="review">
-    <div class="rev-list"><div class="lh"><div class="t">${esc(shorten(title, 32))}</div>
-        <div class="m">${langs} · ${segs.length} segments</div>
-        <div class="m" title="Latest saved checkpoints at primary model rates, including fallback results. Excludes replaced checkpoints and separate QA/double-check calls.">Saved checkpoints: ${fmtCost(doc.totals && doc.totals.estimated_cost_usd)}</div>
-        ${R.jobMeta && R.jobMeta.output_path ? `<div class="m" id="rev-output-path" style="font-size:11px;word-break:break-all">Output: ${esc(R.jobMeta.output_path)}</div>` : ""}
-        ${R.jobMeta && R.jobMeta.output_exists && R.jobMeta.download_url ? `<div style="margin-top:8px"><a class="btn btn-primary" id="rev-download-epub" style="padding:5px 10px;font-size:12px" href="${esc(R.jobMeta.download_url)}" download="${esc(R.jobMeta.download_filename || "book.epub")}">${R.jobMeta.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a></div>` : ""}
-        ${unresolvedSummary}
-        <div class="rev-filters">${filters.map(([f, l]) => `<button type="button" class="rev-filter ${R.filter === f ? "on" : ""}" aria-pressed="${R.filter === f ? "true" : "false"}" onclick="bfReviewFilter('${f}')">${esc(l)}</button>`).join("")}</div></div>
-      <div class="rev-rows scr">${rows}</div></div>
-    <div class="rev-main">${main}</div></div>`;
+  const filters = [["all", `All ${segs.length}`], ["warnings", `To check ${checkCount}`], ["flagged", `Flagged ${flaggedCount}`]];
+  const hasBookBar = !!$("#bookbar");
+  const dlHtml = !hasBookBar && R.jobMeta && R.jobMeta.output_exists && R.jobMeta.download_url
+    ? `<div style="margin-top:8px"><a class="btn btn-primary btn-sm" id="rev-download-epub" href="${esc(R.jobMeta.download_url)}" download="${esc(R.jobMeta.download_filename || "book.epub")}">${R.jobMeta.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a></div>`
+    : "";
+  return {
+    metaHtml: `${hasBookBar ? "" : `<div class="t">${esc(shorten(title, 34))}</div>`}
+      <div class="m">${segs.length} segments · Saved checkpoints: ${fmtCost(doc.totals && doc.totals.estimated_cost_usd)}</div>
+      ${R.jobMeta && R.jobMeta.output_path ? `<div class="m" id="rev-output-path" title="${esc(R.jobMeta.output_path)}">Output: ${esc(baseFilename(R.jobMeta.output_path) || R.jobMeta.output_path)}</div>` : ""}
+      ${dlHtml}
+      ${unresolvedSummary}`,
+    filtersHtml: filters.map(([f, l]) =>
+      `<button type="button" class="rev-filter ${R.filter === f ? "on" : ""}" aria-pressed="${R.filter === f ? "true" : "false"}" onclick="bfReviewFilter('${f}')">${esc(l)}</button>`).join(""),
+  };
 }
+
+function buildReviewRowsHtml(R) {
+  const segs = R.doc.segments || [];
+  const q = (R.search || "").trim().toLowerCase();
+  const visible = segs.map((s, i) => ({ s, i })).filter(({ s }) => {
+    if (R.filter === "flagged" && !s.flagged) return false;
+    if (R.filter === "warnings" && !segNeedsCheck(s)) return false;
+    if (q) {
+      const hay = [s.chapter_title, s.chapter_id, stripMarkers(s.source_text), stripMarkers(s.target_text)].join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  return visible.map(({ s, i }) => {
+    const flagged = !!s.flagged;
+    const hasDraft = segmentHasDraft(R, s);
+    const tag = segTag(s, flagged, hasDraft);
+    const ref = `${s.chapter_title || s.chapter_id} ¶${s.ordinal}`;
+    const preview = stripMarkers(s.target_text || s.source_text || "—");
+    return `<button type="button" class="rev-row ${i === R.idx ? "on" : ""}" data-seg-idx="${i}" ${i === R.idx ? 'aria-current="true"' : ""} onclick="bfReviewPick(${i})">
+      <div class="r"><span class="ref">${esc(shorten(ref, 28))}</span><span class="rev-tag ${tag.cls}">${tag.label}</span></div>
+      <div class="prev">${esc(shorten(preview, 130))}</div>
+    </button>`;
+  }).join("") || `<div style="padding:20px;color:var(--faint);font-size:12.5px;text-align:center">No segments match this filter.</div>`;
+}
+
+function buildReviewMainHtml(R) {
+  const doc = R.doc, segs = doc.segments || [], cur = segs[R.idx];
+  if (!cur) return `<div class="rev-empty">No translated segments yet.</div>`;
+  const flagged = !!cur.flagged;
+  const hasDraft = segmentHasDraft(R, cur);
+  const retryQueuedCount = segs.filter(s => s.status === "retry_pending").length;
+  const ref = `${cur.chapter_title || cur.chapter_id} ¶${cur.ordinal}`;
+  const warnings = cur.soft_warnings || [];
+  const warningBanner = warnings.length
+    ? `<details class="rev-warn-banner" ${warnings.length <= 4 ? "open" : ""}>
+         <summary><span>⚑ ${warnings.length} quality finding${warnings.length === 1 ? "" : "s"} in this segment</span><span class="mono" style="font-size:11px">toggle details</span></summary>
+         <div class="rev-warn-banner-list scr">${warnings.map(w => `<div class="rev-note"><b>⚑ ${esc((w.kind || "note").replace(/_/g, " "))}</b> — ${esc(w.message || "")}</div>`).join("")}</div>
+       </details>`
+    : "";
+
+  const blocks = cur.blocks || [];
+  const pairsHtml = blocks.length
+    ? blocks.map(block => {
+        const val = reviewBlockValue(R, cur, block);
+        const markerGuard = renderMarkerGuardHtml(cur.segment_id, block, val);
+        const srcText = block.source_text != null ? block.source_text : (blocks.length === 1 ? cur.source_text : "");
+        return `<div class="rev-pair">
+          <div class="rev-src-cell">
+            <span class="rev-block-id">${esc(block.block_id)}</span>
+            <div class="rev-text">${esc(srcText || "—")}</div>
+          </div>
+          <div class="rev-tgt-cell">
+            <label class="rev-block-id" for="rev-edit-${esc(block.block_id)}">${esc(block.block_id)} · translation</label>
+            ${markerGuard}
+            <textarea class="rev-edit" id="rev-edit-${esc(block.block_id)}" data-block-id="${esc(block.block_id)}" oninput="bfReviewDraftInput('${esc(cur.segment_id)}','${esc(block.block_id)}',this.value)">${esc(val)}</textarea>
+          </div>
+        </div>`;
+      }).join("")
+    : `<div class="rev-pair">
+        <div class="rev-src-cell"><div class="rev-text">${esc(cur.source_text)}</div></div>
+        <div class="rev-tgt-cell"><div class="rev-text">${esc(cur.target_text || "—")}</div></div>
+      </div>`;
+
+  const hintPanel = `<div class="rev-hint" id="rev-hint-panel" ${R.hintOpen ? "" : "hidden"}>
+    <label for="rev-hint-text">Guidance for the next translation attempt (optional)</label>
+    <textarea id="rev-hint-text" oninput="App.review.hintText=this.value" placeholder="Explain terminology, tone, or a specific correction.">${esc(R.hintText || "")}</textarea>
+    <div class="note">Stop the job before queuing a retry. Running and paused jobs reject retry changes.</div>
+    <div class="actions">
+      <button type="button" class="btn btn-primary btn-sm" onclick="bfReviewRetrySubmit()">Queue retry</button>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="bfReviewRetryCancel()">Cancel</button>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="bfReviewStopForRetry()">Stop job</button>
+    </div>
+  </div>`;
+  const resumeInlineBtn = (R.canResume || retryQueuedCount > 0)
+    ? `<button class="btn btn-primary btn-sm" id="rev-inline-resume" type="button" onclick="bfReviewResumeNow()">Resume now</button>`
+    : "";
+  const resumeKeyBox = R.resumeKeyPrompt
+    ? `<div class="rev-hint" id="rev-resume-key-panel">
+         <label for="rev-resume-key">API key for ${esc(R.resumeKeyPrompt.provider || "provider")}${R.resumeKeyPrompt.api_key_env ? " (" + esc(R.resumeKeyPrompt.api_key_env) + ")" : ""}</label>
+         <input class="inp" id="rev-resume-key" type="password" autocomplete="off" placeholder="Paste API key">
+         <div class="actions" style="margin-top:8px"><button class="btn btn-primary btn-sm" id="rev-resume-key-submit" type="button" onclick="bfReviewResumeWithKey()">Supply key &amp; resume</button></div>
+       </div>`
+    : "";
+
+  return `
+    <div class="rev-bar">
+      <div class="rev-bar-left">
+        <span class="ref">${esc(ref)}</span>
+        <span class="badge ${badgeClass(cur.status)}">${esc(fmtStatus(cur.status))}</span>
+        ${cur.human_corrected ? `<span class="badge info">Manual</span>` : ""}
+        <span class="rev-draft-pill" id="rev-draft-badge">${hasDraft ? "unsaved draft" : ""}</span>
+      </div>
+      <div class="rev-nav">
+        <span class="mono" style="font-size:11.5px;color:var(--faint);margin-right:4px">${R.idx + 1} / ${segs.length}</span>
+        <button type="button" class="rev-flag ${flagged ? "on" : ""}" onclick="bfReviewFlag()">⚑ ${flagged ? "Flagged" : "Flag"}</button>
+        <button type="button" class="rev-btn" title="Previous segment (Alt+←)" aria-label="Previous segment" ${R.idx <= 0 ? "disabled" : ""} onclick="bfReviewNav(-1)">←</button>
+        <button type="button" class="rev-btn" title="Next segment (Alt+→)" aria-label="Next segment" ${R.idx >= segs.length - 1 ? "disabled" : ""} onclick="bfReviewNav(1)">→</button>
+      </div>
+    </div>
+    <div class="rev-scroll scr" id="rev-scroll">
+      ${warningBanner}
+      <div class="rev-col-heads">
+        <div class="rev-col-head">Source · ${esc(doc.source_language || "auto")}</div>
+        <div class="rev-col-head tgt">Translation · ${esc(doc.target_language)}</div>
+      </div>
+      <div class="rev-cols">${pairsHtml}</div>
+    </div>
+    <div class="rev-footer">
+      <div class="rev-save-row">
+        <button type="button" class="btn btn-primary" id="rev-save" title="Save & rebuild (Ctrl/Cmd+S)" onclick="bfReviewSave()">Save & rebuild</button>
+        <button type="button" class="btn btn-ghost" onclick="bfReviewRetry()" ${cur.human_corrected ? "disabled" : ""}>Re-translate with hint</button>
+        ${resumeInlineBtn}
+        <span class="rev-save-status" id="rev-save-status">${esc(R.notice || (cur.human_corrected ? "human correction saved" : ""))}</span>
+      </div>
+      ${resumeKeyBox}${hintPanel}
+    </div>`;
+}
+
+function drawReview(fullRebuild, scrollActiveIntoView) {
+  const R = App.review;
+  if (!R || !R.doc) return;
+  const { metaHtml, filtersHtml } = buildReviewMetaAndFiltersHtml(R);
+  const rowsHtml = buildReviewRowsHtml(R);
+  const mainHtml = buildReviewMainHtml(R);
+
+  // In the real browser, update the review sub-panes in place so the left
+  // segment list preserves its exact scrollTop and search input keeps focus!
+  const existingMeta = !fullRebuild ? $("#rev-meta") : null;
+  const existingFilters = !fullRebuild ? $("#rev-filters") : null;
+  const existingRows = !fullRebuild ? $("#rev-rows") : null;
+  const existingMain = !fullRebuild ? $("#rev-main") : null;
+
+  if (existingMeta && existingFilters && existingRows && existingMain) {
+    const prevListScroll = existingRows.scrollTop;
+    existingMeta.innerHTML = metaHtml;
+    existingFilters.innerHTML = filtersHtml;
+    existingRows.innerHTML = rowsHtml;
+    existingRows.scrollTop = prevListScroll;
+    if (scrollActiveIntoView) {
+      const activeBtn = existingRows.querySelector(".rev-row.on");
+      if (activeBtn && typeof activeBtn.scrollIntoView === "function") activeBtn.scrollIntoView({ block: "nearest" });
+    }
+    existingMain.innerHTML = mainHtml;
+    const scroller = $("#rev-scroll");
+    if (scroller) scroller.scrollTop = 0;
+    return;
+  }
+
+  $("#stage").innerHTML = `<div class="review">
+    <div class="rev-list">
+      <div class="lh">
+        <div id="rev-meta">${metaHtml}</div>
+        <div class="rev-search"><input class="inp" id="rev-search-input" type="search" aria-label="Filter segments" placeholder="Search chapter or text…" value="${esc(R.search || "")}" oninput="bfReviewSearch(this.value)"></div>
+        <div class="rev-filters" id="rev-filters">${filtersHtml}</div>
+      </div>
+      <div class="rev-rows scr" id="rev-rows">${rowsHtml}</div>
+    </div>
+    <div class="rev-main" id="rev-main">${mainHtml}</div>
+  </div>`;
+}
+
+/* ---------------- Validation ---------------- */
 async function renderValidation(stage) {
   const id = App.selected;
-  if (!id) { placeholder(stage, "Validation", "EPUBCheck and structural validators."); return; }
+  if (!id) { placeholder(stage, "Validation", "EPUBCheck and BookForge structural validators."); return; }
   App.validation = App.validation || {};
   const cached = App.validation[id];
-  if (!cached || !cached.output_sha256) {
-    return runValidation();
-  }
+  if (!cached || !cached.output_sha256) return runValidation();
   try {
     const r = await bfFetch("/api/jobs/" + encodeURIComponent(id));
     if (App.screen !== "validation" || App.selected !== id) return;
@@ -1790,9 +2411,9 @@ async function renderValidation(stage) {
 }
 async function runValidation() {
   const id = App.selected;
-  $("#stage").innerHTML = `<div class="wrap"><div class="empty">Running validators…</div></div>`;
+  $("#stage").innerHTML = `<div class="wrap"><div class="empty">Running EPUBCheck and structural validators…</div></div>`;
   try {
-    const r = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/validate", { method: "POST" });
+    const r = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/validate", { method:"POST" });
     const j = await r.json();
     if (!r.ok) { $("#stage").innerHTML = `<div class="wrap"><div class="empty">${esc(j.error || "Validation could not run.")}</div></div>`; return; }
     (App.validation = App.validation || {})[id] = j;
@@ -1800,20 +2421,54 @@ async function runValidation() {
   } catch (e) { $("#stage").innerHTML = `<div class="wrap"><div class="empty">Could not run validation.</div></div>`; }
 }
 function bfRevalidate() { runValidation(); }
+function bfValFilter(f) { App.validationFilter = f; const rep = App.validation && App.validation[App.selected]; if (rep) drawValidation(rep); }
+function bfValToggleGroup() { App.validationGroupByRule = !App.validationGroupByRule; const rep = App.validation && App.validation[App.selected]; if (rep) drawValidation(rep); }
 function sevRank(s) { return s === "fatal" || s === "error" ? "bad" : s === "warning" ? "warn" : s === "info" ? "info" : "good"; }
 function sevGlyph(cls) { return cls === "bad" ? "✗" : cls === "warn" ? "!" : cls === "info" ? "i" : "✓"; }
+
+function classifyValidationMessages(rep) {
+  const ec = rep.epubcheck || {}, bf = rep.bookforge_validators || {};
+  const baseline = ec.baseline || null;
+  const newCounts = new Map();
+  if (baseline && Array.isArray(baseline.new_errors)) {
+    for (const item of baseline.new_errors) {
+      const k = `${item.code || ""}\u001f${item.location || ""}\u001f${item.text || ""}`;
+      newCounts.set(k, (newCounts.get(k) || 0) + 1);
+    }
+  }
+  const hasExplicitNewList = Boolean(baseline && Array.isArray(baseline.new_errors) && baseline.new_errors.length > 0);
+  const bfMsgs = (bf.messages || []).map(m => ({ ...m, src: "BookForge", preExisting: false }));
+  const ecMsgs = (ec.messages || []).map(m => {
+    const isErr = m.severity === "error" || m.severity === "fatal";
+    let preExisting = false;
+    if (isErr && baseline) {
+      if (baseline.new_error_count === 0) {
+        preExisting = true;
+      } else if (hasExplicitNewList) {
+        const k = `${m.code || ""}\u001f${m.location || ""}\u001f${m.text || ""}`;
+        const rem = newCounts.get(k) || 0;
+        if (rem > 0) newCounts.set(k, rem - 1);
+        else preExisting = true;
+      }
+    }
+    return { ...m, src: "EPUBCheck", preExisting };
+  });
+  return [...bfMsgs, ...ecMsgs];
+}
+
 function drawValidation(rep) {
   const ec = rep.epubcheck || {}, bf = rep.bookforge_validators || {};
-  const bfMsgs = (bf.messages || []).map(m => ({ ...m, src: "BookForge" }));
-  const ecMsgs = (ec.messages || []).map(m => ({ ...m, src: "EPUBCheck" }));
-  const msgs = [...bfMsgs, ...ecMsgs];
+  const msgs = classifyValidationMessages(rep);
+  const bfMsgs = msgs.filter(m => m.src === "BookForge");
+  const ecMsgs = msgs.filter(m => m.src === "EPUBCheck");
   const bfErrors = bfMsgs.filter(m => m.severity === "error" || m.severity === "fatal").length;
   const ecErrors = ecMsgs.filter(m => m.severity === "error" || m.severity === "fatal").length;
   const baseline = ec.baseline || null;
   const preExistingOnly = ec.status === "pre_existing_errors" && bf.status !== "errors" && bfErrors === 0;
   const blockingErrors = bfErrors + (preExistingOnly ? 0 : (baseline ? baseline.new_error_count : ecErrors));
+  const preExistingCount = baseline ? (baseline.pre_existing_error_count || 0) : 0;
   const warnings = msgs.filter(m => m.severity === "warning").length;
-  const overall = blockingErrors ? "bad" : (preExistingOnly || warnings) ? "warn" : "good";
+  const overall = blockingErrors ? "bad" : (preExistingOnly ? "good" : warnings ? "warn" : "good");
   const title = blockingErrors ? "Validation failed"
     : preExistingOnly ? "Passed (0 new EPUBCheck regressions)"
     : warnings ? `Passed with ${warnings} warning${warnings === 1 ? "" : "s"}`
@@ -1823,37 +2478,102 @@ function drawValidation(rep) {
   const sub = ec.ran ? `EPUBCheck ${esc(ec.version || "")} · ${esc(ecStatusLabel)}. BookForge validators: ${esc(bf.status || "-")}.`
     : `EPUBCheck not run. BookForge validators: ${esc(bf.status || "-")}.`;
   const validatedAt = rep.validated_at_ms ? ` · Validated ${esc(new Date(rep.validated_at_ms).toLocaleString())}` : "";
-  const outputMeta = rep.output_path ? `<div class="s">Output: ${esc(rep.output_path)}${validatedAt}</div>` : (validatedAt ? `<div class="s">${validatedAt.slice(3)}</div>` : "");
+  const outputMeta = rep.output_path
+    ? `<div class="s" title="${esc(rep.output_path)}">Output: ${esc(baseFilename(rep.output_path) || rep.output_path)}${validatedAt}</div>`
+    : (validatedAt ? `<div class="s">${validatedAt.slice(3)}</div>` : "");
   const dlBtn = rep.download_url
     ? `<a class="btn btn-primary" id="val-download-epub" href="${esc(rep.download_url)}" download="${esc(rep.download_filename || "book.epub")}">${rep.output_is_draft ? "Download draft EPUB" : "Download EPUB"}</a>`
     : "";
   const note = ecUnavailable
     ? `<div class="val-note">EPUBCheck is unavailable — install <b>epubcheck</b> on PATH or set <b>BOOKFORGE_EPUBCHECK</b> to include the reader-compatibility pass. BookForge's own structural validators still ran.</div>`
     : (preExistingOnly && baseline)
-      ? `<div class="val-note">0 new EPUBCheck regressions introduced. All ${esc(baseline.pre_existing_error_count)} EPUBCheck error${baseline.pre_existing_error_count === 1 ? "" : "s"} below already existed in the source EPUB. BookForge's structural validators passed.</div>`
+      ? `<div class="val-note good">0 new EPUBCheck regressions introduced. All ${esc(baseline.pre_existing_error_count)} EPUBCheck error${baseline.pre_existing_error_count === 1 ? "" : "s"} below already existed in the source EPUB. BookForge's structural validators passed.</div>`
       : (baseline && baseline.new_error_count > 0)
-        ? `<div class="val-note">${esc(baseline.new_error_count)} new EPUBCheck regression${baseline.new_error_count === 1 ? "" : "s"} detected (${esc(baseline.pre_existing_error_count)} pre-existing error${baseline.pre_existing_error_count === 1 ? "" : "s"} in source EPUB).</div>`
+        ? `<div class="val-note bad">${esc(baseline.new_error_count)} new EPUBCheck regression${baseline.new_error_count === 1 ? "" : "s"} detected (${esc(baseline.pre_existing_error_count)} pre-existing error${baseline.pre_existing_error_count === 1 ? "" : "s"} in source EPUB).</div>`
         : "";
-  const rows = msgs.length ? msgs.map(m => {
-    const cls = sevRank(m.severity);
-    return `<div class="val-item"><span class="val-dot ${cls}">${sevGlyph(cls)}</span>
-      <div class="m"><div class="mt">${esc(m.text || m.code || "message")}</div>
-        <div class="ml">${esc(m.src)} · ${esc(m.code || "")}${m.location ? " · " + esc(m.location) : ""}</div></div></div>`;
-  }).join("") : `<div class="val-item"><span class="val-dot good">✓</span><div class="m"><div class="mt">No issues reported.</div></div></div>`;
+
+  const vf = App.validationFilter || "all";
+  const newOnlyCount = msgs.filter(m => !m.preExisting && (m.severity === "error" || m.severity === "fatal")).length;
+  const preListCount = msgs.filter(m => m.preExisting).length;
+  const filtered = msgs.filter(m => {
+    if (vf === "new") return !m.preExisting && (m.severity === "error" || m.severity === "fatal");
+    if (vf === "preexisting") return m.preExisting;
+    if (vf === "warnings") return m.severity === "warning";
+    if (vf === "bookforge") return m.src === "BookForge";
+    return true;
+  });
+
+  let rows;
+  if (!filtered.length) {
+    rows = `<div class="val-item"><span class="val-dot good">✓</span><div class="m"><div class="mt">No issues in this view.</div></div></div>`;
+  } else if (App.validationGroupByRule && filtered.length > 8) {
+    const groups = [];
+    const byKey = new Map();
+    for (const m of filtered) {
+      const gk = `${m.src}\u001f${m.code || ""}\u001f${m.preExisting ? "pre" : "new"}\u001f${m.severity || ""}\u001f${m.text || ""}`;
+      let g = byKey.get(gk);
+      if (!g) { g = { sample: m, items: [] }; byKey.set(gk, g); groups.push(g); }
+      g.items.push(m);
+    }
+    rows = groups.map(g => {
+      const m = g.sample;
+      const cls = m.preExisting ? "info" : sevRank(m.severity);
+      const pill = m.preExisting ? `<span class="badge">Pre-existing</span>` : (sevRank(m.severity) === "bad" ? `<span class="badge failed">New regression</span>` : "");
+      if (g.items.length === 1) {
+        return `<div class="val-item ${m.preExisting ? "preexisting" : ""}"><span class="val-dot ${cls}">${m.preExisting ? "·" : sevGlyph(cls)}</span>
+          <div class="m"><div class="mt"><span>${esc(m.text || m.code || "message")}</span>${pill}</div>
+            <div class="ml">${esc(m.src)} · ${esc(m.code || "")}${m.location ? " · " + esc(m.location) : ""}</div></div></div>`;
+      }
+      return `<details class="val-group" ${m.preExisting ? "" : "open"}>
+        <summary>
+          <span class="val-dot ${cls}">${m.preExisting ? "·" : sevGlyph(cls)}</span>
+          <div class="m" style="flex:1;min-width:0">
+            <div class="mt"><span>${esc(m.text || m.code || "message")}</span>${pill}<span class="badge info">${g.items.length} occurrences</span></div>
+            <div class="ml">${esc(m.src)} · ${esc(m.code || "rule")} · click to inspect affected files</div>
+          </div>
+        </summary>
+        <div class="val-group-body">${g.items.map(it => `<div class="val-group-loc">${esc(it.location || it.code || "book")}</div>`).join("")}</div>
+      </details>`;
+    }).join("");
+  } else {
+    rows = filtered.map(m => {
+      const cls = m.preExisting ? "info" : sevRank(m.severity);
+      const pill = m.preExisting ? `<span class="badge">Pre-existing</span>` : (baseline && sevRank(m.severity) === "bad" ? `<span class="badge failed">New regression</span>` : "");
+      return `<div class="val-item ${m.preExisting ? "preexisting" : ""}"><span class="val-dot ${cls}">${m.preExisting ? "·" : sevGlyph(cls)}</span>
+        <div class="m"><div class="mt"><span>${esc(m.text || m.code || "message")}</span>${pill}</div>
+          <div class="ml">${esc(m.src)} · ${esc(m.code || "")}${m.location ? " · " + esc(m.location) : ""}</div></div></div>`;
+    }).join("");
+  }
+
+  const filterChips = [
+    ["all", `All (${msgs.length})`],
+    ...(baseline ? [["new", `New errors (${newOnlyCount})`], ["preexisting", `Pre-existing (${preListCount})`]] : []),
+    ["warnings", `Warnings (${warnings})`],
+    ["bookforge", `BookForge (${bfMsgs.length})`],
+  ];
+
   $("#stage").innerHTML = `<div class="wrap">
-    <div class="val-hero"><div class="val-icon ${overall}">${overall === "bad" ? "✗" : overall === "warn" ? "!" : "✓"}</div>
+    <div class="val-hero">
+      <div class="val-icon ${overall}">${overall === "bad" ? "✗" : overall === "warn" ? "!" : "✓"}</div>
       <div class="h"><div class="t">${title}</div><div class="s">${sub}</div>${outputMeta}</div>
-      ${dlBtn}
-      <button class="btn btn-ghost" onclick="bfRevalidate()">Re-run check</button></div>
+      <div class="val-hero-actions">${dlBtn}<button type="button" class="btn btn-ghost" onclick="bfRevalidate()">Re-run check</button></div>
+    </div>
     ${note}
     <div class="val-stats">
       <div class="val-stat"><div class="v ${blockingErrors ? "bad" : "good"}">${blockingErrors}</div><div class="l">${baseline ? "New errors" : "Errors"}</div></div>
+      ${baseline ? `<div class="val-stat"><div class="v">${preExistingCount}</div><div class="l">Pre-existing source errors</div></div>` : ""}
       <div class="val-stat"><div class="v ${warnings ? "warn" : "good"}">${warnings}</div><div class="l">Warnings</div></div>
       <div class="val-stat"><div class="v">${bf.xml_valid ? "OK" : "—"}</div><div class="l">Structure${bf.files_checked != null ? " · " + bf.files_checked + " files" : ""}</div></div>
     </div>
-    <p class="sectlabel">Validator messages</p>
-    <div class="val-list">${rows}</div></div>`;
+    <div class="val-toolbar">
+      <div class="chips" style="margin-top:0">${filterChips.map(([k, l]) => `<button type="button" class="chip ${vf === k ? "on" : ""}" aria-pressed="${vf === k ? "true" : "false"}" onclick="bfValFilter('${k}')">${esc(l)}</button>`).join("")}</div>
+      ${filtered.length > 8 ? `<button type="button" class="btn btn-ghost btn-sm" onclick="bfValToggleGroup()">${App.validationGroupByRule ? "Show flat list" : "Group by rule"}</button>` : ""}
+    </div>
+    <div class="val-list">${rows}</div>
+  </div>`;
 }
+
+/* ---------------- Glossary ---------------- */
 const GL_CATEGORIES = ["person","place","object","invented","style","phrase","other"];
 function renderGlossary(stage) {
   if (!App.glossary) {
@@ -1864,23 +2584,30 @@ function renderGlossary(stage) {
   const g = App.glossary;
   const langOpts = (App.options.languages || []).map(l => `<option value="${esc(l)}">`).join("");
   stage.innerHTML = `<div class="wrap">
-    <div class="pagehead"><div><h1>Glossary</h1><p>Lock names, places and recurring terms to a fixed translation. Applied across every chapter for consistency.</p></div></div>
-    <div class="gl-langs">
-      <div><div class="field-label">From</div><input class="inp" id="gl_from" list="gllangs" value="${esc(g.from)}"></div>
-      <span style="align-self:end;padding-bottom:12px;color:var(--faint)">→</span>
-      <div><div class="field-label">Into</div><input class="inp" id="gl_to" list="gllangs" value="${esc(g.to)}"></div>
-      <button class="btn btn-ghost" style="align-self:end" onclick="bfGlossaryReload()">Show</button>
+    <div class="pagehead"><div><h1>Glossary</h1><p>Lock recurring terms, names, and idioms to fixed translations across every chapter.</p></div></div>
+    <div class="kb-card">
+      <div class="kb-card-head"><span class="kb-card-title">Language pair &amp; new term</span></div>
+      <div class="gl-langs">
+        <div><label class="field-label" for="gl_from">From</label><input class="inp" id="gl_from" list="gllangs" value="${esc(g.from)}"></div>
+        <span style="padding-bottom:10px;color:var(--faint)" aria-hidden="true">→</span>
+        <div><label class="field-label" for="gl_to">Into</label><input class="inp" id="gl_to" list="gllangs" value="${esc(g.to)}"></div>
+        <button type="button" class="btn btn-ghost" onclick="bfGlossaryReload()">Load pair</button>
+      </div>
+      <div class="kb-form-grid">
+        <div><label class="field-label" for="gl_src">Source term</label><input class="inp" id="gl_src" placeholder="e.g. the Grange"></div>
+        <div><label class="field-label" for="gl_tgt">Locked translation</label><input class="inp" id="gl_tgt" placeholder="e.g. la Grange"></div>
+        <div><label class="field-label" for="gl_cat">Category</label><select class="inp" id="gl_cat">${GL_CATEGORIES.map(c => `<option value="${c}">${c}</option>`).join("")}</select></div>
+        <div><button type="button" class="btn btn-primary" style="width:100%" onclick="bfGlossaryAdd()">Add term</button></div>
+      </div>
+      <div class="gl-status" id="gl_status" style="margin-top:10px;margin-bottom:0"></div>
     </div>
     <datalist id="gllangs">${langOpts}</datalist>
-    <div class="gl-add">
-      <input class="inp" id="gl_src" placeholder="Source term (e.g. the Grange)">
-      <span style="color:var(--faint)">→</span>
-      <input class="inp" id="gl_tgt" placeholder="Translation (e.g. la Grange)">
-      <select class="inp" id="gl_cat" style="max-width:140px">${GL_CATEGORIES.map(c => `<option value="${c}">${c}</option>`).join("")}</select>
-      <button class="btn btn-primary" style="white-space:nowrap;padding:11px 18px" onclick="bfGlossaryAdd()">Add term</button>
+    <div class="kb-toolbar">
+      <p class="sectlabel" style="margin:0">Stored terms</p>
+      <div class="kb-search"><input class="inp" type="search" aria-label="Filter glossary terms" placeholder="Filter terms…" value="${esc(App.glossaryQuery || "")}" oninput="App.glossaryQuery=this.value;drawGlossaryTable()"></div>
     </div>
-    <div class="gl-status" id="gl_status"></div>
-    <div class="gl-table" id="gl_table"><div class="empty" style="margin-top:20px">Loading…</div></div></div>`;
+    <div class="gl-table kb-glossary" id="gl_table"><div class="empty" style="margin:24px auto">Loading…</div></div>
+  </div>`;
   loadGlossary();
 }
 async function loadGlossary() {
@@ -1893,13 +2620,18 @@ async function loadGlossary() {
 }
 function drawGlossaryTable() {
   const g = App.glossary, box = $("#gl_table"); if (!box) return;
-  if (!g.terms.length) { box.innerHTML = `<div class="empty" style="margin-top:20px">No terms for ${esc(g.from)} → ${esc(g.to)} yet.</div>`; return; }
-  const rows = g.terms.map(t => `<div class="gl-row">
-    <div class="gl-c s">${esc(t.source)}</div><div class="gl-c t">${esc(t.target)}</div>
-    <div class="gl-c cat">${esc(t.category || "")}</div>
-    <div class="gl-c x" title="Remove" onclick="bfGlossaryRemove(${Number(t.id)})">×</div></div>`).join("");
+  const q = (App.glossaryQuery || "").trim().toLowerCase();
+  const visible = g.terms.filter(t => !q || `${t.source} ${t.target} ${t.category || ""}`.toLowerCase().includes(q));
+  if (!g.terms.length) { box.innerHTML = `<div class="empty" style="margin:26px auto">No terms saved for ${esc(g.from)} → ${esc(g.to)} yet.</div>`; return; }
+  if (!visible.length) { box.innerHTML = `<div class="empty" style="margin:26px auto">No matching glossary terms.</div>`; return; }
+  const rows = visible.map(t => `<div class="gl-row">
+    <div class="gl-c s">${esc(t.source)}</div>
+    <div class="gl-c t">${esc(t.target)}</div>
+    <div class="gl-c cat">${esc(t.category || "—")}</div>
+    <div class="gl-c x"><button type="button" class="row-action danger" aria-label="Remove ${esc(t.source)}" title="Remove" onclick="bfGlossaryRemove(${Number(t.id)})">×</button></div>
+  </div>`).join("");
   box.innerHTML = `<div class="gl-head"><div>Source</div><div>Translation</div><div>Category</div><div></div></div>${rows}
-    <div class="gl-foot">${g.terms.length} term${g.terms.length === 1 ? "" : "s"} · global scope · ${esc(g.from)} → ${esc(g.to)}</div>`;
+    <div class="gl-foot">${visible.length} of ${g.terms.length} term${g.terms.length === 1 ? "" : "s"} · global scope · ${esc(g.from)} → ${esc(g.to)}</div>`;
 }
 function bfGlossaryReload() {
   const f = $("#gl_from"), t = $("#gl_to");
@@ -1910,29 +2642,24 @@ function bfGlossaryReload() {
 async function bfGlossaryAdd() {
   const g = App.glossary, status = $("#gl_status");
   const source = $("#gl_src").value.trim(), target = $("#gl_tgt").value.trim(), category = $("#gl_cat").value;
-  if (!source || !target) { status.textContent = "enter a source term and its translation"; return; }
-  status.textContent = "saving…";
+  if (!source || !target) { status.textContent = "Enter both a source term and its translation."; return; }
+  status.textContent = "Saving…";
   try {
     const r = await bfFetch("/api/glossary", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ source, target, category, scope: "global", source_language: g.from, target_language: g.to, always_active: true }),
+      method:"POST", headers:{"content-type":"application/json"},
+      body:JSON.stringify({ source, target, category, scope:"global", source_language:g.from, target_language:g.to, always_active:true }),
     });
     const j = await r.json();
-    if (!r.ok) { status.textContent = j.error || "could not add term"; return; }
+    if (!r.ok) { status.textContent = j.error || "Could not add term."; return; }
     status.textContent = ""; $("#gl_src").value = ""; $("#gl_tgt").value = "";
     loadGlossary();
-  } catch (e) { status.textContent = "could not add term"; }
+  } catch (e) { status.textContent = "Could not add term."; }
 }
 async function bfGlossaryRemove(id) {
-  try { await bfFetch("/api/glossary/" + id, { method: "DELETE" }); loadGlossary(); } catch (e) {}
+  try { await bfFetch("/api/glossary/" + id, { method:"DELETE" }); loadGlossary(); } catch (e) {}
 }
 
 /* ---------------- Style sheets (store CRUD parity with `bookforge style`) ---------------- */
-// The store keys a sheet on (scope, scope_id, target_language) and keeps its
-// full TOML verbatim, so the form edits exactly those fields plus the raw
-// content; there is intentionally no name or source-language field because the
-// storage schema has neither.
 const STYLE_SCOPE_KINDS = [["global","Global"],["series","Series"],["book","Book"]];
 const GL_GENDERS = ["", "m", "f", "n"];
 function freshStyleEditor(language) {
@@ -1942,31 +2669,56 @@ function styleContentTemplate(editor) {
   const lines = [
     "[meta]",
     "schema_version = 1",
-    `target_language = "${editor.targetLanguage}"`,
+    `target_language = "${editor.targetLanguage || "Italian"}"`,
     "",
     "[meta.scope]",
-    `kind = "${editor.scope}"`,
+    `kind = "${editor.scope || "global"}"`,
   ];
   if (editor.scope !== "global" && editor.scopeId) lines.push(`id = "${editor.scopeId}"`);
-  lines.push("", "[register]", "[voice]", "[do_not]", "");
+  lines.push("", "[register]", "# formality = \"literary\"", "", "[voice]", "# tone = \"measured and idiomatic\"", "", "[do_not]", "# avoid = []", "");
   return lines.join("\n");
+}
+function bfStyleInsertTemplate() {
+  syncStyleEditor();
+  App.styles.editor.content = styleContentTemplate(App.styles.editor);
+  const el = $("#st_content");
+  if (el) { el.value = App.styles.editor.content; el.focus(); }
 }
 function renderStyles(stage) {
   if (!App.styles) App.styles = { editor: null, items: [] };
   if (!App.styles.editor) App.styles.editor = freshStyleEditor(App.options.languages?.includes("Italian") ? "Italian" : undefined);
   const ed = App.styles.editor;
   stage.innerHTML = `<div class="wrap">
-    <div class="pagehead"><div><h1>Styles</h1><p>Per-language register, voice and do-not rules folded into every translation run for that language.</p></div></div>
-    <div class="gl-add" style="flex-wrap:wrap">
-      <input class="inp" id="st_target" list="langopts" placeholder="Target language (e.g. Italian)" style="max-width:220px" value="${esc(ed.targetLanguage)}">
-      <select class="inp" id="st_scope" style="max-width:150px" onchange="bfStylePickScope(this.value)">${STYLE_SCOPE_KINDS.map(([k,l]) => `<option value="${k}" ${ed.scope===k?"selected":""}>${l}</option>`).join("")}</select>
-      ${ed.scope !== "global" ? `<input class="inp" id="st_scope_id" placeholder="${ed.scope === "book" ? "Book id" : "Series id"} (required)" style="max-width:180px" value="${esc(ed.scopeId)}">` : ""}
-      <textarea class="inp" id="st_content" rows="7" spellcheck="false" style="flex-basis:100%" placeholder="[meta] … schema_version = 1 …">${esc(ed.content)}</textarea>
-      <span class="grow"></span>${ed.editing ? `<button class="btn btn-primary" onclick="bfStyleSave()">Save changes</button><button class="btn btn-ghost" onclick="bfStyleCancelEdit()">Cancel</button>` : `<button class="btn btn-primary" onclick="bfStyleAdd()">Add sheet</button>`}
+    <div class="pagehead"><div><h1>Style sheets</h1><p>Per-language register, voice, and do-not rules folded into every translation run for that language.</p></div></div>
+    <div class="kb-card">
+      <div class="kb-card-head">
+        <span class="kb-card-title">${ed.editing ? `Editing style sheet #${esc(String(ed.editing))}` : "New style sheet"}</span>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="bfStyleInsertTemplate()">Insert starter TOML template</button>
+      </div>
+      <div class="kb-form-grid" style="margin-bottom:12px">
+        <div><label class="field-label" for="st_target">Target language</label><input class="inp" id="st_target" list="langopts" placeholder="e.g. Italian" value="${esc(ed.targetLanguage)}"></div>
+        <div><label class="field-label" for="st_scope">Scope</label><select class="inp" id="st_scope" onchange="bfStylePickScope(this.value)">${STYLE_SCOPE_KINDS.map(([k, l]) => `<option value="${k}" ${ed.scope === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+        ${ed.scope !== "global" ? `<div><label class="field-label" for="st_scope_id">${ed.scope === "book" ? "Book ID" : "Series ID"}</label><input class="inp" id="st_scope_id" placeholder="Required scope identifier" value="${esc(ed.scopeId)}"></div>` : ""}
+      </div>
+      <div>
+        <label class="field-label" for="st_content">Style TOML</label>
+        <textarea class="inp toml-editor" id="st_content" rows="8" spellcheck="false" placeholder="[meta]&#10;schema_version = 1&#10;target_language = &quot;Italian&quot;">${esc(ed.content)}</textarea>
+      </div>
+      <div class="kb-form-foot">
+        <span class="gl-status" id="st_status" style="margin:0"></span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${ed.editing ? `<button type="button" class="btn btn-ghost" onclick="bfStyleCancelEdit()">Cancel</button><button type="button" class="btn btn-primary" onclick="bfStyleSave()">Save changes</button>`
+            : `<button type="button" class="btn btn-primary" onclick="bfStyleAdd()">Add sheet</button>`}
+        </div>
+      </div>
     </div>
     <datalist id="langopts">${(App.options.languages || []).map(l => `<option value="${esc(l)}">`).join("")}</datalist>
-    <div class="gl-status" id="st_status"></div>
-    <div class="gl-table" id="st_table"><div class="empty" style="margin-top:20px">Loading…</div></div></div>`;
+    <div class="kb-toolbar">
+      <p class="sectlabel" style="margin:0">Stored style sheets</p>
+      <div class="kb-search"><input class="inp" type="search" aria-label="Filter style sheets" placeholder="Filter by language or scope…" value="${esc(App.stylesQuery || "")}" oninput="App.stylesQuery=this.value;drawStylesTable()"></div>
+    </div>
+    <div class="gl-table kb-styles" id="st_table"><div class="empty" style="margin:24px auto">Loading…</div></div>
+  </div>`;
   loadStyles();
 }
 async function loadStyles() {
@@ -1977,18 +2729,22 @@ async function loadStyles() {
 }
 function drawStylesTable() {
   const st = App.styles, box = $("#st_table"); if (!box) return;
-  if (!st.items.length) { box.innerHTML = `<div class="empty" style="margin-top:20px">No style sheets stored yet.</div>`; return; }
-  const rows = st.items.map(t => `<div class="gl-row">
-    <div class="gl-c s mono">${esc(String(t.id))}</div>
+  const q = (App.stylesQuery || "").trim().toLowerCase();
+  const visible = st.items.filter(t => !q || `${t.id} ${t.target_language} ${t.scope || ""} ${t.scope_id || ""}`.toLowerCase().includes(q));
+  if (!st.items.length) { box.innerHTML = `<div class="empty" style="margin:26px auto">No style sheets stored yet.</div>`; return; }
+  if (!visible.length) { box.innerHTML = `<div class="empty" style="margin:26px auto">No matching style sheets.</div>`; return; }
+  const rows = visible.map(t => `<div class="gl-row">
+    <div class="gl-c s mono">#${esc(String(t.id))}</div>
     <div class="gl-c t">${esc(t.target_language)}</div>
     <div class="gl-c cat">${esc(t.scope || "global")}${t.scope_id ? ` · ${esc(t.scope_id)}` : ""}</div>
-    <div class="gl-c cat mono" title="fingerprint">${esc(shorten(t.fingerprint || "", 12))}</div>
-    <div class="gl-c x" style="display:flex;gap:10px">
-      <span title="Edit" style="cursor:pointer" onclick="bfStyleEdit(${Number(t.id)})">✎</span>
-      <span title="Delete" style="cursor:pointer;color:var(--bad)" onclick="bfStyleRemove(${Number(t.id)})">×</span>
-    </div></div>`).join("");
+    <div class="gl-c cat mono" title="${esc(t.fingerprint || "")}">${esc(shorten(t.fingerprint || "—", 12))}</div>
+    <div class="gl-c x">
+      <button type="button" class="row-action" aria-label="Edit style #${Number(t.id)}" title="Edit" onclick="bfStyleEdit(${Number(t.id)})">✎</button>
+      <button type="button" class="row-action danger" aria-label="Delete style #${Number(t.id)}" title="Delete" onclick="bfStyleRemove(${Number(t.id)})">×</button>
+    </div>
+  </div>`).join("");
   box.innerHTML = `<div class="gl-head"><div>ID</div><div>Target</div><div>Scope</div><div>Fingerprint</div><div></div></div>${rows}
-    <div class="gl-foot">${st.items.length} sheet${st.items.length === 1 ? "" : "s"} stored</div>`;
+    <div class="gl-foot">${visible.length} of ${st.items.length} sheet${st.items.length === 1 ? "" : "s"} stored</div>`;
 }
 function syncStyleEditor() {
   const ed = App.styles.editor; if (!ed) return;
@@ -2003,7 +2759,7 @@ function bfStylePickScope(kind) {
   else if (kind !== "global" && !ed.scopeId) ed.content = ed.content.replace(/^\s*kind\s*=\s*"global"\s*$/m, `kind = "${kind}"`);
   renderStyles($("#stage"));
 }
-function bfStyleCancelEdit() { App.styles.editor = freshStyleEditor(); loadStyles(); renderStyles($("#stage")); }
+function bfStyleCancelEdit() { App.styles.editor = freshStyleEditor(); renderStyles($("#stage")); }
 function bfStyleStartEdit(item) {
   App.styles.editor = {
     targetLanguage: item.target_language, scope: item.scope || "global",
@@ -2024,88 +2780,117 @@ async function bfStyleEdit(id) {
 function stylePayloadFromForm() {
   syncStyleEditor();
   const ed = App.styles.editor;
-  const payload = {
-    target_language: ed.targetLanguage,
-    content_toml: ed.content,
-    scope: ed.scope,
-  };
+  const payload = { target_language: ed.targetLanguage, content_toml: ed.content, scope: ed.scope };
   if (ed.scope !== "global") payload.scope_id = ed.scopeId;
   return payload;
 }
 async function bfStyleAdd() {
   const status = $("#st_status"), payload = stylePayloadFromForm();
-  if (!payload.target_language) { status.textContent = "choose a target language"; return; }
-  if (!payload.content_toml.trim()) { status.textContent = "paste or generate the TOML content"; return; }
-  status.textContent = "saving…";
+  if (!payload.target_language) { status.textContent = "Choose a target language."; return; }
+  if (!payload.content_toml.trim()) { status.textContent = "Paste TOML content or click Insert starter TOML template."; return; }
+  status.textContent = "Saving…";
   try {
-    const r = await bfFetch("/api/styles", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const r = await bfFetch("/api/styles", { method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(payload) });
     const j = await r.json();
-    if (!r.ok) { status.textContent = j.error || "could not save the style sheet"; return; }
-    status.textContent = ""; App.styles.editor = freshStyleEditor(payload.target_language);
-    loadStyles();
-  } catch (e) { status.textContent = "could not save the style sheet"; }
+    if (!r.ok) { status.textContent = j.error || "Could not save style sheet."; return; }
+    App.styles.editor = freshStyleEditor(payload.target_language);
+    renderStyles($("#stage"));
+  } catch (e) { status.textContent = "Could not save style sheet."; }
 }
 async function bfStyleSave() {
   const ed = App.styles.editor, status = $("#st_status");
   if (!ed || !ed.editing) return;
   const payload = stylePayloadFromForm();
-  if (!payload.content_toml.trim()) { status.textContent = "the TOML content is required"; return; }
-  status.textContent = "saving…";
+  if (!payload.content_toml.trim()) { status.textContent = "TOML content is required."; return; }
+  status.textContent = "Saving…";
   try {
     const body = { content_toml: payload.content_toml };
     if (payload.target_language) body.target_language = payload.target_language;
-    const r = await bfFetch(`/api/styles/${encodeURIComponent(ed.editing)}`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const r = await bfFetch(`/api/styles/${encodeURIComponent(ed.editing)}`, { method:"PUT", headers:{"content-type":"application/json"}, body:JSON.stringify(body) });
     const j = await r.json();
-    if (!r.ok) { status.textContent = j.error || "could not save the style sheet"; return; }
-    status.textContent = ""; App.styles.editor = freshStyleEditor(payload.target_language);
-    loadStyles();
-  } catch (e) { status.textContent = "could not save the style sheet"; }
+    if (!r.ok) { status.textContent = j.error || "Could not save style sheet."; return; }
+    App.styles.editor = freshStyleEditor(payload.target_language);
+    renderStyles($("#stage"));
+  } catch (e) { status.textContent = "Could not save style sheet."; }
 }
 async function bfStyleRemove(id) {
-  const status = $("#st_status"); if (status) status.textContent = "deleting…";
+  const status = $("#st_status"); if (status) status.textContent = "Deleting…";
   try {
-    const r = await bfFetch(`/api/styles/${id}`, { method: "DELETE" });
+    const r = await bfFetch(`/api/styles/${id}`, { method:"DELETE" });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) { status.textContent = j.error || "delete failed"; return; }
+    if (!r.ok) { status.textContent = j.error || "Delete failed."; return; }
     if (status) status.textContent = "";
     loadStyles();
-  } catch (e) { if (status) status.textContent = "delete failed"; }
+  } catch (e) { if (status) status.textContent = "Delete failed."; }
 }
 
 /* ---------------- Entities (store CRUD parity with `bookforge entities`) ---------------- */
-function freshEntityEditor() { return { editing: null, scope: "global", scopeId: "" }; }
+function freshEntityEditor() {
+  const langs = App.options.languages || [];
+  return {
+    editing: null, scope: "global", scopeId: "",
+    source: "", target: "", gender: "", role: "", notes: "",
+    sourceLang: langs.includes("English") ? "English" : "",
+    targetLang: langs.includes("Italian") ? "Italian" : "",
+  };
+}
+function syncEntityEditor() {
+  const ed = App.entities && App.entities.editor; if (!ed) return;
+  const val = sel => { const el = $(sel); return el ? el.value : null; };
+  if (val("#en_source") !== null) ed.source = val("#en_source");
+  if (val("#en_target") !== null) ed.target = val("#en_target");
+  if (val("#en_gender") !== null) ed.gender = val("#en_gender");
+  if (val("#en_role") !== null) ed.role = val("#en_role");
+  if (val("#en_notes") !== null) ed.notes = val("#en_notes");
+  if (val("#en_source_lang") !== null) ed.sourceLang = val("#en_source_lang");
+  if (val("#en_target_lang") !== null) ed.targetLang = val("#en_target_lang");
+  if (val("#en_scope") !== null) ed.scope = val("#en_scope");
+  if (val("#en_scope_id") !== null) ed.scopeId = val("#en_scope_id");
+  else if (ed.scope === "global") ed.scopeId = "";
+}
+function bfEntityPickScope(kind) {
+  syncEntityEditor();
+  App.entities.editor.scope = kind;
+  if (kind === "global") App.entities.editor.scopeId = "";
+  renderEntities($("#stage"));
+}
 function renderEntities(stage) {
   if (!App.entities) App.entities = { editor: freshEntityEditor(), items: [] };
   const ed = App.entities.editor;
   const langOpts = (App.options.languages || []).map(l => `<option value="${esc(l)}">`).join("");
-  const title = ed.editing ? `Editing entity #${ed.editing}` : "Add an entity";
   stage.innerHTML = `<div class="wrap">
-    <div class="pagehead"><div><h1>Entities</h1><p>Name-level guidance: how recurring characters, places and objects render across scopes and books.</p></div></div>
-    <div class="gl-add" style="flex-wrap:wrap">
-      <input class="inp" id="en_source" placeholder="Source name (e.g. Frodo Baggins)" style="max-width:240px">
-      <span style="color:var(--faint)">→</span>
-      <input class="inp" id="en_target" placeholder="Rendered name" style="max-width:240px">
-      <select class="inp" id="en_gender" style="max-width:130px"><option value="">gender —</option>${GL_GENDERS.filter(Boolean).map(g => `<option value="${g}">${g}</option>`).join("")}</select>
-      <input class="inp" id="en_role" placeholder="Role (optional)" style="max-width:180px">
-      <input class="inp" id="en_notes" placeholder="Notes (optional)" style="flex-basis:46%">
-      <input class="inp" id="en_source_lang" list="entlangs" placeholder="Source language" style="max-width:170px" value="${esc(App.options.languages?.includes("English") ? "English" : "")}">
-      <input class="inp" id="en_target_lang" list="entlangs" placeholder="Target language" style="max-width:170px" value="${esc(App.options.languages?.includes("Italian") ? "Italian" : "")}">
-      <select class="inp" id="en_scope" style="max-width:130px">${STYLE_SCOPE_KINDS.map(([k, l]) => `<option value="${k}" ${ed.scope === k ? "selected" : ""}>${l}</option>`).join("")}</select>
-      ${ed.scope !== "global" ? `<input class="inp" id="en_scope_id" placeholder="${ed.scope === "book" ? "Book id" : "Series id"} (required)" style="max-width:170px" value="${esc(ed.scopeId || "")}">` : ""}
-      <span class="grow"></span>${ed.editing ? `<button class="btn btn-primary" onclick="bfEntitySave()">Save changes</button><button class="btn btn-ghost" onclick="bfEntityCancelEdit()">Cancel</button>` : `<button class="btn btn-primary" onclick="bfEntityAdd()">Add entity</button>`}
-      <div class="keyline" style="flex-basis:100%;margin-top:6px">${esc(title)}</div>
+    <div class="pagehead"><div><h1>Entities</h1><p>Keep recurring characters, places, grammatical gender, and roles consistent across chapters and series.</p></div></div>
+    <div class="kb-card">
+      <div class="kb-card-head"><span class="kb-card-title">${ed.editing ? `Editing entity #${esc(String(ed.editing))}` : "New entity"}</span></div>
+      <div class="kb-form-grid">
+        <div><label class="field-label" for="en_source">Source name</label><input class="inp" id="en_source" placeholder="e.g. Frodo Baggins" value="${esc(ed.source || "")}" ${ed.editing ? "disabled" : ""}></div>
+        <div><label class="field-label" for="en_target">Rendered name</label><input class="inp" id="en_target" placeholder="e.g. Frodo Baggins" value="${esc(ed.target || "")}"></div>
+        <div><label class="field-label" for="en_gender">Gender</label><select class="inp" id="en_gender"><option value="">Unspecified</option>${GL_GENDERS.filter(Boolean).map(g => `<option value="${g}" ${ed.gender === g ? "selected" : ""}>${g}</option>`).join("")}</select></div>
+        <div><label class="field-label" for="en_role">Role (optional)</label><input class="inp" id="en_role" placeholder="e.g. protagonist" value="${esc(ed.role || "")}"></div>
+        <div><label class="field-label" for="en_source_lang">Source language</label><input class="inp" id="en_source_lang" list="entlangs" placeholder="Source language" value="${esc(ed.sourceLang || "")}" ${ed.editing ? "disabled" : ""}></div>
+        <div><label class="field-label" for="en_target_lang">Target language</label><input class="inp" id="en_target_lang" list="entlangs" placeholder="Target language" value="${esc(ed.targetLang || "")}" ${ed.editing ? "disabled" : ""}></div>
+        <div><label class="field-label" for="en_scope">Scope</label><select class="inp" id="en_scope" onchange="bfEntityPickScope(this.value)" ${ed.editing ? "disabled" : ""}>${STYLE_SCOPE_KINDS.map(([k, l]) => `<option value="${k}" ${ed.scope === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+        ${ed.scope !== "global" ? `<div><label class="field-label" for="en_scope_id">${ed.scope === "book" ? "Book ID" : "Series ID"}</label><input class="inp" id="en_scope_id" placeholder="Required scope identifier" value="${esc(ed.scopeId || "")}" ${ed.editing ? "disabled" : ""}></div>` : ""}
+      </div>
+      <div style="margin-top:12px">
+        <label class="field-label" for="en_notes">Notes (optional)</label>
+        <input class="inp" id="en_notes" placeholder="Pronunciation, honorifics, or disambiguation notes" value="${esc(ed.notes || "")}">
+      </div>
+      <div class="kb-form-foot">
+        <span class="gl-status" id="en_status" style="margin:0"></span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${ed.editing ? `<button type="button" class="btn btn-ghost" onclick="bfEntityCancelEdit()">Cancel</button><button type="button" class="btn btn-primary" onclick="bfEntitySave()">Save changes</button>`
+            : `<button type="button" class="btn btn-primary" onclick="bfEntityAdd()">Add entity</button>`}
+        </div>
+      </div>
     </div>
     <datalist id="entlangs">${langOpts}</datalist>
-    <div class="gl-status" id="en_status"></div>
-    <div class="gl-table" id="en_table"><div class="empty" style="margin-top:20px">Loading…</div></div></div>`;
+    <div class="kb-toolbar">
+      <p class="sectlabel" style="margin:0">Stored entities</p>
+      <div class="kb-search"><input class="inp" type="search" aria-label="Filter entities" placeholder="Filter by name, role, or language…" value="${esc(App.entitiesQuery || "")}" oninput="App.entitiesQuery=this.value;drawEntitiesTable()"></div>
+    </div>
+    <div class="gl-table kb-entities" id="en_table"><div class="empty" style="margin:24px auto">Loading…</div></div>
+  </div>`;
   loadEntities();
 }
 async function loadEntities() {
@@ -2116,33 +2901,38 @@ async function loadEntities() {
 }
 function drawEntitiesTable() {
   const en = App.entities, box = $("#en_table"); if (!box) return;
-  if (!en.items.length) { box.innerHTML = `<div class="empty" style="margin-top:20px">No entities stored yet.</div>`; return; }
-  const rows = en.items.map(t => `<div class="gl-row">
-    <div class="gl-c s mono">${esc(String(t.id))}</div>
-    <div class="gl-c s">${esc(t.source)}</div><div class="gl-c t">${esc(t.target)}</div>
-    <div class="gl-c cat">${esc(t.gender || "")}${t.role ? ` · ${esc(t.role)}` : ""}</div>
+  const q = (App.entitiesQuery || "").trim().toLowerCase();
+  const visible = en.items.filter(t => !q || `${t.source} ${t.target} ${t.role || ""} ${t.source_language} ${t.target_language}`.toLowerCase().includes(q));
+  if (!en.items.length) { box.innerHTML = `<div class="empty" style="margin:26px auto">No entities stored yet.</div>`; return; }
+  if (!visible.length) { box.innerHTML = `<div class="empty" style="margin:26px auto">No matching entities.</div>`; return; }
+  const rows = visible.map(t => `<div class="gl-row">
+    <div class="gl-c s mono">#${esc(String(t.id))}</div>
+    <div class="gl-c s">${esc(t.source)}</div>
+    <div class="gl-c t">${esc(t.target)}</div>
+    <div class="gl-c cat">${esc([t.gender, t.role].filter(Boolean).join(" · ") || "—")}</div>
     <div class="gl-c cat">${esc(t.source_language)} → ${esc(t.target_language)}</div>
-    <div class="gl-c x" style="display:flex;gap:10px">
-      <span title="Edit" style="cursor:pointer" onclick="bfEntityEdit(${Number(t.id)})">✎</span>
-      <span title="Delete" style="cursor:pointer;color:var(--bad)" onclick="bfEntityRemove(${Number(t.id)})">×</span>
-    </div></div>`).join("");
+    <div class="gl-c x">
+      <button type="button" class="row-action" aria-label="Edit entity ${esc(t.source)}" title="Edit" onclick="bfEntityEdit(${Number(t.id)})">✎</button>
+      <button type="button" class="row-action danger" aria-label="Delete entity ${esc(t.source)}" title="Delete" onclick="bfEntityRemove(${Number(t.id)})">×</button>
+    </div>
+  </div>`).join("");
   box.innerHTML = `<div class="gl-head"><div>ID</div><div>Source</div><div>Rendered</div><div>Gender · Role</div><div>Languages</div><div></div></div>${rows}
-    <div class="gl-foot">${en.items.length} entit${en.items.length === 1 ? "y" : "ies"} stored</div>`;
+    <div class="gl-foot">${visible.length} of ${en.items.length} entit${en.items.length === 1 ? "y" : "ies"} stored</div>`;
 }
 function entityEditorOpen(id) {
   const item = (App.entities.items || []).find(row => Number(row.id) === Number(id));
   if (!item) return false;
-  Object.assign(App.entities.editor, { editing: id, scope: item.scope || "global", scopeId: item.scope_id || "" });
+  App.entities.editor = {
+    editing: id, scope: item.scope || "global", scopeId: item.scope_id || "",
+    source: item.source || "", target: item.target || "",
+    gender: item.gender || "", role: item.role || "", notes: item.notes || "",
+    sourceLang: item.source_language || "", targetLang: item.target_language || "",
+  };
   renderEntities($("#stage"));
-  const set = (sel, value) => { const el = $(sel); if (el) el.value = value == null ? "" : value; };
-  set("#en_source", item.source); set("#en_target", item.target);
-  set("#en_gender", item.gender || ""); set("#en_role", item.role || ""); set("#en_notes", item.notes || "");
-  set("#en_source_lang", item.source_language); set("#en_target_lang", item.target_language);
-  set("#en_scope", item.scope || "global"); set("#en_scope_id", item.scope_id || "");
   return true;
 }
 function bfEntityEdit(id) { if (!entityEditorOpen(id)) { const status = $("#en_status"); if (status) status.textContent = "reloading…"; loadEntities().then(() => entityEditorOpen(id)); } }
-function bfEntityCancelEdit() { App.entities.editor = freshEntityEditor(); loadEntities().then(() => renderEntities($("#stage"))); }
+function bfEntityCancelEdit() { App.entities.editor = freshEntityEditor(); renderEntities($("#stage")); }
 function entityPayloadFromForm(requireIdentity) {
   const value = sel => { const el = $(sel); return el ? el.value.trim() : ""; };
   const payload = {
@@ -2162,52 +2952,47 @@ function entityPayloadFromForm(requireIdentity) {
 }
 async function bfEntityAdd() {
   const status = $("#en_status"), payload = entityPayloadFromForm(true);
-  if (!payload.source_name || !payload.target_name) { status.textContent = "enter both names"; return; }
-  if (!payload.source_language || !payload.target_language) { status.textContent = "enter the language pair"; return; }
-  if (payload.scope !== "global" && !payload.scope_id) { status.textContent = `${payload.scope} scope needs an id`; return; }
-  status.textContent = "saving…";
+  if (!payload.source_name || !payload.target_name) { status.textContent = "Enter both source and rendered names."; return; }
+  if (!payload.source_language || !payload.target_language) { status.textContent = "Enter the language pair."; return; }
+  if (payload.scope !== "global" && !payload.scope_id) { status.textContent = `${payload.scope} scope needs an ID.`; return; }
+  status.textContent = "Saving…";
   try {
-    const r = await bfFetch("/api/entities", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const r = await bfFetch("/api/entities", { method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(payload) });
     const j = await r.json();
-    if (!r.ok) { status.textContent = j.error || "could not save the entity"; return; }
-    status.textContent = ""; loadEntities();
-  } catch (e) { status.textContent = "could not save the entity"; }
+    if (!r.ok) { status.textContent = j.error || "Could not save entity."; return; }
+    App.entities.editor = freshEntityEditor();
+    renderEntities($("#stage"));
+  } catch (e) { status.textContent = "Could not save entity."; }
 }
 async function bfEntitySave() {
   const ed = App.entities.editor, status = $("#en_status");
   if (!ed || !ed.editing) return;
   const payload = entityPayloadFromForm(false);
-  if (!payload.target_name) { status.textContent = "the rendered name is required"; return; }
-  status.textContent = "saving…";
+  if (!payload.target_name) { status.textContent = "The rendered name is required."; return; }
+  status.textContent = "Saving…";
   try {
-    const r = await bfFetch(`/api/entities/${encodeURIComponent(ed.editing)}`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const r = await bfFetch(`/api/entities/${encodeURIComponent(ed.editing)}`, { method:"PUT", headers:{"content-type":"application/json"}, body:JSON.stringify(payload) });
     const j = await r.json();
-    if (!r.ok) { status.textContent = j.error || "could not save the entity"; return; }
-    status.textContent = ""; bfEntityCancelEdit();
-  } catch (e) { status.textContent = "could not save the entity"; }
+    if (!r.ok) { status.textContent = j.error || "Could not save entity."; return; }
+    App.entities.editor = freshEntityEditor();
+    renderEntities($("#stage"));
+  } catch (e) { status.textContent = "Could not save entity."; }
 }
 async function bfEntityRemove(id) {
-  const status = $("#en_status"); if (status) status.textContent = "deleting…";
+  const status = $("#en_status"); if (status) status.textContent = "Deleting…";
   try {
-    const r = await bfFetch(`/api/entities/${id}`, { method: "DELETE" });
+    const r = await bfFetch(`/api/entities/${id}`, { method:"DELETE" });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) { status.textContent = j.error || "delete failed"; return; }
+    if (!r.ok) { status.textContent = j.error || "Delete failed."; return; }
     if (status) status.textContent = "";
     loadEntities();
-  } catch (e) { if (status) status.textContent = "delete failed"; }
+  } catch (e) { if (status) status.textContent = "Delete failed."; }
 }
 
 /* ---------------- boot ---------------- */
 async function loadOptions() {
-  try { const r = await bfFetch("/api/options");
+  try {
+    const r = await bfFetch("/api/options");
     if (r.ok) App.options = await r.json();
     else if (r.status === 401) bfSignedOut();
   } catch (e) {}
@@ -2221,10 +3006,10 @@ async function loadProviderStatus() {
 }
 async function boot() {
   applyTheme();
+  applyShellState();
   App.audioSelected = localStorage.getItem("bf-audiobook-id");
   await Promise.all([loadOptions(), loadProviderStatus()]);
   render();
-  // Keep the library list live while it's on screen (statuses/progress advance).
   setInterval(() => { if (App.screen === "library") loadLibraryJobs(); }, 4000);
 }
 boot();

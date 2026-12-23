@@ -524,3 +524,130 @@ test('validation view distinguishes pre-existing source EPUBCheck errors from ne
   assert.ok(html.includes('1 new EPUBCheck regression detected (1 pre-existing error in source EPUB)'), html);
   assert.ok(html.includes('<div class="v bad">1</div><div class="l">New errors</div>'), html);
 });
+
+test('first-visit theme follows prefers-color-scheme and persists toggles', async () => {
+  const stored = new Map();
+  const nodes = new Map();
+  const node = () => ({ innerHTML: '', textContent: '', style: {}, classList: { toggle() {}, add() {}, remove() {} }, setAttribute() {}, querySelector() { return null; } });
+  for (const id of ['#stage', '#grid', '#nav', '#sun', '#moon']) nodes.set(id, node());
+  const ctx = vm.createContext({
+    console, URL, URLSearchParams, FormData, Blob, encodeURIComponent, AbortController, TextDecoder,
+    window: { matchMedia: q => ({ matches: q === '(prefers-color-scheme: dark)' }), addEventListener() {} },
+    document: { querySelector: id => nodes.get(id) || null, querySelectorAll: () => [], documentElement: node(), createElement: node, body: { appendChild() {} } },
+    localStorage: { getItem: k => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v), removeItem: k => stored.delete(k) },
+    location: { replace() {} },
+    setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
+    fetch: async () => ({ ok: true, json: async () => [] }),
+  });
+  await vm.runInContext(source, ctx);
+  assert.equal(vm.runInContext('App.theme', ctx), 'dark');
+  ctx.bfTheme();
+  assert.equal(vm.runInContext('App.theme', ctx), 'light');
+  assert.equal(stored.get('bf-theme'), 'light');
+});
+
+test('library prefers OPF book_title and supports search and status filters', async () => {
+  const d = await dashboard();
+  d.respond(url => ({
+    ok: true,
+    json: async () => url === '/api/jobs'
+      ? [
+          { id: 'j1', book_title: 'After Work', input_path: '/tmp/After_Work_z_library_sk.epub', status: 'needs_review', provider: 'deepseek', model: 'deepseek-flash', source_lang: 'English', target_lang: 'Italian', done: 24, total_segments: 24, needs_review: 5, failed: 0 },
+          { id: 'j2', book_title: 'Donare la morte', input_path: '/tmp/Donare.epub', status: 'succeeded', provider: 'deepseek', model: 'deepseek-flash', source_lang: 'Italian', target_lang: 'Japanese', done: 15, total_segments: 15, needs_review: 0, failed: 0 },
+        ]
+      : [{ id: 'a1', title: 'Audio Edition', status: 'succeeded', completed_chunks: 4, total_chunks: 4, chapters: 2 }],
+  }));
+  await d.context.loadLibraryJobs();
+  let html = d.nodes.get('#grid').innerHTML;
+  assert.ok(html.includes('<div class="book-title">After Work</div>'));
+  assert.ok(!html.includes('z_library_sk'));
+  assert.ok(html.includes('Needs review'));
+
+  d.context.bfLibFilter('review');
+  html = d.nodes.get('#grid').innerHTML;
+  assert.ok(html.includes('After Work'));
+  assert.ok(!html.includes('Donare la morte'));
+  assert.ok(!html.includes('Audio Edition'));
+
+  d.context.bfLibFilter('all');
+  d.context.bfLibSearch('japanese');
+  html = d.nodes.get('#grid').innerHTML;
+  assert.ok(html.includes('Donare la morte'));
+  assert.ok(!html.includes('After Work'));
+});
+
+test('wizard quality presets set distinct profile/QA/context and gate missing file', async () => {
+  const d = await dashboard();
+  d.nodes.set('#wizbody', { innerHTML: '', textContent: '' });
+  d.nodes.set('#launchstatus', { innerHTML: '', textContent: '', classList: { toggle() {} } });
+  d.run('App.screen = "wizard"; App.wizard = freshWizard();');
+  d.context.bfWizGo(2);
+  assert.equal(d.run('App.wizard.step'), 0, 'cannot jump past step 0 without a file');
+
+  d.context.bfPickTier('economy');
+  assert.equal(d.run('App.wizard.profile'), 'fastest');
+  assert.equal(d.run('App.wizard.qa'), 'off');
+  assert.equal(d.run('App.wizard.context'), 1);
+
+  d.context.bfPickTier('finest');
+  assert.equal(d.run('App.wizard.profile'), 'safe');
+  assert.equal(d.run('App.wizard.qa'), 'all');
+  assert.equal(d.run('App.wizard.context'), 5);
+});
+
+test('review strips inline markers from sidebar previews, aligns paired blocks, and groups repeated pre-existing validation errors', async () => {
+  const d = await dashboard();
+  d.run('App.selected = "job_rev"; App.screen = "review"');
+  const doc = {
+    source_book_title: 'Clean Title',
+    source_language: 'English',
+    target_language: 'Italian',
+    totals: { estimated_cost_usd: 0.31 },
+    segments: [{
+      segment_id: 'seg_1',
+      chapter_id: 'ch1',
+      chapter_title: 'Chapter 1',
+      ordinal: 1,
+      status: 'needs_review',
+      flagged: false,
+      source_text: 'Hello <m1>world</m1>',
+      target_text: 'Ciao <m1>mondo</m1>',
+      soft_warnings: [{ kind: 'number_changed', message: '42 missing' }],
+      blocks: [{ block_id: 'b1', source_text: 'Hello <m1>world</m1>', target_text: 'Ciao <m1>mondo</m1>' }],
+    }],
+  };
+  d.respond(url => ({ ok: true, json: async () => url.endsWith('/review') ? doc : { id: 'job_rev', status: 'needs_review' } }));
+  await d.context.renderReview(d.nodes.get('#stage'));
+  const revHtml = d.nodes.get('#stage').innerHTML;
+  assert.ok(revHtml.includes('<div class="prev">Ciao mondo</div>'), 'sidebar preview must strip raw <m1> tags');
+  assert.ok(revHtml.includes('rev-pair'), 'review must render paired block rows');
+  assert.ok(revHtml.includes('1 quality finding in this segment'), 'warnings must surface at top of review pane');
+
+  // Grouped validation messages for >8 pre-existing occurrences.
+  const repeated = Array.from({ length: 12 }, (_, idx) => ({
+    severity: 'error', code: 'RSC-005', location: `text/part00${idx}.html(9,48)`, text: 'attribute epub:type not allowed',
+  }));
+  d.context.drawValidation({
+    epubcheck: {
+      ran: true, version: '5.3.0', status: 'pre_existing_errors', messages: repeated,
+      baseline: { source_path: 'src.epub', source_error_count: 12, pre_existing_error_count: 12, new_error_count: 0, new_errors: [] },
+    },
+    bookforge_validators: { status: 'valid', xml_valid: true, files_checked: 12, messages: [] },
+  });
+  const valHtml = d.nodes.get('#stage').innerHTML;
+  assert.ok(valHtml.includes('class="val-group"'), 'repeated pre-existing errors should group cleanly');
+  assert.ok(valHtml.includes('12 occurrences'));
+  assert.ok(valHtml.includes('Pre-existing'));
+});
+
+test('entities scope selector toggles scope ID input and preserves typed fields', async () => {
+  const d = await dashboard();
+  d.run('App.screen = "entities"; App.entities = { editor: freshEntityEditor(), items: [] };');
+  d.nodes.set('#en_source', { value: 'Frodo' });
+  d.nodes.set('#en_target', { value: 'Frodo' });
+  d.nodes.set('#en_scope', { value: 'series' });
+  d.context.bfEntityPickScope('series');
+  const html = d.nodes.get('#stage').innerHTML;
+  assert.ok(html.includes('id="en_scope_id"'), 'selecting series scope must render scope ID input');
+  assert.ok(html.includes('value="Frodo"'), 'switching scope must preserve typed entity name');
+});
