@@ -80,14 +80,35 @@ const LOGIN_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>BookForge dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BookForge — Sign in</title>
+<style>
+:root{--bg:#f6f3ec;--card:#ffffff;--soft:#f4efe4;--line:#e4dccb;--ink:#1f1a16;--muted:#665d53;--accent:#b86f18;--accentsoft:#fbf3e4;--accentline:#e6cca0;--serif:'Iowan Old Style','Palatino Linotype',Palatino,Georgia,serif;--sans:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--mono:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace}
+@media (prefers-color-scheme:dark){:root{--bg:#15120f;--card:#241f19;--soft:#1b1713;--line:#342d24;--ink:#f0e9de;--muted:#b6aa9a;--accent:#e08a52;--accentsoft:#2e2219;--accentline:#573d2a}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--ink);font:14px/1.6 var(--sans)}
+.auth-card{width:100%;max-width:460px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:34px 32px;box-shadow:0 12px 32px -16px rgba(24,18,12,.18)}
+.auth-kicker{font:600 11px var(--sans);text-transform:uppercase;letter-spacing:.08em;color:var(--accent);margin-bottom:8px}
+.auth-brand{font:600 30px/1.1 var(--serif);letter-spacing:-.015em;margin:0 0 8px;color:var(--ink)}
+.auth-lead{margin:0 0 22px;color:var(--muted);font-size:14.5px}
+.auth-box{background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin-bottom:18px}
+.auth-box p{margin:0 0 10px;color:var(--ink);font-size:13.5px}
+.auth-box p:last-child{margin-bottom:0;color:var(--muted)}
+code{font:500 12px/1.5 var(--mono);background:var(--accentsoft);border:1px solid var(--accentline);color:var(--ink);padding:2px 6px;border-radius:6px;word-break:break-all}
+.auth-foot{margin:0;font-size:12.5px;color:var(--muted)}
+</style>
 </head>
-<body style="font-family:system-ui,sans-serif;margin:4rem auto;max-width:36rem;line-height:1.5">
-<h1>BookForge dashboard</h1>
-<p>This dashboard is private.</p>
-<p>Open the sign-in link that <code>bookforge serve</code> printed in its terminal — it starts with
-<code>http://127.0.0.1:&lt;port&gt;/?token=…</code> and carries your one-time session link.</p>
-<p>If you started the server elsewhere, run <code>bookforge serve</code> again in a terminal you can see.</p>
+<body>
+<main class="auth-card">
+  <div class="auth-kicker">Local literary studio</div>
+  <h1 class="auth-brand">BookForge dashboard</h1>
+  <p class="auth-lead">This dashboard is private and bound to your local machine.</p>
+  <div class="auth-box">
+    <p>Open the one-time sign-in link that <code>bookforge serve</code> printed in its terminal:</p>
+    <p><code>http://127.0.0.1:&lt;port&gt;/?token=…</code></p>
+  </div>
+  <p class="auth-foot">If you started the server elsewhere, run <code>bookforge serve</code> again in a terminal you can see.</p>
+</main>
 </body>
 </html>"#;
 
@@ -97,13 +118,28 @@ const LOGIN_EXPIRED_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>BookForge dashboard — sign-in link expired</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BookForge — Sign-in link expired</title>
+<style>
+:root{--bg:#f6f3ec;--card:#ffffff;--soft:#fdf3df;--line:#e4dccb;--warn:#9f6110;--warnline:#ebd09c;--ink:#1f1a16;--muted:#665d53;--accent:#b86f18;--serif:'Iowan Old Style','Palatino Linotype',Palatino,Georgia,serif;--sans:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--mono:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace}
+@media (prefers-color-scheme:dark){:root{--bg:#15120f;--card:#241f19;--soft:#2e2517;--line:#342d24;--warn:#e5ad55;--warnline:#544225;--ink:#f0e9de;--muted:#b6aa9a;--accent:#e08a52}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--ink);font:14px/1.6 var(--sans)}
+.auth-card{width:100%;max-width:460px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:34px 32px;box-shadow:0 12px 32px -16px rgba(24,18,12,.18)}
+.auth-kicker{font:600 11px var(--sans);text-transform:uppercase;letter-spacing:.08em;color:var(--warn);margin-bottom:8px}
+.auth-brand{font:600 30px/1.1 var(--serif);letter-spacing:-.015em;margin:0 0 8px;color:var(--ink)}
+.auth-box{background:var(--soft);border:1px solid var(--warnline);border-radius:12px;padding:16px 18px;margin:18px 0;color:var(--ink);font-size:13.5px}
+code{font:500 12px/1.5 var(--mono);background:var(--card);border:1px solid var(--line);color:var(--ink);padding:2px 6px;border-radius:6px}
+.auth-foot{margin:0;font-size:13px;color:var(--muted)}
+</style>
 </head>
-<body style="font-family:system-ui,sans-serif;margin:4rem auto;max-width:36rem;line-height:1.5">
-<h1>BookForge dashboard</h1>
-<p>That sign-in link has expired — the link <code>bookforge serve</code> prints is only valid for
-the first five minutes the server is running.</p>
-<p>Run <code>bookforge serve</code> again in a terminal you can see and open the fresh link it prints.</p>
+<body>
+<main class="auth-card">
+  <div class="auth-kicker">Session link expired</div>
+  <h1 class="auth-brand">BookForge dashboard</h1>
+  <div class="auth-box">That sign-in link has expired — the link <code>bookforge serve</code> prints is only valid for the first five minutes the server is running.</div>
+  <p class="auth-foot">Run <code>bookforge serve</code> again in a terminal you can see and open the fresh link it prints.</p>
+</main>
 </body>
 </html>"#;
 

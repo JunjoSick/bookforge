@@ -143,6 +143,7 @@ const LANGUAGE_OPTIONS: &[&str] = &[
 
 const MOCK_MODELS: &[&str] = &["mock-identity", "mock-prefix-target", "mock-uppercase"];
 const DEEPSEEK_MODELS: &[&str] = &[
+    "deepseek-flash",
     "deepseek-v4-flash",
     "deepseek-v4-pro",
     "deepseek-chat",
@@ -150,12 +151,13 @@ const DEEPSEEK_MODELS: &[&str] = &[
 ];
 const OPENROUTER_MODELS: &[&str] = &[
     "openrouter/auto",
+    "deepseek/deepseek-flash",
     "deepseek/deepseek-v4-flash",
     "google/gemini-2.5-flash-lite",
     "google/gemini-2.5-flash",
 ];
 const OPENAI_COMPATIBLE_MODELS: &[&str] = &["gpt-4o-mini", "gpt-4o"];
-const DASHBOARD_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; img-src 'self' data:; media-src 'self'; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'";
+const DASHBOARD_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'";
 
 /// Monotonic suffix for launch tags and estimate temp files, so two uploads
 /// landing in the same millisecond never collide on a path (and delete each

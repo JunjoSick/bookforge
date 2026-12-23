@@ -5968,3 +5968,52 @@ async fn incompatible_snapshot_rejected_without_mutation_across_dashboard_and_cl
     assert_eq!(seg_b.status, "failed");
     assert_eq!(seg_b.error.as_deref(), Some("keep diagnostic"));
 }
+
+#[tokio::test]
+async fn dashboard_jobs_expose_epub_book_title_source_lang_and_detail_summary() {
+    let fixture = build_mutation_fixture();
+    let router = dashboard_router(test_state_with_store(
+        &fixture.session,
+        fixture.store_path.clone(),
+    ));
+
+    let list_resp = get_route_with_token(&router, "/api/jobs", Some(&fixture.session)).await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let jobs = response_json(list_resp).await;
+    let listed = jobs
+        .as_array()
+        .and_then(|arr| arr.iter().find(|item| item["id"] == fixture.job_id))
+        .expect("fixture job must appear in /api/jobs");
+    assert_eq!(listed["book_title"], json!("Serve Fixture"));
+    assert_eq!(listed["source_lang"], json!("English"));
+
+    let detail_resp = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail = response_json(detail_resp).await;
+    assert_eq!(detail["book_title"], json!("Serve Fixture"));
+    assert_eq!(detail["summary"]["total_segments"], json!(3));
+    assert_eq!(detail["summary"]["done"], json!(3));
+}
+
+#[test]
+fn dashboard_options_include_deepseek_flash_and_csp_allows_blob_audio() {
+    let options = dashboard_options_payload();
+    let deepseek = options
+        .providers
+        .iter()
+        .find(|p| p.id == "deepseek")
+        .expect("deepseek provider must exist");
+    assert!(
+        deepseek.models.contains(&"deepseek-flash"),
+        "deepseek presets should include deepseek-flash"
+    );
+    assert!(
+        DASHBOARD_CONTENT_SECURITY_POLICY.contains("media-src 'self' blob:"),
+        "CSP must allow blob: audio playback for authenticated audiobook previews"
+    );
+}
