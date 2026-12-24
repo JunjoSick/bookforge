@@ -1297,6 +1297,7 @@ fn translate_args_with_preset(
         validate_output: false,
         strict_epubcheck: false,
         book_id: None,
+        auto_bible: false,
         series_id: None,
         glossary: Vec::new(),
         glossary_budget_tokens: 800,

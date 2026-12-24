@@ -108,6 +108,12 @@ pub struct TranslateArgs {
     #[arg(long)]
     pub book_id: Option<String>,
 
+    /// Automatically run a 1-call pre-flight Book Bible pass before translating
+    /// Segment 1 (generates and binds book-scoped entities, glossary, and style
+    /// sheet under `--book-id` or a deterministic hash ID).
+    #[arg(long, default_value_t = false)]
+    pub auto_bible: bool,
+
     #[arg(long)]
     pub series_id: Option<String>,
 

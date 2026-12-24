@@ -201,6 +201,7 @@ const CORRECT_BATCH_TEMPLATE_SOURCE: &str = include_str!("../prompts/correct_bat
 const EDITORIAL_CONSISTENCY_TEMPLATE_SOURCE: &str =
     include_str!("../prompts/editorial_consistency.v1.md");
 const EDITORIAL_AUDIT_TEMPLATE_SOURCE: &str = include_str!("../prompts/editorial_audit.v1.md");
+const BOOK_BIBLE_TEMPLATE_SOURCE: &str = include_str!("../prompts/book_bible.v1.md");
 
 #[derive(Debug, Clone)]
 pub struct PromptLibrary {
@@ -221,6 +222,7 @@ pub struct PromptLibrary {
     pub correct_batch: PromptTemplate,
     pub editorial_consistency: PromptTemplate,
     pub editorial_audit: PromptTemplate,
+    pub book_bible: PromptTemplate,
 }
 
 impl PromptLibrary {
@@ -307,6 +309,8 @@ impl PromptLibrary {
         let editorial_audit =
             PromptTemplate::parse("editorial_audit", "v1", EDITORIAL_AUDIT_TEMPLATE_SOURCE)
                 .expect("embedded editorial audit template must parse");
+        let book_bible = PromptTemplate::parse("book_bible", "v1", BOOK_BIBLE_TEMPLATE_SOURCE)
+            .expect("embedded book bible template must parse");
 
         Self {
             plain,
@@ -326,6 +330,7 @@ impl PromptLibrary {
             correct_batch,
             editorial_consistency,
             editorial_audit,
+            book_bible,
         }
     }
 }

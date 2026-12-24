@@ -156,6 +156,23 @@ const REASONING_MODES = [
   { id:"high",   label:"High" },
 ];
 
+function freshBookBible() {
+  return {
+    loading: false,
+    saving: false,
+    error: "",
+    notice: "",
+    tab: "entities",
+    scope: "book",
+    data: null,
+    entities: [],
+    glossary: [],
+    style: null,
+    approved: false,
+    savedCounts: null,
+  };
+}
+
 function freshWizard() {
   const rec = QUALITY.find(q => q.id === "balanced") || QUALITY[0];
   const opt = providerOption(rec.provider);
@@ -166,6 +183,7 @@ function freshWizard() {
     provider:rec.provider, model, profile:rec.profile, reasoning:"auto",
     advancedOpen:false, modelSearch:"", modelTab:"all",
     concurrency:4, qa:rec.qa, context:rec.context, validate:false,
+    bookId:"", bible:freshBookBible(),
     apiKey:"", baseUrl:"", estimate:null, status:"" };
 }
 
@@ -816,7 +834,7 @@ function renderWizBody() {
 
 function wizardEstimateKey(w) {
   if (!w) return "";
-  return [w.fileName || "", w.from || "", w.to || "", w.profile || "", w.provider || "", w.model || "", w.reasoning || "auto", w.qa || "", w.doubleCheckMode || "off", String(w.context ?? "")].join("\u001f");
+  return [w.fileName || "", w.from || "", w.to || "", w.profile || "", w.provider || "", w.model || "", w.reasoning || "auto", w.qa || "", w.doubleCheckMode || "off", String(w.context ?? ""), w.bookId || ""].join("\u001f");
 }
 function invalidateWizardEstimate() {
   App.estimateRequest += 1;
@@ -845,6 +863,7 @@ function bfPickFile(input) {
   const f = input.files && input.files[0];
   if (!f) return;
   App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.fileSize = f.size || 0; App.wizard.status = "";
+  App.wizard.bookId = ""; App.wizard.bible = freshBookBible();
   invalidateWizardEstimate();
   renderWizard($("#stage"));
 }
@@ -862,12 +881,14 @@ function bfDropFile(e) {
   const f = bfDroppedEpub(e);
   if (!f) { toastWiz("Please drop an EPUB (.epub) file."); return; }
   App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.fileSize = f.size || 0; App.wizard.status = "";
+  App.wizard.bookId = ""; App.wizard.bible = freshBookBible();
   invalidateWizardEstimate();
   renderWizard($("#stage"));
 }
-function bfSwapLangs() { syncWizInputs(); const w = App.wizard; const t = w.from; w.from = w.to; w.to = t; invalidateWizardEstimate(); renderWizBody(); }
+function bfSwapLangs() { syncWizInputs(); const w = App.wizard; const t = w.from; w.from = w.to; w.to = t; w.bookId = ""; w.bible = freshBookBible(); invalidateWizardEstimate(); renderWizBody(); }
 function bfPickTo(name) {
   syncWizInputs(); App.wizard.to = name;
+  App.wizard.bookId = ""; App.wizard.bible = freshBookBible();
   if (name.toLowerCase() === "toki pona" && App.wizard.qa === "suspicious") App.wizard.qa = "off";
   invalidateWizardEstimate();
   renderWizBody();
@@ -1198,6 +1219,7 @@ function renderReviewStep(body) {
   body.innerHTML = `
     <div class="facts">${facts.map(f => `<div class="fact"><div class="k">${esc(f.k)}</div><div class="v ${f.mono ? "mono" : ""}"${f.id ? ` id="${f.id}"` : ""}>${esc(f.v)}</div></div>`).join("")}</div>
     <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
+    ${buildWizardBookBibleHtml(w)}
     <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen ? "true" : "false"}" onclick="bfToggleAdvanced()">
       <span><span style="color:var(--accent)">⚙</span> Advanced — provider, searchable model catalog, reasoning, concurrency, QA, context, validation</span>
       <span>${w.advancedOpen ? "▾" : "▸"}</span>
@@ -1352,6 +1374,251 @@ function bfPickWizardReviewerReasoning(mode) {
   renderReviewStep($("#wizbody"));
 }
 
+/* ---------------- Pre-Translation Book Bible (Wizard Step 4) ---------------- */
+function ensureWizardBible(w) {
+  if (!w.bible) w.bible = freshBookBible();
+  return w.bible;
+}
+function buildWizardBookBibleHtml(w) {
+  const b = ensureWizardBible(w);
+  const entChecked = (b.entities || []).filter(e => e.checked && e.source_name.trim() && e.target_name.trim()).length;
+  const glChecked = (b.glossary || []).filter(g => g.checked && g.source_text.trim() && g.target_text.trim()).length;
+  const hasStyle = Boolean(b.style && Object.values(b.style).some(v => Array.isArray(v) ? v.length > 0 : Boolean(v)));
+  const badgeHtml = b.approved && w.bookId
+    ? `<span class="badge done" id="wiz-bible-badge">Active · ${esc(w.bookId)}</span>`
+    : (b.data ? `<span class="badge info" id="wiz-bible-badge">Preview ready</span>` : `<span class="badge" id="wiz-bible-badge">Optional · ~10s</span>`);
+  const costNote = b.data && b.data.cost_usd != null ? ` · ${fmtEstimatePrice(b.data.cost_usd)}` : "";
+  const categories = ["person", "place", "object", "invented", "style", "phrase", "other"];
+
+  let previewHtml = "";
+  if (b.data) {
+    const tab = b.tab || "entities";
+    let tabBody = "";
+    if (tab === "entities") {
+      tabBody = `<div class="bible-rows">${(b.entities || []).map((e, i) => `<div class="bible-row ${e.checked ? "on" : ""}">
+          <input type="checkbox" class="rev-ed-rule-chk" aria-label="Include entity ${esc(e.source_name)}" ${e.checked ? "checked" : ""} onchange="bfBibleToggle('entities',${i},this.checked)">
+          <input class="inp bible-inp" aria-label="Entity source" placeholder="Source name" value="${esc(e.source_name || "")}" oninput="bfBibleEdit('entities',${i},'source_name',this.value)">
+          <span class="rev-ed-arrow">→</span>
+          <input class="inp bible-inp" aria-label="Entity target" placeholder="Target rendering" value="${esc(e.target_name || "")}" oninput="bfBibleEdit('entities',${i},'target_name',this.value)">
+          <select class="inp bible-sel" aria-label="Gender" onchange="bfBibleEdit('entities',${i},'gender_target',this.value)">
+            <option value="" ${!e.gender_target ? "selected" : ""}>Gender —</option>
+            <option value="m" ${e.gender_target === "m" ? "selected" : ""}>m</option>
+            <option value="f" ${e.gender_target === "f" ? "selected" : ""}>f</option>
+            <option value="n" ${e.gender_target === "n" ? "selected" : ""}>n</option>
+          </select>
+          <input class="inp bible-role" aria-label="Role" placeholder="Role" value="${esc(e.role || "")}" oninput="bfBibleEdit('entities',${i},'role',this.value)">
+        </div>`).join("") || `<div class="bible-empty">No entities proposed — add one below if needed.</div>`}
+        <button type="button" class="btn btn-subtle btn-sm" style="margin-top:6px" onclick="bfBibleAddRow('entities')">+ Add entity</button>
+      </div>`;
+    } else if (tab === "glossary") {
+      tabBody = `<div class="bible-rows">${(b.glossary || []).map((g, i) => `<div class="bible-row ${g.checked ? "on" : ""}">
+          <input type="checkbox" class="rev-ed-rule-chk" aria-label="Include term ${esc(g.source_text)}" ${g.checked ? "checked" : ""} onchange="bfBibleToggle('glossary',${i},this.checked)">
+          <input class="inp bible-inp" aria-label="Term source" placeholder="Source term" value="${esc(g.source_text || "")}" oninput="bfBibleEdit('glossary',${i},'source_text',this.value)">
+          <span class="rev-ed-arrow">→</span>
+          <input class="inp bible-inp" aria-label="Term target" placeholder="Canonical target" value="${esc(g.target_text || "")}" oninput="bfBibleEdit('glossary',${i},'target_text',this.value)">
+          <select class="inp bible-sel" aria-label="Category" onchange="bfBibleEdit('glossary',${i},'category',this.value)">
+            ${categories.map(c => `<option value="${c}" ${(g.category || "other") === c ? "selected" : ""}>${c}</option>`).join("")}
+          </select>
+        </div>`).join("") || `<div class="bible-empty">No glossary terms proposed — add one below if needed.</div>`}
+        <button type="button" class="btn btn-subtle btn-sm" style="margin-top:6px" onclick="bfBibleAddRow('glossary')">+ Add term</button>
+      </div>`;
+    } else {
+      const st = b.style || {};
+      tabBody = `<div class="bible-style-grid">
+        <label class="bible-field"><span>Narration &amp; prose</span><input class="inp" value="${esc(st.narration || "")}" oninput="bfBibleStyleEdit('narration',this.value)" placeholder="e.g. Literary non-fiction"></label>
+        <label class="bible-field"><span>Narrative tense</span><input class="inp" value="${esc(st.narration_tense || "")}" oninput="bfBibleStyleEdit('narration_tense',this.value)" placeholder="e.g. passato prossimo"></label>
+        <label class="bible-field"><span>Dialogue &amp; quotes</span><input class="inp" value="${esc(st.dialogue_default || "")}" oninput="bfBibleStyleEdit('dialogue_default',this.value)" placeholder="e.g. Italian guillemets «...»"></label>
+        <label class="bible-field"><span>Loanword policy</span><input class="inp" value="${esc(st.loanword_policy || "")}" oninput="bfBibleStyleEdit('loanword_policy',this.value)" placeholder="e.g. Keep journal titles in italics"></label>
+        <label class="bible-field"><span>Do not translate (comma-separated)</span><input class="inp" value="${esc((st.do_not_translate || []).join(", "))}" oninput="bfBibleStyleListEdit('do_not_translate',this.value)" placeholder="e.g. Iskra, Rabocheye Dyelo"></label>
+        <label class="bible-field"><span>Typography / punctuation (comma-separated)</span><input class="inp" value="${esc((st.preserve_punctuation || []).join(", "))}" oninput="bfBibleStyleListEdit('preserve_punctuation',this.value)" placeholder="e.g. « », ’"></label>
+        <label class="bible-field full"><span>Book-specific editorial instructions</span><textarea class="inp" rows="3" oninput="bfBibleStyleEdit('free_text_instructions',this.value)" placeholder="Concrete rules injected into every chapter prompt...">${esc(st.free_text_instructions || "")}</textarea></label>
+      </div>`;
+    }
+
+    previewHtml = `<div class="bible-preview" id="wiz-bible-preview">
+      ${b.data.proposal && b.data.proposal.summary ? `<div class="bible-brief">${esc(b.data.proposal.summary)}</div>` : ""}
+      <div class="bible-meta">Analyzed ${num(b.data.sampled_chapters || 0)} chapter${b.data.sampled_chapters === 1 ? "" : "s"} &amp; ${num(b.data.detected_candidates || 0)} recurring term candidates · <span class="mono">${esc(b.data.provider)} / ${esc(b.data.model)}</span>${costNote}</div>
+      <div class="bible-tabs">
+        <button type="button" class="chip ${tab === "entities" ? "on" : ""}" onclick="bfBibleTab('entities')">Entities (${entChecked}/${(b.entities || []).length})</button>
+        <button type="button" class="chip ${tab === "glossary" ? "on" : ""}" onclick="bfBibleTab('glossary')">Glossary (${glChecked}/${(b.glossary || []).length})</button>
+        <button type="button" class="chip ${tab === "style" ? "on" : ""}" onclick="bfBibleTab('style')">Style &amp; typography${hasStyle ? " ✓" : ""}</button>
+      </div>
+      ${tabBody}
+      <div class="bible-actions">
+        <div class="chips">
+          <button type="button" class="chip ${(b.scope || "book") === "book" ? "on" : ""}" onclick="bfBibleScope('book')">This book only</button>
+          <button type="button" class="chip ${b.scope === "global" ? "on" : ""}" onclick="bfBibleScope('global')">Global</button>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="wiz-bible-approve" ${b.saving ? "disabled" : ""} onclick="bfApproveBookBible()">${b.saving ? "Saving…" : (b.approved ? "↻ Update bound Book Bible" : "✓ Approve & bind to translation")}</button>
+        <button type="button" class="btn btn-subtle btn-sm" onclick="bfResetBookBible()">Clear</button>
+      </div>
+    </div>`;
+  }
+
+  return `<div class="bible-card ${b.approved ? "approved" : ""}" id="wiz-bible-card">
+    <div class="bible-head">
+      <div>
+        <div class="bible-title">✦ Pre-Translation Book Bible ${badgeHtml}</div>
+        <div class="bible-sub">Pre-scan proper nouns, conceptual terms, grammatical gender, and punctuation/tense conventions in 1 fast call before translating Segment 1.</div>
+      </div>
+      <button type="button" class="btn ${b.data ? "btn-ghost" : "btn-primary"} btn-sm" id="wiz-bible-generate" ${(!w.file || b.loading) ? "disabled" : ""} onclick="bfGenerateBookBible()">${b.loading ? "Generating…" : (b.data ? "↻ Regenerate" : "✦ Generate Book Bible")}</button>
+    </div>
+    ${b.error ? `<div class="bible-msg bad" id="wiz-bible-status">${esc(b.error)}</div>` : ""}
+    ${b.notice ? `<div class="bible-msg good" id="wiz-bible-status">${esc(b.notice)}</div>` : ""}
+    ${previewHtml}
+  </div>`;
+}
+function bfBibleTab(tab) {
+  if (!App.wizard) return;
+  ensureWizardBible(App.wizard).tab = tab;
+  renderReviewStep($("#wizbody"));
+}
+function bfBibleScope(scope) {
+  if (!App.wizard) return;
+  ensureWizardBible(App.wizard).scope = scope === "global" ? "global" : "book";
+  renderReviewStep($("#wizbody"));
+}
+function bfBibleToggle(listName, idx, checked) {
+  if (!App.wizard) return;
+  const b = ensureWizardBible(App.wizard);
+  if (b[listName] && b[listName][idx]) b[listName][idx].checked = Boolean(checked);
+}
+function bfBibleEdit(listName, idx, field, value) {
+  if (!App.wizard) return;
+  const b = ensureWizardBible(App.wizard);
+  if (b[listName] && b[listName][idx]) b[listName][idx][field] = String(value || "");
+}
+function bfBibleAddRow(listName) {
+  if (!App.wizard) return;
+  const b = ensureWizardBible(App.wizard);
+  if (listName === "entities") {
+    b.entities.push({ checked: true, source_name: "", target_name: "", gender_target: "", role: "", notes: "" });
+  } else {
+    b.glossary.push({ checked: true, source_text: "", target_text: "", category: "other", notes: "", case_sensitive: false });
+  }
+  renderReviewStep($("#wizbody"));
+}
+function bfBibleStyleEdit(field, value) {
+  if (!App.wizard) return;
+  const b = ensureWizardBible(App.wizard);
+  b.style = b.style || {};
+  b.style[field] = String(value || "").trim() || null;
+}
+function bfBibleStyleListEdit(field, value) {
+  if (!App.wizard) return;
+  const b = ensureWizardBible(App.wizard);
+  b.style = b.style || {};
+  b.style[field] = String(value || "").split(",").map(s => s.trim()).filter(Boolean);
+}
+function bfResetBookBible() {
+  if (!App.wizard) return;
+  App.wizard.bookId = "";
+  App.wizard.bible = freshBookBible();
+  invalidateWizardEstimate();
+  renderReviewStep($("#wizbody"));
+}
+async function bfGenerateBookBible() {
+  syncWizInputs();
+  const w = App.wizard;
+  if (!w || !w.file) return;
+  const b = ensureWizardBible(w);
+  b.loading = true;
+  b.error = "";
+  b.notice = "";
+  renderReviewStep($("#wizbody"));
+  const fd = new FormData();
+  fd.append("file", w.file);
+  fd.append("target", w.to || "Italian");
+  if (w.from) fd.append("source", w.from);
+  fd.append("provider", w.provider || "mock");
+  if (w.model) fd.append("model", w.model);
+  if (w.reasoning) fd.append("reasoning", w.reasoning);
+  if (w.baseUrl) fd.append("base_url", w.baseUrl);
+  if (w.apiKey) fd.append("api_key", w.apiKey);
+  try {
+    const r = await bfFetch("/api/bible/generate", { method: "POST", body: fd });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      b.error = data.error || "Could not generate Book Bible";
+      if (data.requires_api_key) w.advancedOpen = true;
+      b.loading = false;
+      renderReviewStep($("#wizbody"));
+      return;
+    }
+    const prop = data.proposal || {};
+    b.loading = false;
+    b.data = data;
+    b.approved = false;
+    b.entities = (prop.entities || []).map(e => Object.assign({ checked: true }, e));
+    b.glossary = (prop.glossary_terms || []).map(g => Object.assign({ checked: true }, g));
+    b.style = Object.assign({ do_not_translate: [], preserve_punctuation: [] }, prop.style || {});
+    b.tab = b.entities.length ? "entities" : (b.glossary.length ? "glossary" : "style");
+    b.notice = "Review or edit any item below, then click Approve & bind to activate from Segment 1.";
+    await loadProviderStatus();
+    renderReviewStep($("#wizbody"));
+  } catch (e) {
+    b.loading = false;
+    b.error = e.message || "Could not generate Book Bible";
+    renderReviewStep($("#wizbody"));
+  }
+}
+async function bfApproveBookBible() {
+  syncWizInputs();
+  const w = App.wizard;
+  if (!w) return;
+  const b = ensureWizardBible(w);
+  if (!b.data || !b.data.book_id) return;
+  b.saving = true;
+  b.error = "";
+  renderReviewStep($("#wizbody"));
+  const entities = (b.entities || [])
+    .filter(e => e.checked && String(e.source_name || "").trim() && String(e.target_name || "").trim())
+    .map(e => ({
+      source_name: String(e.source_name).trim(),
+      target_name: String(e.target_name).trim(),
+      gender_target: e.gender_target || null,
+      role: e.role ? String(e.role).trim() : null,
+      notes: e.notes ? String(e.notes).trim() : null,
+    }));
+  const glossary_terms = (b.glossary || [])
+    .filter(g => g.checked && String(g.source_text || "").trim() && String(g.target_text || "").trim())
+    .map(g => ({
+      source_text: String(g.source_text).trim(),
+      target_text: String(g.target_text).trim(),
+      category: g.category || "other",
+      notes: g.notes ? String(g.notes).trim() : null,
+      case_sensitive: Boolean(g.case_sensitive),
+    }));
+  try {
+    const r = await bfFetch("/api/bible/apply", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        book_id: b.data.book_id,
+        scope_kind: b.scope || "book",
+        source_language: w.from || b.data.source_language || "auto",
+        target_language: w.to || b.data.target_language || "Italian",
+        summary: b.data.proposal ? b.data.proposal.summary : null,
+        entities,
+        glossary_terms,
+        style: b.style || {},
+      }),
+    });
+    const saved = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(saved.error || "Could not save Book Bible");
+    w.bookId = saved.book_id || b.data.book_id;
+    b.approved = true;
+    b.savedCounts = saved;
+    b.notice = `Book Bible active (${w.bookId}) · saved ${saved.entities_saved || 0} entities, ${saved.glossary_saved || 0} glossary terms${saved.style_saved ? " & style sheet" : ""}. Every segment from #1 will inherit it.`;
+    invalidateWizardEstimate();
+  } catch (e) {
+    b.error = e.message || "Could not save Book Bible";
+  } finally {
+    b.saving = false;
+    renderReviewStep($("#wizbody"));
+  }
+}
+
 async function requestEstimate() {
   const w = App.wizard; if (!w || !w.file) return;
   if (App.estimateAbort) {
@@ -1372,6 +1639,7 @@ async function requestEstimate() {
   if (w.reasoning) fd.append("reasoning", w.reasoning);
   if (w.qa) fd.append("qa", w.qa);
   if (w.doubleCheckMode && w.doubleCheckMode !== "off") fd.append("double_check", "full");
+  if (w.bookId) fd.append("book_id", w.bookId);
   fd.append("context_window", String(w.context ?? 3));
   try {
     const fetchOpts = { method: "POST", body: fd };
@@ -1431,6 +1699,7 @@ async function launchTranslation() {
     if (w.reviewerApiKey) fd.append("double_check_api_key", w.reviewerApiKey);
   }
   fd.append("context_window", String(w.context));
+  if (w.bookId) fd.append("book_id", w.bookId);
   if (w.validate) fd.append("validate_output", "true");
   if (w.apiKey) fd.append("api_key", w.apiKey);
   if (w.baseUrl) fd.append("base_url", w.baseUrl);

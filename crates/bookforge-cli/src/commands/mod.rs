@@ -1,4 +1,5 @@
 pub mod audiobook;
+pub mod bible;
 pub mod control;
 pub mod convert;
 pub mod correct;

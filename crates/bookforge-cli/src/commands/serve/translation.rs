@@ -4,6 +4,18 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/estimate", post(estimate_translate))
         .route("/api/translate", post(launch_translate))
+        .route("/api/bible/generate", post(generate_book_bible_route))
+        .route("/api/bible/apply", post(apply_book_bible_route))
+}
+
+fn valid_book_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
 async fn launch_translate(
@@ -147,6 +159,13 @@ async fn launch_translate(
         None => false,
     };
     let model_revision = field_value(&fields, "model_revision");
+    let book_id = match field_value(&fields, "book_id") {
+        Some(raw) if valid_book_id(&raw) => Some(raw),
+        Some(_) => return Ok(bad_request("invalid book_id")),
+        None => None,
+    };
+    let auto_bible = field_value(&fields, "auto_bible")
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "on"));
 
     let supplied_key = (provider != "mock")
         .then(|| field_value(&fields, "api_key"))
@@ -273,6 +292,12 @@ async fn launch_translate(
     }
     if let Some(revision) = model_revision {
         command.arg("--model-revision").arg(revision);
+    }
+    if let Some(book_id) = book_id {
+        command.arg("--book-id").arg(book_id);
+    }
+    if auto_bible {
+        command.arg("--auto-bible");
     }
     if field_value(&fields, "validate_output")
         .is_some_and(|value| matches!(value.as_str(), "true" | "on" | "1"))
@@ -477,6 +502,12 @@ async fn estimate_translate(
         },
         None => None,
     };
+    let book_id = match field_value(&fields, "book_id") {
+        Some(raw) if valid_book_id(&raw) => Some(raw),
+        Some(_) => return Ok(bad_request("invalid book_id")),
+        None => None,
+    };
+    let store_path_for_est = state.store_path.clone();
     let provider_for_passes = provider.clone();
     let provider_for_json = provider.clone();
 
@@ -508,6 +539,8 @@ async fn estimate_translate(
             glossary_format: bookforge_core::GlossaryFormat::Json,
             style: &[],
             entities: &[],
+            book_id: book_id.as_deref(),
+            store_path: Some(&store_path_for_est),
         };
         super::estimate::estimate_epub_with_options(&path, &options)
     })
@@ -734,5 +767,216 @@ fn dashboard_child_environment_variable_allowed(name: &std::ffi::OsStr) -> bool 
     #[cfg(not(any(windows, unix)))]
     {
         name == "PATH"
+    }
+}
+
+async fn generate_book_bible_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut fields: HashMap<String, String> = HashMap::new();
+    while let Some(field) = multipart.next_field().await? {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "file" {
+            file_bytes = Some(field.bytes().await?.to_vec());
+        } else {
+            fields.insert(name, field.text().await?);
+        }
+    }
+
+    let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
+        return Ok(bad_request("upload an EPUB file first"));
+    };
+    let Some(target) = field_value(&fields, "target") else {
+        return Ok(bad_request("target language is required"));
+    };
+    let source = field_value(&fields, "source");
+    let provider = field_value(&fields, "provider").unwrap_or_else(|| "mock".to_string());
+    if !supported_provider(&provider) {
+        return Ok(bad_request("unsupported provider"));
+    }
+    let model = field_value(&fields, "model")
+        .or_else(|| (provider == "mock").then(|| "mock-identity".to_string()));
+    let base_url = field_value(&fields, "base_url");
+    if provider == "openai-compatible" {
+        let Some(ref url) = base_url else {
+            return Ok(bad_request("base URL is required for openai-compatible"));
+        };
+        if !dashboard_base_url_uses_https(url) {
+            return Ok(bad_request("base URL must use https://"));
+        }
+        if model.is_none() {
+            return Ok(bad_request("model is required for openai-compatible"));
+        }
+    } else if let Some(ref url) = base_url
+        && !dashboard_base_url_uses_https(url)
+    {
+        return Ok(bad_request("base URL must use https://"));
+    }
+
+    let reasoning = match field_value(&fields, "reasoning") {
+        Some(raw) => match parse_dashboard_reasoning(&raw) {
+            Some(mode) => Some(mode),
+            None => return Ok(bad_request("unsupported reasoning mode")),
+        },
+        None => Some(bookforge_core::ReasoningMode::Auto),
+    };
+
+    let key_env = provider_key_env(&provider);
+    let supplied_key = (provider != "mock")
+        .then(|| field_value(&fields, "api_key"))
+        .flatten();
+    let resolved_credential = if provider != "mock" {
+        resolve_dashboard_provider_key(&state, &provider, supplied_key, key_env)?
+    } else {
+        None
+    };
+    if provider != "mock" && resolved_credential.is_none() {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("API key required for provider '{provider}'"),
+                "requires_api_key": true,
+                "provider": provider,
+                "api_key_env": key_env,
+            })),
+        )
+            .into_response());
+    }
+
+    let book_id = crate::commands::bible::deterministic_book_id_from_bytes(&bytes);
+    let (temp, epub_path) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let temp = PrivateTempDir::create().context("failed to create a private temp directory")?;
+        let path = temp.path.join("book.epub");
+        write_private_file(&path, &bytes)?;
+        Ok((temp, path))
+    })
+    .await??;
+
+    let request = crate::commands::bible::BookBibleRequest {
+        input_path: epub_path,
+        source_language: source,
+        target_language: target,
+        provider,
+        model,
+        base_url,
+        api_key_env: key_env.map(str::to_string),
+        bearer_credential: resolved_credential,
+        reasoning,
+        book_id: Some(book_id),
+        max_entities: 35,
+        max_glossary_terms: 40,
+    };
+
+    let outcome = crate::commands::bible::execute_book_bible(
+        request,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    drop(temp);
+
+    match outcome {
+        Ok(report) => Ok(Json(report).into_response()),
+        Err(err) => Ok(bad_request(&err.to_string())),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyBookBibleRequest {
+    book_id: String,
+    #[serde(default)]
+    scope_kind: Option<String>,
+    #[serde(default)]
+    source_language: Option<String>,
+    target_language: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    entities: Vec<bookforge_llm::BookBibleEntity>,
+    #[serde(default)]
+    glossary_terms: Vec<bookforge_llm::BookBibleGlossaryTerm>,
+    #[serde(default)]
+    style: bookforge_llm::BookBibleStyle,
+}
+
+async fn apply_book_bible_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApplyBookBibleRequest>,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+    let book_id = body.book_id.trim().to_string();
+    if !valid_book_id(&book_id) {
+        return Ok(bad_request("invalid book_id"));
+    }
+    let target_language = body.target_language.trim().to_string();
+    if target_language.is_empty() {
+        return Ok(bad_request("target_language is required"));
+    }
+    let scope_kind_raw = body
+        .scope_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("book");
+    let scope_kind = match scope_kind_raw.to_ascii_lowercase().as_str() {
+        "book" => bookforge_core::GlossaryScopeKind::Book,
+        "global" => bookforge_core::GlossaryScopeKind::Global,
+        _ => return Ok(bad_request("scope_kind must be 'book' or 'global'")),
+    };
+    let source_language = body
+        .source_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+
+    let proposal = bookforge_llm::BookBibleProposal {
+        summary: body.summary,
+        entities: body.entities,
+        glossary_terms: body.glossary_terms,
+        style: body.style,
+    };
+    let store_path = state.store_path.clone();
+    let book_id_for_store = book_id.clone();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = JobStore::open(store_path)?;
+        let scope_id = if scope_kind == bookforge_core::GlossaryScopeKind::Global {
+            None
+        } else {
+            Some(book_id_for_store.as_str())
+        };
+        crate::commands::bible::apply_book_bible_to_store(
+            &store,
+            scope_kind,
+            scope_id,
+            &source_language,
+            &target_language,
+            &proposal,
+        )
+    })
+    .await?;
+
+    match outcome {
+        Ok(saved) => Ok(Json(json!({
+            "ok": true,
+            "book_id": book_id,
+            "scope_kind": saved.scope_kind,
+            "scope_id": saved.scope_id,
+            "glossary_saved": saved.glossary_saved,
+            "entities_saved": saved.entities_saved,
+            "style_saved": saved.style_saved,
+        }))
+        .into_response()),
+        Err(err) => Ok(bad_request(&err.to_string())),
     }
 }
