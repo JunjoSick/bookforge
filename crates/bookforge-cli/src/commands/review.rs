@@ -38,6 +38,8 @@ pub struct ReviewArgs {
 pub(crate) struct ReviewDocument {
     schema_version: u32,
     job_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    book_id: Option<String>,
     source_language: Option<String>,
     target_language: String,
     provider: String,
@@ -123,6 +125,7 @@ pub(crate) struct ReviewSegment {
     blocks: Vec<ReviewBlock>,
     human_corrected: bool,
     corrected_at: Option<String>,
+    revision_count: usize,
     flagged: bool,
     /// Structured QA findings persisted for this segment, one per distinct
     /// failure parsed out of `segments.error`.
@@ -199,6 +202,7 @@ pub(crate) fn generate_review_document(store: &JobStore, job_id: &str) -> Result
         snapshot.glossary_terms.clone()
     };
 
+    let revision_counts = store.segment_revision_counts(&job.id)?;
     Ok(build_review_document(
         &job,
         &snapshot,
@@ -207,6 +211,7 @@ pub(crate) fn generate_review_document(store: &JobStore, job_id: &str) -> Result
         &records,
         &translations,
         &flagged_segment_ids,
+        &revision_counts,
         &summary,
         &glossary_terms,
         &store.qa_finding_breakdown(&job.id)?,
@@ -252,6 +257,7 @@ fn build_review_document(
     records: &[bookforge_store::SegmentRecord],
     translations: &[bookforge_store::StoredSegmentTranslation],
     flagged_segment_ids: &std::collections::HashSet<String>,
+    revision_counts: &HashMap<String, usize>,
     summary: &bookforge_store::JobSummary,
     glossary_terms: &[GlossaryTerm],
     finding_counts: &[QaFindingCount],
@@ -324,6 +330,7 @@ fn build_review_document(
                     .is_some_and(|translation| translation.human_corrected),
                 corrected_at: stored_translation
                     .and_then(|translation| translation.corrected_at.clone()),
+                revision_count: revision_counts.get(&segment.id.0).copied().unwrap_or(0),
                 flagged: flagged_segment_ids.contains(&segment.id.0),
                 findings: review_findings_for_segment(
                     record,
@@ -353,6 +360,12 @@ fn build_review_document(
     ReviewDocument {
         schema_version: 1,
         job_id: job.id.clone(),
+        book_id: job.book_id.clone().or_else(|| {
+            job.input_sha256
+                .as_deref()
+                .filter(|h| h.len() >= 12)
+                .map(|h| format!("book_{}", &h[..12]))
+        }),
         source_language: job.source_lang.clone(),
         target_language: job.target_lang.clone(),
         provider: job.provider.clone(),

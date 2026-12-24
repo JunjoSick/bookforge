@@ -1054,6 +1054,9 @@ test('editorial review studio renders consistency sheet, redline cards, 1-click 
 
   let appliedFindingUrl = null;
   let applyHighUrl = null;
+  let applyBatchPayload = null;
+  let revertPayload = null;
+  let promotePayload = null;
   let dismissedUrl = null;
   let startedPayload = null;
   let appliedOnce = false;
@@ -1064,6 +1067,8 @@ test('editorial review studio renders consistency sheet, redline cards, 1-click 
       if (appliedOnce) {
         doc.segments[0].target_text = 'Plechanov scrisse benché marcino.';
         doc.segments[0].blocks[0].target_text = 'Plechanov scrisse benché marcino.';
+        doc.segments[0].human_corrected = true;
+        doc.segments[0].revision_count = 1;
         doc.segments[0].findings = [];
       }
       return { ok: true, json: async () => doc };
@@ -1088,6 +1093,20 @@ test('editorial review studio renders consistency sheet, redline cards, 1-click 
       appliedOnce = true;
       return { ok: true, json: async () => ({ job_status: 'succeeded', applied_blocks: 1, updated_segments: 1, remaining_editorial_findings: 0, output_exists: true }) };
     }
+    if (url === '/api/jobs/job_ed_ui/editorial-review/apply-batch' && opts.method === 'POST') {
+      applyBatchPayload = JSON.parse(opts.body);
+      appliedOnce = true;
+      return { ok: true, json: async () => ({ job_status: 'succeeded', applied_blocks: 1, updated_segments: 1, remaining_editorial_findings: 0, output_exists: true }) };
+    }
+    if (url === '/api/jobs/job_ed_ui/segments/seg_0/revert' && opts.method === 'POST') {
+      revertPayload = JSON.parse(opts.body);
+      appliedOnce = false;
+      return { ok: true, json: async () => ({ job_status: 'succeeded', restored_blocks: 1, remaining_revisions: 0, human_corrected: false, origin: 'model', output_exists: true }) };
+    }
+    if (url === '/api/jobs/job_ed_ui/editorial-review/promote-rules' && opts.method === 'POST') {
+      promotePayload = JSON.parse(opts.body);
+      return { ok: true, json: async () => ({ ok: true, scope_kind: promotePayload.scope_kind, scope_id: 'book_test', glossary_saved: 1, entities_saved: 0, total_saved: 1 }) };
+    }
     if (url === '/api/jobs/job_ed_ui/findings/qaf_ed_1/dismiss' && opts.method === 'POST') {
       dismissedUrl = url;
       return { ok: true, json: async () => ({ ok: true, deleted: true }) };
@@ -1110,18 +1129,34 @@ test('editorial review studio renders consistency sheet, redline cards, 1-click 
 
   await d.context.renderReview(stage);
   assert.ok(stage.innerHTML.includes('Book-wide consistency sheet (1 canonical rule)'), 'renders consistency sheet');
-  assert.ok(stage.innerHTML.includes('Plechanov scrisse benché marcino.'), 'renders suggested redline');
+  assert.ok(stage.innerHTML.includes('<del class="diff-del">Plekhanov</del><ins class="diff-ins">Plechanov</ins>'), 'renders inline word-level diff by default');
+  assert.ok(stage.innerHTML.includes('Full text'), 'renders inline/full diff toggle');
   assert.ok(stage.innerHTML.includes('Apply suggestion'), 'renders 1-click apply button');
-  assert.ok(stage.innerHTML.includes('Apply all high-severity fixes (1)'), 'renders batch apply high button');
+  assert.ok(stage.innerHTML.includes('Apply high (1)'), 'renders batch apply high button');
+  assert.ok(stage.innerHTML.includes('Quick-apply category:'), 'renders category quick-apply bar');
   assert.ok(stage.innerHTML.includes('Redlines 1'), 'renders Redlines filter pill');
+  assert.ok(stage.innerHTML.includes('Save 1 rule to Knowledge Base'), 'renders promote rules action');
 
-  // Test starting editorial review from the drawer with separate provider/model/reasoning/auto-fix.
+  // Toggle between inline diff and full replacement text.
+  d.context.bfToggleFindingDiff('qaf_ed_1');
+  assert.ok(stage.innerHTML.includes('Plechanov scrisse benché marcino.'), 'full text view shows complete suggested block');
+  assert.ok(stage.innerHTML.includes('Show inline diff'), 'toggle flips back to inline diff label');
+  d.context.bfToggleFindingDiff('qaf_ed_1');
+
+  // Test promoting consistency rules to Knowledge Base.
+  await d.context.bfPromoteConsistencyRules();
+  assert.equal(promotePayload.scope_kind, 'book');
+  assert.equal(promotePayload.items.length, 1);
+  assert.equal(promotePayload.items[0].target_text, 'Plechanov');
+
+  // Test starting editorial review from the drawer with separate provider/model/reasoning/auto-fix/review_language.
   d.context.bfToggleEditorialDrawer();
   assert.ok(stage.innerHTML.includes('Smart Editorial Reviewer'), 'drawer opens');
   d.context.bfEdProvider('openrouter');
   d.context.bfEdPickModel('anthropic/claude-sonnet-4');
   d.context.bfEdReasoning('high');
   d.context.bfEdAutoFix('high');
+  d.context.bfEdReviewLanguage('target');
   await d.context.bfStartEditorialReview();
   assert.deepEqual(startedPayload, {
     provider: 'openrouter',
@@ -1129,14 +1164,23 @@ test('editorial review studio renders consistency sheet, redline cards, 1-click 
     reasoning: 'high',
     auto_fix: 'high',
     consistency_pass: true,
+    review_language: 'target',
   });
 
-  // Test 1-click Apply suggestion.
+  // Test 1-click Apply suggestion, verify Undo edit button appears, and revert.
   await d.context.bfApplyEditorialFinding('qaf_ed_1');
   assert.equal(appliedFindingUrl, '/api/jobs/job_ed_ui/findings/qaf_ed_1/apply');
   assert.ok(stage.innerHTML.includes('Plechanov scrisse benché marcino.'), 'refreshed editor shows applied text');
+  assert.ok(stage.innerHTML.includes('Undo edit'), 'renders 1-click Undo button when revision_count > 0');
 
-  // Reset and test Apply all high-severity fixes & Dismiss.
+  await d.context.bfReviewRevert(false);
+  assert.deepEqual(revertPayload, { to_original: false });
+  assert.ok(stage.innerHTML.includes('Undid last edit'), 'revert shows confirmation notice');
+
+  // Test selective batch apply by category & Apply high.
+  await d.context.bfApplyBatchEditorial('all', ['editorial_grammar']);
+  assert.deepEqual(applyBatchPayload, { severity: 'all', kinds: ['editorial_grammar'] });
+
   appliedOnce = false;
   await d.context.renderReview(stage);
   await d.context.bfApplyAllHighEditorial();

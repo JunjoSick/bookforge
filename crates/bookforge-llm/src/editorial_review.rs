@@ -46,6 +46,10 @@ pub struct EditorialReviewConfig {
     pub consistency_budget_tokens: usize,
     /// Optional book title shown to the whole-book consistency reviewer.
     pub book_title: Option<String>,
+    /// Language used for all editorial commentary (`summary`, `guidance`,
+    /// `message`). Defaults to `"English"`; `"target"` resolves to the
+    /// translation's target language.
+    pub review_language: String,
 }
 
 impl Default for EditorialReviewConfig {
@@ -58,6 +62,7 @@ impl Default for EditorialReviewConfig {
             max_output_tokens: None,
             consistency_budget_tokens: DEFAULT_CONSISTENCY_BUDGET_TOKENS,
             book_title: None,
+            review_language: "English".to_string(),
         }
     }
 }
@@ -258,6 +263,8 @@ where
     let glossary_block = render_glossary_context(config);
     let style_block = render_style_context(config);
     let entities_block = render_entities_context(config);
+    let review_language =
+        resolve_review_language(&review_config.review_language, &config.target_language);
 
     let mut report = EditorialReviewReport::default();
     let mut usage = TokenUsage::default();
@@ -297,6 +304,7 @@ where
                     config.source_language.as_deref().unwrap_or("auto"),
                 )
                 .string("target_language", &config.target_language)
+                .string("review_language", &review_language)
                 .raw("glossary_block", &glossary_block)
                 .raw("style_block", &style_block)
                 .raw("entities_block", &entities_block)
@@ -418,6 +426,7 @@ where
         let shared_style = Arc::new(style_block);
         let shared_entities = Arc::new(entities_block);
         let shared_consistency = Arc::new(consistency_block);
+        let shared_review_language = Arc::new(review_language.clone());
         let completed = Arc::new(AtomicUsize::new(0));
         let findings_counter = Arc::new(AtomicUsize::new(raw_findings.len()));
 
@@ -430,6 +439,7 @@ where
             let style_block = shared_style.clone();
             let entities_block = shared_entities.clone();
             let consistency_block = shared_consistency.clone();
+            let review_language = shared_review_language.clone();
             let progress = progress.clone();
             let completed = completed.clone();
             let findings_counter = findings_counter.clone();
@@ -454,6 +464,7 @@ where
                         style_block: &style_block,
                         entities_block: &entities_block,
                         consistency_block: &consistency_block,
+                        review_language: &review_language,
                         base_output_cap,
                         validate_source_copy,
                         chunk_label: &format!("editorial_audit_{chunk_idx}"),
@@ -495,9 +506,26 @@ struct AuditPromptContext<'a> {
     style_block: &'a str,
     entities_block: &'a str,
     consistency_block: &'a str,
+    review_language: &'a str,
     base_output_cap: u32,
     validate_source_copy: bool,
     chunk_label: &'a str,
+}
+
+fn resolve_review_language(raw: &str, target_language: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return "English".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("target") {
+        let target = target_language.trim();
+        return if target.is_empty() {
+            "English".to_string()
+        } else {
+            target.to_string()
+        };
+    }
+    trimmed.to_string()
 }
 
 struct AuditChunkOutput {
@@ -577,6 +605,7 @@ async fn run_audit_chunk_once<P: LlmProvider>(
         config.source_language.as_deref().unwrap_or("auto"),
     )
     .string("target_language", &config.target_language)
+    .string("review_language", ctx.review_language)
     .raw("glossary_block", ctx.glossary_block)
     .raw("style_block", ctx.style_block)
     .raw("entities_block", ctx.entities_block)
@@ -1691,7 +1720,21 @@ mod tests {
                 .iter()
                 .all(|p| p.contains("Book-wide consistency sheet") && p.contains("Plechanov"))
         );
+        // Default commentary language must be injected consistently into both passes.
+        assert!(
+            prompts
+                .iter()
+                .all(|(_, p)| p.contains(r#"Editorial commentary language: "English""#))
+        );
         assert!(!progress_events.lock().unwrap().is_empty());
         assert!(report.input_tokens >= 900);
+    }
+
+    #[test]
+    fn resolve_review_language_defaults_and_resolves_target() {
+        assert_eq!(resolve_review_language("", "Italian"), "English");
+        assert_eq!(resolve_review_language("default", "Italian"), "English");
+        assert_eq!(resolve_review_language("target", "Italian"), "Italian");
+        assert_eq!(resolve_review_language("French", "Italian"), "French");
     }
 }

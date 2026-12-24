@@ -90,6 +90,12 @@ pub struct EditorialReviewArgs {
     #[arg(long, default_value_t = false)]
     pub no_consistency_pass: bool,
 
+    /// Language used for all editorial commentary (`summary`, `guidance`, and
+    /// finding messages). Defaults to `English`; pass `target` to match the
+    /// book's target language.
+    #[arg(long, default_value = "English")]
+    pub review_language: String,
+
     /// Maximum concurrent Pass 2 audit requests.
     #[arg(long, default_value_t = 4)]
     pub concurrency: usize,
@@ -115,6 +121,7 @@ pub(crate) struct EditorialReviewRequest {
     pub reasoning: Option<ReasoningMode>,
     pub auto_fix: AutoFixMode,
     pub consistency_pass: bool,
+    pub review_language: String,
     pub concurrency: usize,
     pub batch_target_tokens: usize,
 }
@@ -152,6 +159,7 @@ pub async fn run(args: EditorialReviewArgs, cancel_token: CancellationToken) -> 
         reasoning: args.reasoning,
         auto_fix: args.auto_fix,
         consistency_pass: !args.no_consistency_pass,
+        review_language: args.review_language,
         concurrency: args.concurrency.max(1),
         batch_target_tokens: args.batch_tokens.max(500),
     };
@@ -367,6 +375,7 @@ pub(crate) async fn execute_editorial_review(
         max_output_tokens: None,
         consistency_budget_tokens: 80_000,
         book_title: book.metadata.title.clone(),
+        review_language: request.review_language.clone(),
     };
 
     let (resolved_model, report) = if provider_name == "mock" {

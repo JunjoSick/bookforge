@@ -7522,3 +7522,128 @@ fn summary_and_library_join_never_double_count_multiple_attempts_across_mixed_jo
     let _ = fs::remove_file(input);
     let _ = fs::remove_file(db_path);
 }
+
+#[test]
+fn translation_revisions_snapshot_edits_support_undo_and_revert_to_original() {
+    let db_path = temp_path("translation_revisions_revert.sqlite");
+    let (store, job, _segment) =
+        build_seeded_store_with_translation(&db_path, "rev_ns", &["b_000000"]);
+    store.mark_job_succeeded(&job.id).unwrap();
+
+    // Initially no revisions exist.
+    assert!(store.segment_revision_counts(&job.id).unwrap().is_empty());
+    assert!(
+        store
+            .load_segment_revert_target(&job.id, "seg_a", false)
+            .unwrap()
+            .is_none()
+    );
+
+    let orig = store
+        .load_terminal_segment_translations(&job.id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(!orig.human_corrected);
+
+    // Edit 1 (manual): snapshots the original model translation.
+    let edit1_blocks = [BlockTranslation {
+        block_id: BlockId("b_000000".to_string()),
+        text: "Prima correzione".to_string(),
+    }];
+    store
+        .save_manual_correction(SaveManualCorrection {
+            job_id: &job.id,
+            segment_id: "seg_a",
+            translated_text: "Prima correzione",
+            blocks: &edit1_blocks,
+        })
+        .unwrap();
+
+    // No-op re-save of identical text must not create a duplicate revision.
+    store
+        .save_manual_correction(SaveManualCorrection {
+            job_id: &job.id,
+            segment_id: "seg_a",
+            translated_text: "Prima correzione",
+            blocks: &edit1_blocks,
+        })
+        .unwrap();
+    assert_eq!(store.segment_revision_counts(&job.id).unwrap()["seg_a"], 1);
+
+    // Edit 2 (editorial batch): snapshots Edit 1 (manual) on top of the stack.
+    let edit2_blocks = [BlockTranslation {
+        block_id: BlockId("b_000000".to_string()),
+        text: "Seconda correzione".to_string(),
+    }];
+    let mut edited_map = std::collections::HashMap::new();
+    edited_map.insert("seg_a".to_string(), vec!["b_000000".to_string()]);
+    store
+        .save_manual_corrections_batch(
+            &job.id,
+            &[SaveManualCorrection {
+                job_id: &job.id,
+                segment_id: "seg_a",
+                translated_text: "Seconda correzione",
+                blocks: &edit2_blocks,
+            }],
+            &edited_map,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(store.segment_revision_counts(&job.id).unwrap()["seg_a"], 2);
+
+    // Single-step Undo restores Edit 1 (still manual, 1 revision left).
+    let undo_target = store
+        .load_segment_revert_target(&job.id, "seg_a", false)
+        .unwrap()
+        .expect("latest revision exists");
+    assert_eq!(undo_target.translated_text, "Prima correzione");
+    assert_eq!(undo_target.origin, "manual");
+    let undo_res = store
+        .apply_segment_revert(&job.id, "seg_a", undo_target.id)
+        .unwrap();
+    assert_eq!(undo_res.remaining_revisions, 1);
+    assert!(undo_res.human_corrected);
+
+    // Add another edit so we have 2 revisions again, then Revert-to-original jumps straight to model.
+    store
+        .save_manual_correction(SaveManualCorrection {
+            job_id: &job.id,
+            segment_id: "seg_a",
+            translated_text: "Terza correzione",
+            blocks: &[BlockTranslation {
+                block_id: BlockId("b_000000".to_string()),
+                text: "Terza correzione".to_string(),
+            }],
+        })
+        .unwrap();
+    assert_eq!(store.segment_revision_counts(&job.id).unwrap()["seg_a"], 2);
+
+    let orig_target = store
+        .load_segment_revert_target(&job.id, "seg_a", true)
+        .unwrap()
+        .expect("original model revision exists");
+    assert_eq!(orig_target.origin, "model");
+    assert_eq!(orig_target.translated_text, orig.translated_text);
+
+    let revert_res = store
+        .apply_segment_revert(&job.id, "seg_a", orig_target.id)
+        .unwrap();
+    assert_eq!(revert_res.remaining_revisions, 0);
+    assert!(!revert_res.human_corrected);
+    assert_eq!(revert_res.origin, "model");
+
+    let restored = store
+        .load_terminal_segment_translations(&job.id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(restored.translated_text, orig.translated_text);
+    assert!(!restored.human_corrected);
+    assert_eq!(restored.provider, orig.provider);
+    assert_eq!(restored.model, orig.model);
+    assert!(store.segment_revision_counts(&job.id).unwrap().is_empty());
+
+    let _ = fs::remove_file(db_path);
+}

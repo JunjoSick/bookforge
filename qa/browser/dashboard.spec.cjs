@@ -529,16 +529,30 @@ test('editorial review drawer runs offline audit, displays consistency sheet and
     await expect(page.locator('#rev-ed-drawer')).toBeVisible();
     await page.locator('#ed-start-btn').click();
 
-    // Wait for consistency sheet banner and 1-click redline card to render.
+    // Wait for consistency sheet banner and 1-click redline card (with inline diff) to render.
     await expect(page.locator('#rev-ed-summary')).toBeVisible({ timeout: 20_000 });
     await expect(page.locator('#rev-ed-summary')).toContainText('Book-wide consistency sheet');
     await expect(page.locator('#rev-findings .rev-finding')).toHaveCount(1);
-    await expect(page.locator('#rev-findings')).toContainText('(reviewed)');
+    await expect(page.locator('#rev-findings .rev-finding-diff ins.diff-ins')).toContainText('(reviewed)');
 
-    // Click 1-click Apply suggestion and verify textarea + EPUB update and finding clears.
+    // Expand consistency sheet, select the rule if unchecked (e.g. typography rule), and promote it to Knowledge Base.
+    await page.locator('#rev-ed-rules-details > summary').click();
+    const firstChk = page.locator('#rev-ed-rules-details .rev-ed-rule-chk').first();
+    if (!(await firstChk.isChecked())) await firstChk.check();
+    await expect(page.locator('#rev-promote-rules-btn')).toBeEnabled();
+    await page.locator('#rev-promote-rules-btn').click();
+    await expect(page.locator('#rev-promote-status')).toContainText(/Saved/i, { timeout: 10_000 });
+
+    // Click 1-click Apply suggestion and verify textarea + EPUB update, finding clears, and Undo button appears.
     await page.locator('#rev-findings button[data-apply-finding]').first().click();
     await expect(page.locator('#rev-findings')).toHaveCount(0, { timeout: 15_000 });
     await expect(page.locator('.rev-edit').first()).toHaveValue(/\(reviewed\)/);
+    await expect(page.locator('#rev-undo-btn')).toBeVisible();
+
+    // Click 1-click Undo edit and verify original model translation is restored.
+    await page.locator('#rev-undo-btn').click();
+    await expect(page.locator('.rev-edit').first()).not.toHaveValue(/\(reviewed\)/, { timeout: 15_000 });
+    await expect(page.locator('#rev-undo-btn')).toHaveCount(0);
     expect(errors).toEqual([]);
   });
 });

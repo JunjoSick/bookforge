@@ -97,6 +97,11 @@ const MIGRATION_DOCS: &[(i64, &str, &str)] = &[
         "v3_0_editorial_review_suggestions",
         include_str!("../../migrations/0015_v3_0_editorial_review_suggestions.sql"),
     ),
+    (
+        16,
+        "v3_0_translation_revisions",
+        include_str!("../../migrations/0016_v3_0_translation_revisions.sql"),
+    ),
 ];
 
 /// Historical applied-name → canonical-doc-name mapping for versions whose
@@ -122,6 +127,7 @@ const APPLIED_LEDGER: &[(&str, i64, &str)] = &[
     ("file", 13, "v3_0_pending_publications"),
     ("file", 14, "v3_0_attempt_ledger_details"),
     ("file", 15, "v3_0_editorial_review_suggestions"),
+    ("file", 16, "v3_0_translation_revisions"),
 ];
 
 #[derive(Default)]

@@ -13,6 +13,7 @@ Your goal is to detect cross-chapter drift that a paragraph-by-paragraph transla
 Editorial discipline:
 - Be high-signal and concrete. Do NOT invent nitpicks or enforce uniform wording where context legitimately requires different phrasing.
 - Respect the active glossary, style sheet, and named-entity guidance provided below as authoritative.
+- Commentary language: write ALL editorial commentary (`summary`, `guidance`, and `message`) exclusively in {{review_language}}. Do NOT switch languages mid-book or mix {{review_language}} with {{target_language}} in explanations. Keep `canonical_form`, `variants_found`, `source_excerpt`, `translation_excerpt`, and `suggested_translation` in their actual source/target text.
 - Whenever you flag a concrete inconsistency tied to a specific `segment_id` and `block_id`, quote exact `source_excerpt` and `translation_excerpt` from the digest.
 - Only include `suggested_translation` if you have the complete block text in the digest and your replacement preserves EVERY inline marker (`<m1>...</m1>`, `<br1/>`, etc.) and protected span verbatim. Otherwise set `suggested_translation` to `null` (Pass 2 will generate the exact block redline using your `consistency_rules`).
 - Return ONLY valid JSON matching the exact schema requested. No markdown fences, no commentary outside JSON.
@@ -22,6 +23,7 @@ Editorial discipline:
 Book title: "{{book_title}}"
 Source language: "{{source_language}}"
 Target language: "{{target_language}}"
+Editorial commentary language: "{{review_language}}"
 {{glossary_block}}{{style_block}}{{entities_block}}
 Book-wide digest (chapter index, automated typography and term-variant stats, and translated prose):
 {{book_digest}}

@@ -517,6 +517,146 @@ impl JobStore {
         translation_is_human_corrected_on(&conn, job_id, segment_id)
     }
 
+    /// Count persisted pre-correction revisions per segment for one job so
+    /// Review Studio can surface Undo / Revert controls cleanly.
+    pub fn segment_revision_counts(&self, job_id: &str) -> Result<HashMap<String, usize>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT segment_id, COUNT(*)
+             FROM translation_revisions
+             WHERE job_id = ?1
+             GROUP BY segment_id",
+        )?;
+        let rows = stmt.query_map(params![job_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        let mut counts = HashMap::new();
+        for row in rows {
+            let (seg_id, count) = row?;
+            counts.insert(seg_id, count);
+        }
+        Ok(counts)
+    }
+
+    /// Look up the target revision for a 1-click Undo (`to_original == false`,
+    /// newest saved revision) or Revert-to-original (`to_original == true`,
+    /// earliest `'model'` revision, falling back to earliest saved revision).
+    pub fn load_segment_revert_target(
+        &self,
+        job_id: &str,
+        segment_id: &str,
+        to_original: bool,
+    ) -> Result<Option<TranslationRevision>> {
+        let conn = self.conn.borrow();
+        load_segment_revert_target_on(&conn, job_id, segment_id, to_original)
+    }
+
+    /// Atomically restore a segment's translation and block rows from a saved
+    /// revision (`revision_id`), popping that revision and any newer revisions
+    /// from `translation_revisions`. Recomputes job status unless stopped/paused.
+    pub fn apply_segment_revert(
+        &self,
+        job_id: &str,
+        segment_id: &str,
+        revision_id: i64,
+    ) -> Result<RevertRevisionResult> {
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job_status = tx
+            .query_row(
+                "SELECT status FROM jobs WHERE id = ?1",
+                params![job_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(job_status) = job_status else {
+            return Err(StoreError::NotFound(format!(
+                "job '{job_id}' was not found"
+            )));
+        };
+        match JobStatus::from_db_text(&job_status) {
+            JobStatus::Running | JobStatus::Paused => {
+                return Err(StoreError::InvalidCorrection(format!(
+                    "job '{job_id}' is {job_status}; stop it before reverting a translation"
+                )));
+            }
+            _ => {}
+        }
+
+        let Some(revision) = load_revision_by_id_on(&tx, job_id, segment_id, revision_id)? else {
+            return Err(StoreError::NotFound(format!(
+                "revision {revision_id} was not found for segment '{segment_id}' in job '{job_id}'"
+            )));
+        };
+
+        let human_corrected = revision.origin == "manual";
+        let corrected_at = human_corrected.then_some(revision.created_at.as_str());
+        let translated_hash = stable_hash(&revision.translated_text);
+
+        tx.execute(
+            "INSERT INTO translations
+             (segment_id, job_id, translated_text, provider, model, prompt_version, created_at,
+              origin, human_corrected, corrected_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(job_id, segment_id) DO UPDATE SET
+               translated_text = excluded.translated_text,
+               provider = excluded.provider,
+               model = excluded.model,
+               prompt_version = excluded.prompt_version,
+               created_at = excluded.created_at,
+               origin = excluded.origin,
+               human_corrected = excluded.human_corrected,
+               corrected_at = excluded.corrected_at",
+            params![
+                segment_id,
+                job_id,
+                revision.translated_text,
+                revision.provider,
+                revision.model,
+                revision.prompt_version,
+                revision.created_at,
+                revision.origin,
+                if human_corrected { 1_i64 } else { 0_i64 },
+                corrected_at,
+            ],
+        )?;
+        replace_block_translations(&tx, job_id, segment_id, &revision.blocks)?;
+        tx.execute(
+            &format!(
+                "UPDATE segments
+                 SET status = '{}', translated_hash = ?1, error = NULL
+                 WHERE job_id = ?2 AND id = ?3",
+                SegmentStatus::Succeeded.as_db_text()
+            ),
+            params![translated_hash, job_id, segment_id],
+        )?;
+        tx.execute(
+            "DELETE FROM translation_revisions
+             WHERE job_id = ?1 AND segment_id = ?2 AND id >= ?3",
+            params![job_id, segment_id, revision_id],
+        )?;
+        let remaining_revisions = tx.query_row(
+            "SELECT COUNT(*) FROM translation_revisions WHERE job_id = ?1 AND segment_id = ?2",
+            params![job_id, segment_id],
+            |row| row.get::<_, i64>(0),
+        )? as usize;
+        tx.commit()?;
+        drop(conn);
+
+        if !matches!(
+            JobStatus::from_db_text(&job_status),
+            JobStatus::Stopped | JobStatus::Interrupted | JobStatus::RetryPending
+        ) {
+            self.recompute_job_status(job_id)?;
+        }
+
+        Ok(RevertRevisionResult {
+            remaining_revisions,
+            human_corrected,
+            origin: revision.origin,
+        })
+    }
+
     pub fn pending_segment_ids(&self, job_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.borrow();
         let sql = format!(
@@ -1512,6 +1652,13 @@ pub(super) fn save_manual_correction_on_tx(
         )));
     };
 
+    snapshot_translation_revision_on_tx(
+        tx,
+        request.job_id,
+        request.segment_id,
+        request.translated_text,
+    )?;
+
     tx.execute(
         "INSERT INTO translations
          (segment_id, job_id, translated_text, provider, model, prompt_version, created_at,
@@ -1615,6 +1762,13 @@ fn save_editorial_correction_on_tx(
         )));
     };
 
+    snapshot_translation_revision_on_tx(
+        tx,
+        request.job_id,
+        request.segment_id,
+        request.translated_text,
+    )?;
+
     tx.execute(
         "INSERT INTO translations
          (segment_id, job_id, translated_text, provider, model, prompt_version, created_at,
@@ -1664,6 +1818,190 @@ fn save_editorial_correction_on_tx(
         params![request.job_id, request.segment_id],
     )?;
     Ok(job_status)
+}
+
+/// Snapshot the existing `translations` + `translation_blocks` rows into
+/// `translation_revisions` before a manual or editorial correction overwrites
+/// them, skipping no-op saves where the text did not change.
+fn snapshot_translation_revision_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: &str,
+    segment_id: &str,
+    incoming_text: &str,
+) -> Result<()> {
+    let existing = tx
+        .query_row(
+            "SELECT origin, provider, model, prompt_version, translated_text, created_at
+             FROM translations
+             WHERE job_id = ?1 AND segment_id = ?2",
+            params![job_id, segment_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((origin, provider, model, prompt_version, translated_text, created_at)) = existing
+    else {
+        return Ok(());
+    };
+    if translated_text == incoming_text {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT block_id, translated_text
+         FROM translation_blocks
+         WHERE job_id = ?1 AND segment_id = ?2
+         ORDER BY block_id",
+    )?;
+    let blocks = stmt
+        .query_map(params![job_id, segment_id], |row| {
+            Ok(BlockTranslation {
+                block_id: BlockId(row.get::<_, String>(0)?),
+                text: row.get(1)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let blocks_json =
+        serde_json::to_string(&blocks).map_err(|err| StoreError::Serialization(err.to_string()))?;
+    tx.execute(
+        "INSERT INTO translation_revisions
+         (job_id, segment_id, origin, provider, model, prompt_version,
+          translated_text, blocks_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            job_id,
+            segment_id,
+            origin,
+            provider,
+            model,
+            prompt_version,
+            translated_text,
+            blocks_json,
+            created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_segment_revert_target_on(
+    conn: &Connection,
+    job_id: &str,
+    segment_id: &str,
+    to_original: bool,
+) -> Result<Option<TranslationRevision>> {
+    if to_original {
+        if let Some(model_rev) = query_revision_row(
+            conn,
+            "SELECT id, job_id, segment_id, origin, provider, model, prompt_version,
+                    translated_text, blocks_json, created_at
+             FROM translation_revisions
+             WHERE job_id = ?1 AND segment_id = ?2 AND origin = 'model'
+             ORDER BY id ASC
+             LIMIT 1",
+            params![job_id, segment_id],
+        )? {
+            return Ok(Some(model_rev));
+        }
+        return query_revision_row(
+            conn,
+            "SELECT id, job_id, segment_id, origin, provider, model, prompt_version,
+                    translated_text, blocks_json, created_at
+             FROM translation_revisions
+             WHERE job_id = ?1 AND segment_id = ?2
+             ORDER BY id ASC
+             LIMIT 1",
+            params![job_id, segment_id],
+        );
+    }
+    query_revision_row(
+        conn,
+        "SELECT id, job_id, segment_id, origin, provider, model, prompt_version,
+                translated_text, blocks_json, created_at
+         FROM translation_revisions
+         WHERE job_id = ?1 AND segment_id = ?2
+         ORDER BY id DESC
+         LIMIT 1",
+        params![job_id, segment_id],
+    )
+}
+
+fn load_revision_by_id_on(
+    conn: &Connection,
+    job_id: &str,
+    segment_id: &str,
+    revision_id: i64,
+) -> Result<Option<TranslationRevision>> {
+    query_revision_row(
+        conn,
+        "SELECT id, job_id, segment_id, origin, provider, model, prompt_version,
+                translated_text, blocks_json, created_at
+         FROM translation_revisions
+         WHERE job_id = ?1 AND segment_id = ?2 AND id = ?3",
+        params![job_id, segment_id, revision_id],
+    )
+}
+
+fn query_revision_row<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Option<TranslationRevision>> {
+    let row = conn
+        .query_row(sql, params, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })
+        .optional()?;
+    let Some((
+        id,
+        job_id,
+        segment_id,
+        origin,
+        provider,
+        model,
+        prompt_version,
+        translated_text,
+        blocks_json,
+        created_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let blocks: Vec<BlockTranslation> = serde_json::from_str(&blocks_json)
+        .map_err(|err| StoreError::Serialization(err.to_string()))?;
+    Ok(Some(TranslationRevision {
+        id,
+        job_id,
+        segment_id,
+        origin,
+        provider,
+        model,
+        prompt_version,
+        translated_text,
+        blocks,
+        created_at,
+    }))
 }
 
 fn replace_block_translations(

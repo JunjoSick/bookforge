@@ -238,6 +238,29 @@ pub struct CachedTranslation {
     pub blocks: Vec<BlockTranslation>,
 }
 
+/// Persisted pre-correction translation snapshot (migration 16) enabling
+/// 1-click Undo or Revert-to-original in Review Studio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationRevision {
+    pub id: i64,
+    pub job_id: String,
+    pub segment_id: String,
+    pub origin: String,
+    pub provider: String,
+    pub model: String,
+    pub prompt_version: String,
+    pub translated_text: String,
+    pub blocks: Vec<BlockTranslation>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevertRevisionResult {
+    pub remaining_revisions: usize,
+    pub human_corrected: bool,
+    pub origin: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SaveTranslation<'a> {
     pub job_id: &'a str,
