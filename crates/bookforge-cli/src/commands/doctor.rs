@@ -310,22 +310,18 @@ async fn run_provider_doctor(
             .await;
     }
 
-    // 1. Determine config (registry-backed; exact-match ids mirror the
-    //    literal tables this replaces)
-    let defaults = match provider {
-        "deepseek" | "openrouter" | "openai-compatible" => {
-            bookforge_core::providers::provider_defaults(provider)
-                .expect("allow-list above matches registry entries")
-        }
-        _ => {
-            anyhow::bail!(
-                "Provider '{provider}' is not supported for doctor checks. Use deepseek, openrouter, local-ollama, local-llamacpp, or openai-compatible with --base-url."
-            );
-        }
+    // 1. Determine config (registry-backed)
+    let defaults = if bookforge_core::providers::is_supported_cloud_provider(provider) {
+        bookforge_core::providers::provider_defaults(provider)
+            .expect("supported cloud provider matches registry entry")
+    } else {
+        anyhow::bail!(
+            "Provider '{provider}' is not supported for doctor checks. Use deepseek, openrouter, anthropic, gemini, local-ollama, local-llamacpp, or openai-compatible with --base-url."
+        );
     };
     if provider == "openai-compatible" && base_url.is_none() {
         anyhow::bail!(
-            "Provider '{provider}' is not supported for doctor checks. Use deepseek, openrouter, local-ollama, local-llamacpp, or openai-compatible with --base-url."
+            "Provider '{provider}' is not supported for doctor checks. Use deepseek, openrouter, anthropic, gemini, local-ollama, local-llamacpp, or openai-compatible with --base-url."
         );
     }
 

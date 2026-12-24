@@ -309,6 +309,30 @@ fn response_has_reasoning(raw: &Value) -> bool {
         .pointer("/choices/0/message/reasoning_details")
         .and_then(Value::as_array)
         .is_some_and(|details| !details.is_empty())
+        || raw
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block.get("type").and_then(Value::as_str) == Some("thinking")
+                        && block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.is_empty())
+                })
+            })
+        || raw
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part.get("thought").and_then(Value::as_bool) == Some(true))
+            })
+        || raw
+            .pointer("/usageMetadata/thoughtsTokenCount")
+            .and_then(Value::as_u64)
+            .is_some_and(|tokens| tokens > 0)
         || reasoning_tokens(raw).is_some_and(|tokens| tokens > 0)
 }
 
@@ -1190,6 +1214,7 @@ impl OpenAiCompatibleConfig {
 
 pub struct OpenAiCompatibleProvider {
     config: OpenAiCompatibleConfig,
+    dialect: crate::provider_dialects::WireDialect,
     client: reqwest::Client,
     /// The total timeout actually baked into `client` (the configured timeout,
     /// raised to the ≥300s reasoning floor when applicable). Per-request
@@ -1210,6 +1235,7 @@ impl std::fmt::Debug for OpenAiCompatibleProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenAiCompatibleProvider")
             .field("config", &self.config)
+            .field("dialect", &self.dialect)
             .field("client_timeout_seconds", &self.client_timeout_seconds)
             .field("has_attempt_observer", &self.attempt_observer.is_some())
             .finish()
@@ -1220,6 +1246,7 @@ impl Clone for OpenAiCompatibleProvider {
     fn clone(&self) -> Self {
         Self {
             config: self.config.clone(),
+            dialect: self.dialect,
             client: self.client.clone(),
             client_timeout_seconds: self.client_timeout_seconds,
             reasoning_detected: AtomicBool::new(self.reasoning_detected.load(Ordering::Relaxed)),
@@ -1271,8 +1298,11 @@ impl OpenAiCompatibleProvider {
             .pool_max_idle_per_host(config.max_idle_per_host)
             .tcp_keepalive(Duration::from_secs(60))
             .build()?;
+        let dialect =
+            crate::provider_dialects::WireDialect::infer(&config.base_url, &config.api_key_env);
         Ok(Self {
             config,
+            dialect,
             client,
             client_timeout_seconds: effective_timeout,
             reasoning_detected: AtomicBool::new(bootstrapped_reasoning),
@@ -1299,11 +1329,44 @@ impl OpenAiCompatibleProvider {
         self
     }
 
+    /// Explicitly override the inferred wire protocol dialect (e.g. for custom
+    /// Anthropic or Gemini proxy endpoints).
+    pub fn with_dialect(mut self, dialect: crate::provider_dialects::WireDialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    pub fn dialect(&self) -> crate::provider_dialects::WireDialect {
+        self.dialect
+    }
+
     pub fn model(&self) -> &str {
         &self.config.model
     }
 
     fn request_body(&self, request: &CompletionRequest) -> Value {
+        let use_response_format = request.response_format == ResponseFormat::Json
+            && match self.config.json_mode {
+                bookforge_core::JsonMode::PromptOnly => false,
+                bookforge_core::JsonMode::ResponseFormat => true,
+                bookforge_core::JsonMode::Auto => {
+                    self.response_format_supported.load(Ordering::Relaxed)
+                }
+            };
+        match self.dialect {
+            crate::provider_dialects::WireDialect::Anthropic => {
+                return crate::provider_dialects::build_anthropic_body(&self.config, request);
+            }
+            crate::provider_dialects::WireDialect::Gemini => {
+                return crate::provider_dialects::build_gemini_body(
+                    &self.config,
+                    request,
+                    use_response_format,
+                );
+            }
+            crate::provider_dialects::WireDialect::OpenAiCompatible => {}
+        }
+
         let mut body = json!({
             "model": self.config.model,
             "temperature": request.temperature,
@@ -1472,10 +1535,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
             }
         };
         let started = Instant::now();
-        let endpoint = format!(
-            "{}/chat/completions",
-            self.config.base_url.trim_end_matches('/')
-        );
+        let endpoint = self
+            .dialect
+            .endpoint_url(&self.config.base_url, &self.config.model);
 
         let use_response_format = request.response_format == ResponseFormat::Json
             && match self.config.json_mode {
@@ -1561,14 +1623,13 @@ impl LlmProvider for OpenAiCompatibleProvider {
             // RequestBuilder::timeout overrides the client default for this
             // request only, and covers the whole cycle including the response
             // body — so slow-trickling bodies are bounded by it too.
-            let mut request_builder = self
-                .client
-                .post(&endpoint)
-                .timeout(request_timeout)
-                .json(&body);
-            if let Some(api_key) = api_key.as_deref() {
-                request_builder = request_builder.bearer_auth(api_key);
-            }
+            let request_builder = self.dialect.apply_auth(
+                self.client
+                    .post(&endpoint)
+                    .timeout(request_timeout)
+                    .json(&body),
+                api_key.as_deref(),
+            );
             let send_future = request_builder.send();
 
             let response = match cancelable(&self.cancel_token, send_future).await {
@@ -1730,27 +1791,70 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 };
                 match serde_json::from_slice::<Value>(&response_bytes) {
                     Ok(raw) => {
-                        let finish_reason = raw
-                            .pointer("/choices/0/finish_reason")
-                            .and_then(Value::as_str)
-                            .map(parse_finish_reason)
-                            .unwrap_or(FinishReason::Unknown);
-                        let input_tokens =
-                            raw.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
-                        let input_cached_tokens = cached_input_tokens(&raw);
-                        let output_tokens = billable_output_tokens(&raw);
                         let attempt_latency_ms = attempt_started.elapsed().as_millis() as u64;
+                        let (
+                            finish_reason,
+                            input_tokens,
+                            input_cached_tokens,
+                            output_tokens,
+                            extracted_content,
+                            detected_reasoning,
+                        ) = match self.dialect {
+                            crate::provider_dialects::WireDialect::OpenAiCompatible => {
+                                let finish_reason = raw
+                                    .pointer("/choices/0/finish_reason")
+                                    .and_then(Value::as_str)
+                                    .map(parse_finish_reason)
+                                    .unwrap_or(FinishReason::Unknown);
+                                let input_tokens =
+                                    raw.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
+                                let input_cached_tokens = cached_input_tokens(&raw);
+                                let output_tokens = billable_output_tokens(&raw);
+                                let extracted = raw
+                                    .pointer("/choices/0/message/content")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                                (
+                                    finish_reason,
+                                    input_tokens,
+                                    input_cached_tokens,
+                                    output_tokens,
+                                    extracted,
+                                    response_has_reasoning(&raw),
+                                )
+                            }
+                            crate::provider_dialects::WireDialect::Anthropic => {
+                                let p = crate::provider_dialects::parse_anthropic_response(&raw);
+                                (
+                                    p.finish_reason,
+                                    p.input_tokens,
+                                    p.input_cached_tokens,
+                                    p.output_tokens,
+                                    p.content,
+                                    p.has_reasoning,
+                                )
+                            }
+                            crate::provider_dialects::WireDialect::Gemini => {
+                                let p = crate::provider_dialects::parse_gemini_response(&raw);
+                                (
+                                    p.finish_reason,
+                                    p.input_tokens,
+                                    p.input_cached_tokens,
+                                    p.output_tokens,
+                                    p.content,
+                                    p.has_reasoning,
+                                )
+                            }
+                        };
 
                         // A reasoning model can spend its entire output budget before emitting
                         // any text. Keep that a length-finished response, with its usage, so
                         // callers treat it as truncation and can raise the budget, instead of
                         // a generic failure that is retried unchanged and never recorded.
-                        let content = match raw.pointer("/choices/0/message/content") {
-                            Some(Value::String(content)) => content.clone(),
-                            None | Some(Value::Null) if finish_reason == FinishReason::Length => {
-                                String::new()
-                            }
-                            _ => {
+                        let content = match extracted_content {
+                            Some(content) => content,
+                            None if finish_reason == FinishReason::Length => String::new(),
+                            None => {
                                 guard.finish(WireAttemptFinish {
                                     outcome: WireAttemptOutcome::Failure,
                                     http_status: Some(status_code),
@@ -1764,10 +1868,18 @@ impl LlmProvider for OpenAiCompatibleProvider {
                                     input_cached_tokens,
                                     output_tokens,
                                 });
-                                return Err(LlmError::InvalidResponse(empty_content_diagnosis(
-                                    &raw,
-                                    finish_reason,
-                                )));
+                                return Err(match self.dialect {
+                                    crate::provider_dialects::WireDialect::OpenAiCompatible => {
+                                        LlmError::InvalidResponse(empty_content_diagnosis(
+                                            &raw,
+                                            finish_reason,
+                                        ))
+                                    }
+                                    other => crate::provider_dialects::dialect_empty_content_error(
+                                        other,
+                                        finish_reason,
+                                    ),
+                                });
                             }
                         };
 
@@ -1785,7 +1897,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
                         // Detect reasoning models from their first response so subsequent
                         // requests can use a higher max_output_tokens budget.
-                        if response_has_reasoning(&raw) {
+                        if detected_reasoning {
                             self.reasoning_detected.store(true, Ordering::Relaxed);
                         }
 
@@ -1924,6 +2036,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 && self.config.json_mode == bookforge_core::JsonMode::Auto
                 && use_response_format
                 && !tried_response_format_fallback
+                && self.dialect.strip_json_mode(&mut body)
             {
                 guard.finish(WireAttemptFinish {
                     outcome: WireAttemptOutcome::Failure,
@@ -1939,7 +2052,6 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 warn!("provider: response_format unsupported (400), retrying without it");
                 self.response_format_supported
                     .store(false, Ordering::Relaxed);
-                body.as_object_mut().map(|o| o.remove("response_format"));
                 tried_response_format_fallback = true;
                 next_retry_reason = Some("response_format_fallback".to_string());
                 continue; // Does not increment attempt
@@ -2361,6 +2473,8 @@ pub fn model_ships_with_thinking(model: &str) -> bool {
         || matches!(name, "deepseek-flash" | "deepseek-pro")
         || name.starts_with("gpt-5")
         || name.starts_with("gpt-6")
+        || name.starts_with("gemini-2.5-pro")
+        || name.starts_with("gemini-3.1-pro")
 }
 
 /// Whether a full (possibly gateway-prefixed) model ID names a dedicated
@@ -2406,6 +2520,10 @@ fn bootstrapped_reasoning(config: &OpenAiCompatibleConfig) -> bool {
             | bookforge_core::ReasoningMode::Medium
             | bookforge_core::ReasoningMode::High => {
                 reasoning_control_for_config(config) != ReasoningControl::Unsupported
+                    || crate::provider_dialects::WireDialect::infer(
+                        &config.base_url,
+                        &config.api_key_env,
+                    ) != crate::provider_dialects::WireDialect::OpenAiCompatible
                     || model_ships_with_thinking(&config.model)
             }
         }

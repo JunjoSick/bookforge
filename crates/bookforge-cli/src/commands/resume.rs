@@ -880,7 +880,7 @@ async fn run_pipeline(
                 )
                 .await
             }
-            "deepseek" | "openrouter" | "openai-compatible" => {
+            p if bookforge_core::providers::is_supported_cloud_provider(p) => {
                 let provider_config = openai_compatible_config(job, snapshot, &settings)?;
                 let provider = OpenAiCompatibleProvider::new_with_cancel(
                     provider_config,
@@ -1298,53 +1298,27 @@ fn openai_compatible_config_from_parts(
     settings: &ResolvedRunSettings,
 ) -> Result<OpenAiCompatibleConfig> {
     let provider_max_attempts = settings.provider.provider_max_attempts.max(1);
-    if provider == "deepseek" {
-        let mut config = OpenAiCompatibleConfig::deepseek(Some(model.to_string()));
-        if let Some(base_url) = base_url {
-            config.base_url = base_url.to_string();
+    let defaults = bookforge_core::providers::provider_defaults(provider);
+    let resolved_base_url = match (base_url, defaults.and_then(|d| d.base_url)) {
+        (Some(url), _) => url.to_string(),
+        (None, Some(default_url)) => default_url.to_string(),
+        (None, None) => {
+            return Err(anyhow::anyhow!(
+                "job '{}' does not have a stored base URL for {} resume",
+                job_id,
+                provider
+            ));
         }
-        if let Some(api_key_env) = api_key_env {
-            config.api_key_env = api_key_env.to_string();
-        }
-        config.timeout_seconds = settings.provider.timeout_seconds;
-        config.provider_max_attempts = provider_max_attempts;
-        config.reasoning_mode = settings.provider.reasoning_mode;
-        config.retry_after_policy = settings.provider.retry_after_policy;
-        config.max_backoff_seconds = settings.provider.max_backoff_seconds;
-        config.max_idle_per_host = settings.provider.max_idle_per_host;
-        config.json_mode = settings.provider.json_mode;
-        return Ok(config);
-    }
-
-    if provider == "openrouter" {
-        return Ok(OpenAiCompatibleConfig {
-            base_url: base_url
-                .map(String::from)
-                .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string()),
-            api_key_env: api_key_env
-                .map(String::from)
-                .unwrap_or_else(|| "OPENROUTER_API_KEY".to_string()),
-            model: model.to_string(),
-            timeout_seconds: settings.provider.timeout_seconds,
-            provider_max_attempts,
-            reasoning_mode: settings.provider.reasoning_mode,
-            retry_after_policy: settings.provider.retry_after_policy,
-            max_backoff_seconds: settings.provider.max_backoff_seconds,
-            max_idle_per_host: settings.provider.max_idle_per_host,
-            json_mode: settings.provider.json_mode,
-        });
-    }
+    };
+    let resolved_api_key_env = api_key_env.map(String::from).unwrap_or_else(|| {
+        defaults
+            .map(|d| d.api_key_env.to_string())
+            .unwrap_or_else(|| "OPENAI_API_KEY".to_string())
+    });
 
     Ok(OpenAiCompatibleConfig {
-        base_url: base_url.map(String::from).ok_or_else(|| {
-            anyhow::anyhow!(
-                "job '{}' does not have a stored base URL for openai-compatible resume",
-                job_id
-            )
-        })?,
-        api_key_env: api_key_env
-            .map(String::from)
-            .unwrap_or_else(|| "OPENAI_API_KEY".to_string()),
+        base_url: resolved_base_url,
+        api_key_env: resolved_api_key_env,
         model: model.to_string(),
         timeout_seconds: settings.provider.timeout_seconds,
         provider_max_attempts,
@@ -1459,7 +1433,7 @@ async fn qa_after_resume(
             )
             .await)
         }
-        "deepseek" | "openrouter" | "openai-compatible" => {
+        p if bookforge_core::providers::is_supported_cloud_provider(p) => {
             let mut provider_config = openai_compatible_config_from_parts(
                 provider_name,
                 model,
@@ -1536,7 +1510,7 @@ async fn double_check_after_resume(
             )
             .await
         }
-        "deepseek" | "openrouter" | "openai-compatible" => {
+        p if bookforge_core::providers::is_supported_cloud_provider(p) => {
             let provider_config = openai_compatible_config_from_parts(
                 provider_name,
                 model,

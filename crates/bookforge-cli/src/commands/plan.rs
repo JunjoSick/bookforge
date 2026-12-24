@@ -538,6 +538,8 @@ fn inspect_provider(provider: &str, model: Option<&str>) -> ProviderInspection {
         "openrouter" => Some("reasoning.enabled=false".to_string()),
         "openai" => Some("reasoning_effort=none".to_string()),
         "deepseek" => Some("thinking.type=disabled".to_string()),
+        "anthropic" => Some("thinking omitted (extended thinking disabled)".to_string()),
+        "gemini" => Some("generationConfig.thinkingConfig.thinkingBudget=0".to_string()),
         _ => None,
     };
     let suppression_reason = suppression.as_ref().map_or_else(
@@ -551,17 +553,17 @@ fn inspect_provider(provider: &str, model: Option<&str>) -> ProviderInspection {
             )
         },
     );
-    let cache_value = if normalized == "deepseek" {
-        "provider_managed".to_string()
-    } else {
-        "unknown_offline".to_string()
+    let cache_value = match normalized.as_str() {
+        "deepseek" => "provider_managed".to_string(),
+        "anthropic" => "ephemeral_prompt_cache".to_string(),
+        "gemini" => "provider_managed".to_string(),
+        _ => "unknown_offline".to_string(),
     };
-    let cache_reason = if normalized == "deepseek" {
-        "DeepSeek caching is provider-managed; BookForge records cached-input usage when returned and sends no cache-control flag."
-            .to_string()
-    } else {
-        "BookForge can record cached-input usage returned by an OpenAI-compatible response, but the code has no offline capability catalog proving that this provider/model caches input."
-            .to_string()
+    let cache_reason = match normalized.as_str() {
+        "deepseek" => "DeepSeek caching is provider-managed; BookForge records cached-input usage when returned and sends no cache-control flag.".to_string(),
+        "anthropic" => "BookForge marks the shared system prompt with Anthropic ephemeral cache_control and records cache_read_input_tokens when returned.".to_string(),
+        "gemini" => "Gemini implicit context caching is provider-managed; BookForge records cachedContentTokenCount when returned.".to_string(),
+        _ => "BookForge can record cached-input usage returned by an OpenAI-compatible response, but the code has no offline capability catalog proving that this provider/model caches input.".to_string(),
     };
 
     ProviderInspection {

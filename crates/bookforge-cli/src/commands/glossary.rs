@@ -367,7 +367,7 @@ async fn propose_candidates(store: &JobStore, args: ProposeArgs) -> Result<()> {
             )
             .await?
         }
-        "deepseek" | "openrouter" | "openai-compatible" => {
+        p if bookforge_core::providers::is_supported_cloud_provider(p) => {
             let config = glossary_proposal_provider_config(&args)?;
             let provider = OpenAiCompatibleProvider::new(config)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;

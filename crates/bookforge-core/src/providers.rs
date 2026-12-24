@@ -399,6 +399,18 @@ pub const PROVIDER_ENDPOINT_DEFAULTS: &[ProviderDefaults] = &[
         default_model: Some("openrouter/auto"),
     },
     ProviderDefaults {
+        id: "anthropic",
+        base_url: Some("https://api.anthropic.com/v1"),
+        api_key_env: "ANTHROPIC_API_KEY",
+        default_model: Some("claude-sonnet-4-5"),
+    },
+    ProviderDefaults {
+        id: "gemini",
+        base_url: Some("https://generativelanguage.googleapis.com/v1beta"),
+        api_key_env: "GEMINI_API_KEY",
+        default_model: Some("gemini-2.5-flash"),
+    },
+    ProviderDefaults {
         id: "openai-compatible",
         base_url: None,
         api_key_env: "OPENAI_API_KEY",
@@ -422,6 +434,91 @@ pub fn provider_defaults(id: &str) -> Option<&'static ProviderDefaults> {
     PROVIDER_ENDPOINT_DEFAULTS
         .iter()
         .find(|entry| entry.id == id)
+}
+
+/// Canonical cloud/network translation providers supported by BookForge's HTTP
+/// client (OpenAI-compatible, DeepSeek, OpenRouter, direct Anthropic, direct
+/// Google Gemini). Single source of truth shared across CLI commands and the
+/// local dashboard server.
+pub fn is_supported_cloud_provider(id: &str) -> bool {
+    matches!(
+        id,
+        "deepseek" | "openrouter" | "anthropic" | "gemini" | "openai-compatible"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// DeepSeek Off-Peak Window Awareness (UTC 16:30 - 00:30)
+// ---------------------------------------------------------------------------
+
+/// DeepSeek off-peak UTC discount window status for cost planning and optional
+/// scheduled launch. Standard pricing applies 00:30-16:30 UTC; off-peak
+/// discount pricing applies 16:30-00:30 UTC (50% off chat/flash, 75% off
+/// reasoner/pro).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeepSeekOffPeakWindow {
+    pub is_off_peak: bool,
+    pub window_utc: &'static str,
+    pub discount_percent: u8,
+    pub discount_multiplier: f64,
+    pub minutes_until_change: u64,
+    pub next_off_peak_start_ms: Option<u64>,
+}
+
+/// Multiplier applied to standard DeepSeek rates during the 16:30-00:30 UTC
+/// off-peak discount window.
+pub fn deepseek_off_peak_multiplier(model: &str) -> f64 {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("reasoner") || lower.contains("pro") || lower.contains("r1") {
+        0.25
+    } else {
+        0.50
+    }
+}
+
+/// Compute DeepSeek off-peak status at an exact Unix timestamp (seconds).
+pub fn deepseek_off_peak_window_at(unix_secs: u64, model: &str) -> DeepSeekOffPeakWindow {
+    const SECS_PER_DAY: u64 = 86_400;
+    const OFF_PEAK_START_SECS: u64 = 16 * 3600 + 30 * 60; // 16:30:00 UTC
+    const OFF_PEAK_END_SECS: u64 = 30 * 60; // 00:30:00 UTC
+
+    let secs_in_day = unix_secs % SECS_PER_DAY;
+    let is_off_peak = !(OFF_PEAK_END_SECS..OFF_PEAK_START_SECS).contains(&secs_in_day);
+    let secs_until_change = if is_off_peak {
+        if secs_in_day >= OFF_PEAK_START_SECS {
+            (SECS_PER_DAY - secs_in_day) + OFF_PEAK_END_SECS
+        } else {
+            OFF_PEAK_END_SECS - secs_in_day
+        }
+    } else {
+        OFF_PEAK_START_SECS - secs_in_day
+    };
+    let minutes_until_change = secs_until_change.div_ceil(60);
+    let next_off_peak_start_ms = (!is_off_peak).then(|| {
+        unix_secs
+            .saturating_add(secs_until_change)
+            .saturating_mul(1_000)
+    });
+    let discount_multiplier = deepseek_off_peak_multiplier(model);
+    let discount_percent = ((1.0 - discount_multiplier) * 100.0).round() as u8;
+
+    DeepSeekOffPeakWindow {
+        is_off_peak,
+        window_utc: "16:30-00:30 UTC",
+        discount_percent,
+        discount_multiplier,
+        minutes_until_change,
+        next_off_peak_start_ms,
+    }
+}
+
+/// Compute current DeepSeek off-peak status against wall-clock UTC time.
+pub fn deepseek_off_peak_window_now(model: &str) -> DeepSeekOffPeakWindow {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    deepseek_off_peak_window_at(now_secs, model)
 }
 
 /// Default model id shown when no explicit model was selected.
@@ -678,6 +775,68 @@ mod tests {
         assert!((openrouter.input_per_million - 0.15).abs() < 1e-12);
         assert!((openrouter.output_per_million - 0.60).abs() < 1e-12);
         assert_eq!(openrouter.input_cache_per_million, Some(0.003));
+    }
+
+    #[test]
+    fn direct_anthropic_and_gemini_providers_are_registered_and_priced() {
+        assert!(is_supported_cloud_provider("anthropic"));
+        assert!(is_supported_cloud_provider("gemini"));
+
+        let anthropic = provider_defaults("anthropic").expect("anthropic registered");
+        assert_eq!(anthropic.base_url, Some("https://api.anthropic.com/v1"));
+        assert_eq!(anthropic.api_key_env, "ANTHROPIC_API_KEY");
+        assert_eq!(anthropic.default_model, Some("claude-sonnet-4-5"));
+
+        let gemini = provider_defaults("gemini").expect("gemini registered");
+        assert_eq!(
+            gemini.base_url,
+            Some("https://generativelanguage.googleapis.com/v1beta")
+        );
+        assert_eq!(gemini.api_key_env, "GEMINI_API_KEY");
+        assert_eq!(gemini.default_model, Some("gemini-2.5-flash"));
+
+        let pricing = load_pricing(None).expect("bundled pricing loads");
+        let sonnet = pricing
+            .token_prices("anthropic", "claude-sonnet-4-5")
+            .expect("claude-sonnet-4-5 priced");
+        assert!((sonnet.input_per_million - 3.0).abs() < 1e-12);
+        assert_eq!(sonnet.input_cache_per_million, Some(0.30));
+
+        let gflash = pricing
+            .token_prices("gemini", "gemini-2.5-flash")
+            .expect("gemini-2.5-flash priced");
+        assert!((gflash.input_per_million - 0.30).abs() < 1e-12);
+        assert_eq!(gflash.input_cache_per_million, Some(0.03));
+    }
+
+    #[test]
+    fn deepseek_off_peak_window_respects_exact_utc_boundaries() {
+        // 16:29 UTC -> standard pricing, 1 minute until off-peak starts.
+        let before = deepseek_off_peak_window_at(16 * 3600 + 29 * 60, "deepseek-flash");
+        assert!(!before.is_off_peak);
+        assert_eq!(before.minutes_until_change, 1);
+        assert_eq!(before.discount_percent, 50);
+        assert_eq!(
+            before.next_off_peak_start_ms,
+            Some((16 * 3600 + 30 * 60) * 1000)
+        );
+
+        // 16:30 UTC -> off-peak active for 8 hours (480 minutes).
+        let start = deepseek_off_peak_window_at(16 * 3600 + 30 * 60, "deepseek-reasoner");
+        assert!(start.is_off_peak);
+        assert_eq!(start.minutes_until_change, 480);
+        assert_eq!(start.discount_percent, 75);
+        assert!(start.next_off_peak_start_ms.is_none());
+
+        // 00:29 UTC -> still off-peak, 1 minute left.
+        let late = deepseek_off_peak_window_at(29 * 60, "deepseek-v4-flash");
+        assert!(late.is_off_peak);
+        assert_eq!(late.minutes_until_change, 1);
+
+        // 00:30 UTC -> standard pricing resumes for 16 hours (960 minutes).
+        let ended = deepseek_off_peak_window_at(30 * 60, "deepseek-v4-flash");
+        assert!(!ended.is_off_peak);
+        assert_eq!(ended.minutes_until_change, 960);
     }
 
     /// Packaging guard: exactly one tree copy of each catalog exists — the one

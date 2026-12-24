@@ -6807,3 +6807,381 @@ async fn book_bible_endpoints_generate_apply_and_affect_estimate_prompt_overhead
         "bound Book Bible should raise prompt_overhead_tokens ({overhead_after} <= {overhead_before})"
     );
 }
+
+#[tokio::test]
+async fn anthropic_and_gemini_live_models_use_native_headers_and_parse_catalogs() {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    // Options endpoint exposes direct anthropic & gemini providers with registry defaults.
+    let opts = options::dashboard_options_payload();
+    let anth_opt = opts
+        .providers
+        .iter()
+        .find(|p| p.id == "anthropic")
+        .expect("anthropic in /api/options");
+    assert_eq!(anth_opt.default_model, "claude-sonnet-4-5");
+    assert!(anth_opt.requires_key);
+    assert!(!anth_opt.requires_base_url);
+    let gem_opt = opts
+        .providers
+        .iter()
+        .find(|p| p.id == "gemini")
+        .expect("gemini in /api/options");
+    assert_eq!(gem_opt.default_model, "gemini-2.5-flash");
+    assert!(gem_opt.requires_key);
+    assert!(!gem_opt.requires_base_url);
+
+    // 1. Anthropic /v1/models mock server verifying x-api-key + anthropic-version headers.
+    let anth_headers = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+    let anth_capture = Arc::clone(&anth_headers);
+    let anth_app = Router::new().route(
+        "/models",
+        get(move |headers: axum::http::HeaderMap| {
+            let cap = Arc::clone(&anth_capture);
+            async move {
+                let mut recorded = cap.lock().unwrap();
+                for (k, v) in &headers {
+                    recorded.push((k.as_str().to_string(), v.to_str().unwrap_or("").to_string()));
+                }
+                Json(json!({
+                    "data": [
+                        { "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5" },
+                        { "id": "claude-opus-4-6-preview", "display_name": "Claude Opus 4.6 Preview" }
+                    ]
+                }))
+            }
+        }),
+    );
+    let anth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let anth_addr = anth_listener.local_addr().unwrap();
+    let anth_task = tokio::spawn(async move {
+        let _ = axum::serve(anth_listener, anth_app).await;
+    });
+
+    let mut anth_state = test_state("anth-models-session");
+    anth_state.provider_models_base_url_override = Some(format!("http://{anth_addr}"));
+    let anth_router = dashboard_router(anth_state);
+    let anth_resp = post_json(
+        &anth_router,
+        "/api/providers/models",
+        Some("anth-models-session"),
+        json!({ "provider": "anthropic", "api_key": "test-anth-cred" }),
+    )
+    .await;
+    assert_eq!(anth_resp.status(), StatusCode::OK);
+    let anth_body = response_json(anth_resp).await;
+    assert_eq!(anth_body["source"], json!("live"));
+    let anth_models = anth_body["models"].as_array().unwrap();
+    assert!(anth_models.iter().any(|m| {
+        m["id"] == json!("claude-opus-4-6-preview")
+            && m["name"] == json!("Claude Opus 4.6 Preview")
+            && m["owned_by"] == json!("anthropic")
+    }));
+    let recorded_anth = anth_headers.lock().unwrap().clone();
+    assert!(
+        recorded_anth
+            .iter()
+            .any(|(k, v)| k == "x-api-key" && v == "test-anth-cred")
+    );
+    assert!(
+        recorded_anth
+            .iter()
+            .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01")
+    );
+    anth_task.abort();
+
+    // 2. Gemini /v1beta/models mock server verifying x-goog-api-key header (never query param)
+    //    and generateContent filtering.
+    let gem_captured = Arc::new(StdMutex::new((
+        String::new(),
+        Vec::<(String, String)>::new(),
+    )));
+    let gem_cap = Arc::clone(&gem_captured);
+    let gem_app = Router::new().route(
+        "/models",
+        get(
+            move |RawQuery(q): RawQuery, headers: axum::http::HeaderMap| {
+                let cap = Arc::clone(&gem_cap);
+                async move {
+                    let mut guard = cap.lock().unwrap();
+                    guard.0 = q.unwrap_or_default();
+                    for (k, v) in &headers {
+                        guard
+                            .1
+                            .push((k.as_str().to_string(), v.to_str().unwrap_or("").to_string()));
+                    }
+                    Json(json!({
+                        "models": [
+                            {
+                                "name": "models/gemini-2.5-flash",
+                                "displayName": "Gemini 2.5 Flash",
+                                "inputTokenLimit": 1048576,
+                                "supportedGenerationMethods": ["generateContent", "countTokens"]
+                            },
+                            {
+                                "name": "models/text-embedding-004",
+                                "displayName": "Embedding 004",
+                                "inputTokenLimit": 2048,
+                                "supportedGenerationMethods": ["embedContent"]
+                            }
+                        ]
+                    }))
+                }
+            },
+        ),
+    );
+    let gem_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gem_addr = gem_listener.local_addr().unwrap();
+    let gem_task = tokio::spawn(async move {
+        let _ = axum::serve(gem_listener, gem_app).await;
+    });
+
+    let mut gem_state = test_state("gem-models-session");
+    gem_state.provider_models_base_url_override = Some(format!("http://{gem_addr}"));
+    let gem_router = dashboard_router(gem_state);
+    let gem_resp = post_json(
+        &gem_router,
+        "/api/providers/models",
+        Some("gem-models-session"),
+        json!({ "provider": "gemini", "api_key": "test-gem-cred" }),
+    )
+    .await;
+    assert_eq!(gem_resp.status(), StatusCode::OK);
+    let gem_body = response_json(gem_resp).await;
+    assert_eq!(gem_body["source"], json!("live"));
+    let gem_models = gem_body["models"].as_array().unwrap();
+    assert!(gem_models.iter().any(|m| {
+        m["id"] == json!("gemini-2.5-flash")
+            && m["name"] == json!("Gemini 2.5 Flash")
+            && m["context_length"] == json!(1048576)
+            && m["owned_by"] == json!("google")
+    }));
+    assert!(
+        !gem_models
+            .iter()
+            .any(|m| m["id"] == json!("text-embedding-004")),
+        "embedding-only Gemini models must be filtered out"
+    );
+    let (gem_query, gem_headers) = gem_captured.lock().unwrap().clone();
+    assert!(
+        gem_query.is_empty(),
+        "Gemini key must never be sent in query string: {gem_query}"
+    );
+    assert!(
+        gem_headers
+            .iter()
+            .any(|(k, v)| k == "x-goog-api-key" && v == "test-gem-cred")
+    );
+    gem_task.abort();
+}
+
+#[tokio::test]
+async fn estimate_deepseek_off_peak_bilingual_validation_and_pdf_convert_cache() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let epub_path = temp.path().join("book.epub");
+    build_fixture_epub(&epub_path);
+    let epub = std::fs::read(&epub_path).unwrap();
+
+    let session = "pr3-features-session";
+    let mut state = test_state(session);
+    state.upload_dir = temp.path().join("uploads");
+    std::fs::create_dir_all(&state.upload_dir).unwrap();
+    let router = dashboard_router(state.clone());
+
+    let multipart_post = |uri: &str,
+                          filename: &str,
+                          file_bytes: Vec<u8>,
+                          extra: Vec<(&str, &str)>| {
+        let router = router.clone();
+        let uri = uri.to_string();
+        let filename = filename.to_string();
+        let extra: Vec<(String, String)> = extra
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        async move {
+            let boundary = "----bf-pr3-boundary";
+            let mut body = Vec::new();
+            for (name, value) in extra {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&file_bytes);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let req = Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .header("host", TEST_HOST)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header("cookie", session_cookie_value(session))
+                .body(Body::from(body))
+                .expect("request builds");
+            router.oneshot(req).await.expect("route responds")
+        }
+    };
+
+    // 1. /api/estimate for DeepSeek includes off-peak window metadata; Anthropic omits it.
+    let ds_est = multipart_post(
+        "/api/estimate",
+        "book.epub",
+        epub.clone(),
+        vec![
+            ("target", "Italian"),
+            ("provider", "deepseek"),
+            ("model", "deepseek-v4-flash"),
+        ],
+    )
+    .await;
+    assert_eq!(ds_est.status(), StatusCode::OK);
+    let ds_body = response_json(ds_est).await;
+    let win = &ds_body["deepseek_pricing_window"];
+    assert_eq!(win["window_utc"], json!("16:30-00:30 UTC"));
+    assert_eq!(win["discount_percent"], json!(50));
+    assert!(win["standard_cost_usd"].as_f64().is_some());
+    assert!(win["off_peak_cost_usd"].as_f64().is_some());
+
+    let anth_est = multipart_post(
+        "/api/estimate",
+        "book.epub",
+        epub.clone(),
+        vec![
+            ("target", "Italian"),
+            ("provider", "anthropic"),
+            ("model", "claude-sonnet-4-5"),
+        ],
+    )
+    .await;
+    assert_eq!(anth_est.status(), StatusCode::OK);
+    let anth_body = response_json(anth_est).await;
+    assert!(anth_body["deepseek_pricing_window"].is_null());
+    assert!(anth_body["cost_usd"].as_f64().unwrap_or(0.0) > 0.0);
+
+    // 2. /api/translate rejects invalid bilingual_mode, bilingual_style, and control-char separator.
+    let bad_mode = multipart_post(
+        "/api/translate",
+        "book.epub",
+        epub.clone(),
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("bilingual_mode", "side-by-side-bogus"),
+        ],
+    )
+    .await;
+    assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+
+    let bad_style = multipart_post(
+        "/api/translate",
+        "book.epub",
+        epub.clone(),
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("bilingual_mode", "append-block"),
+            ("bilingual_style", "neon"),
+        ],
+    )
+    .await;
+    assert_eq!(bad_style.status(), StatusCode::BAD_REQUEST);
+
+    let bad_sep = multipart_post(
+        "/api/translate",
+        "book.epub",
+        epub.clone(),
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("bilingual_mode", "append-text"),
+            ("bilingual_separator", "bad\nsep"),
+        ],
+    )
+    .await;
+    assert_eq!(bad_sep.status(), StatusCode::BAD_REQUEST);
+
+    // 3. /api/upload/convert-pdf rejects non-PDF uploads cleanly.
+    let not_pdf =
+        multipart_post("/api/upload/convert-pdf", "book.epub", epub.clone(), vec![]).await;
+    assert_eq!(not_pdf.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Pre-populated PDF cache hits on /api/upload/convert-pdf AND /api/estimate for a .pdf upload.
+    let fake_pdf = b"%PDF-1.7\n%route-cache-test".to_vec();
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(&fake_pdf);
+        d.iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let cache_dir = state.upload_dir.join("pdf-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(cache_dir.join(format!("{digest}-en.epub")), &epub).unwrap();
+    std::fs::write(
+        cache_dir.join(format!("{digest}-en.json")),
+        serde_json::to_vec(&json!({
+            "converted_from_pdf": true,
+            "cache_hit": false,
+            "pdf_sha16": digest,
+            "epub_filename": "draft.epub",
+            "pages": 9,
+            "chapters": 2,
+            "blocks": 42,
+            "coverage_percent": 99.1,
+            "text_coverage_available": true,
+            "low_confidence_pages": 0,
+            "reflow_merges": 7,
+            "removed_furniture": 4,
+            "warnings": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let conv_resp = multipart_post(
+        "/api/upload/convert-pdf",
+        "My Draft.pdf",
+        fake_pdf.clone(),
+        vec![],
+    )
+    .await;
+    assert_eq!(conv_resp.status(), StatusCode::OK);
+    let conv_body = response_json(conv_resp).await;
+    assert_eq!(conv_body["ok"], json!(true));
+    assert_eq!(conv_body["converted_from_pdf"], json!(true));
+    assert_eq!(conv_body["cache_hit"], json!(true));
+    assert_eq!(conv_body["pages"], json!(9));
+    assert_eq!(conv_body["reflow_merges"], json!(7));
+    assert!(conv_body["book_id"].as_str().unwrap().starts_with("book_"));
+
+    let pdf_est = multipart_post(
+        "/api/estimate",
+        "My Draft.pdf",
+        fake_pdf,
+        vec![
+            ("target", "Italian"),
+            ("provider", "mock"),
+            ("model", "mock-identity"),
+        ],
+    )
+    .await;
+    assert_eq!(pdf_est.status(), StatusCode::OK);
+    let pdf_est_body = response_json(pdf_est).await;
+    assert_eq!(pdf_est_body["converted_from_pdf"], json!(true));
+    assert!(pdf_est_body["segments"].as_u64().unwrap_or(0) > 0);
+}

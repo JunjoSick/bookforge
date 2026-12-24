@@ -1337,3 +1337,131 @@ test('wizard pre-translation Book Bible generates, edits, approves, and binds bo
   await d.context.launchTranslation();
   assert.equal(launchBookId, 'book_deadbeef1234', 'launch forwards bound book_id to /api/translate');
 });
+
+test('wizard supports PDF auto-convert, Anthropic/Gemini hints, bilingual layout forwarding, and DeepSeek off-peak scheduling', async () => {
+  const d = await dashboard();
+  const stage = { innerHTML: '' };
+  const wizbody = { innerHTML: '' };
+  const costbox = { innerHTML: '' };
+  const dsBox = { innerHTML: '', hidden: true };
+  d.nodes.set('#stage', stage);
+  d.nodes.set('#wizbody', wizbody);
+  d.nodes.set('#costbox', costbox);
+  d.nodes.set('#deepseek-window-box', dsBox);
+  d.nodes.set('#launchstatus', { textContent: '', classList: { toggle() {} } });
+  d.nodes.set('#wiznext', { disabled: false, textContent: 'Start translation' });
+
+  let pdfConvertCalled = false;
+  let capturedLaunchFd = null;
+  const futureMs = Date.now() + 90 * 60 * 1000;
+
+  d.respond((url, opts) => {
+    if (url === '/api/upload/convert-pdf' && opts.method === 'POST') {
+      pdfConvertCalled = true;
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          book_id: 'book_pdf123456789',
+          converted_from_pdf: true,
+          cache_hit: false,
+          pages: 14,
+          chapters: 3,
+          reflow_merges: 22,
+          removed_furniture: 10,
+          low_confidence_pages: 0,
+        }),
+      };
+    }
+    if (url === '/api/estimate' && opts.method === 'POST') {
+      return {
+        ok: true,
+        json: async () => ({
+          segments: 20,
+          input_tokens: 12000,
+          output_tokens: 13000,
+          cost_usd: 0.40,
+          est_cost_usd_total: 0.40,
+          deepseek_pricing_window: {
+            is_off_peak: false,
+            window_utc: '16:30–00:30 UTC',
+            multiplier: 0.5,
+            discount_percent: 50,
+            standard_cost_usd: 0.40,
+            off_peak_cost_usd: 0.20,
+            effective_cost_usd: 0.40,
+            minutes_until_change: 90,
+            next_off_peak_start_ms: futureMs,
+          },
+        }),
+      };
+    }
+    if (url === '/api/translate' && opts.method === 'POST') {
+      capturedLaunchFd = opts.body;
+      return { ok: false, json: async () => ({ error: 'stop after capture' }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  // 1. Anthropic & Gemini reasoning wire hints.
+  const anthHint = d.context.reasoningWireHintHtml('anthropic', '', 'high');
+  assert.ok(anthHint.includes('budget_tokens": 8192'), anthHint);
+  assert.ok(anthHint.includes('ephemeral system-prompt caching'), anthHint);
+  const gemHint = d.context.reasoningWireHintHtml('gemini', '', 'low');
+  assert.ok(gemHint.includes('thinkingBudget": 1024'), gemHint);
+  const gemOff = d.context.reasoningWireHintHtml('gemini', '', 'off');
+  assert.ok(gemOff.includes('thinkingBudget": 0'), gemOff);
+
+  // 2. Dropping a PDF triggers /api/upload/convert-pdf and renders conversion banner.
+  d.run(`
+    App.options.providers = [
+      { id: 'deepseek', label: 'deepseek', default_model: 'deepseek-v4-flash', models: ['deepseek-v4-flash'], requires_key: true },
+      { id: 'anthropic', label: 'Anthropic (Claude)', default_model: 'claude-sonnet-4-5', models: ['claude-sonnet-4-5'], requires_key: true },
+      { id: 'gemini', label: 'Google Gemini', default_model: 'gemini-2.5-flash', models: ['gemini-2.5-flash'], requires_key: true }
+    ];
+    App.screen = 'wizard';
+    App.wizard = freshWizard();
+    App.wizard.provider = 'deepseek';
+    App.wizard.model = 'deepseek-v4-flash';
+    App.wizard.to = 'Italian';
+  `);
+  const fakePdf = new Blob(['%PDF-1.7\nhello'], { type: 'application/pdf' });
+  fakePdf.name = 'manuscript.pdf';
+  const dropped = d.context.bfDroppedEpub({
+    preventDefault() {},
+    dataTransfer: { files: [fakePdf] },
+  });
+  assert.ok(dropped, 'bfDroppedEpub must accept .pdf files');
+  d.context.bfAttachWizardFile(fakePdf);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(pdfConvertCalled, true);
+  assert.ok(d.run('buildWizardPdfStatusHtml(App.wizard)').includes('14 pages'));
+  assert.ok(d.run('buildWizardPdfStatusHtml(App.wizard)').includes('22 paragraphs reflowed'));
+
+  // 3. Step 4 renders DeepSeek off-peak banner and allows scheduling + cancelling cleanly.
+  d.run('App.wizard.step = 3;');
+  d.context.renderReviewStep(wizbody);
+  await d.context.requestEstimate();
+  assert.equal(dsBox.hidden, false);
+  assert.ok(dsBox.innerHTML.includes('Standard pricing'), dsBox.innerHTML);
+  assert.ok(dsBox.innerHTML.includes('16:30 UTC'), dsBox.innerHTML);
+  assert.ok(dsBox.innerHTML.includes('$0.20'), dsBox.innerHTML);
+
+  d.context.bfScheduleOffPeakLaunch();
+  assert.ok(d.run('Boolean(App.wizard.scheduledLaunch)'), 'off-peak launch should be scheduled');
+  assert.ok(dsBox.innerHTML.includes('Cancel schedule'), dsBox.innerHTML);
+  d.context.bfCancelScheduledLaunch();
+  assert.equal(d.run('App.wizard.scheduledLaunch'), null, 'cancelling clears scheduled timer');
+
+  // 4. Bilingual layout controls forward bilingual_mode, bilingual_style, bilingual_separator.
+  d.context.bfPickBilingualMode('append-text');
+  d.context.bfPickBilingualStyle('prominent');
+  d.run('App.wizard.bilingualSeparator = " — ";');
+  assert.ok(wizbody.innerHTML.includes('Bilingual inline'), wizbody.innerHTML);
+  await d.context.launchTranslation();
+  assert.ok(capturedLaunchFd, 'launchTranslation must submit FormData');
+  assert.equal(capturedLaunchFd.get('bilingual_mode'), 'append-text');
+  assert.equal(capturedLaunchFd.get('bilingual_style'), 'prominent');
+  assert.equal(capturedLaunchFd.get('bilingual_separator'), ' — ');
+});

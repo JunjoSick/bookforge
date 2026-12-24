@@ -2,10 +2,82 @@ use super::*;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/upload/convert-pdf", post(convert_pdf_upload_route))
         .route("/api/estimate", post(estimate_translate))
         .route("/api/translate", post(launch_translate))
         .route("/api/bible/generate", post(generate_book_bible_route))
         .route("/api/bible/apply", post(apply_book_bible_route))
+}
+
+async fn convert_pdf_upload_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut file_name = "upload.pdf".to_string();
+    let mut fields: HashMap<String, String> = HashMap::new();
+    while let Some(field) = multipart.next_field().await? {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "file" {
+            if let Some(fname) = field.file_name()
+                && !fname.is_empty()
+            {
+                file_name = fname.to_string();
+            }
+            file_bytes = Some(field.bytes().await?.to_vec());
+        } else {
+            fields.insert(name, field.text().await?);
+        }
+    }
+
+    let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
+        return Ok(bad_request("upload a PDF file"));
+    };
+    if !pdf_ingest::is_pdf_upload(&file_name, &bytes) {
+        return Ok(bad_request("expected a PDF file (.pdf)"));
+    }
+
+    let source = field_value(&fields, "source");
+    let book_id = crate::commands::bible::deterministic_book_id_from_bytes(&bytes);
+    let upload_dir = state.upload_dir.clone();
+    let converted = tokio::task::spawn_blocking(move || {
+        ensure_private_dir_under(Path::new(".bookforge"), &upload_dir)?;
+        pdf_ingest::convert_or_load_cached_pdf(
+            &upload_dir,
+            &bytes,
+            &file_name,
+            source.as_deref(),
+            None,
+        )
+    })
+    .await?;
+
+    match converted {
+        Ok(summary) => Ok(Json(json!({
+            "ok": true,
+            "book_id": book_id,
+            "converted_from_pdf": summary.converted_from_pdf,
+            "cache_hit": summary.cache_hit,
+            "pdf_sha16": summary.pdf_sha16,
+            "epub_filename": summary.epub_filename,
+            "pages": summary.pages,
+            "chapters": summary.chapters,
+            "blocks": summary.blocks,
+            "coverage_percent": summary.coverage_percent,
+            "text_coverage_available": summary.text_coverage_available,
+            "low_confidence_pages": summary.low_confidence_pages,
+            "reflow_merges": summary.reflow_merges,
+            "removed_furniture": summary.removed_furniture,
+            "warnings": summary.warnings,
+        }))
+        .into_response()),
+        Err(err) => Ok(bad_request(&err.to_string())),
+    }
 }
 
 fn valid_book_id(id: &str) -> bool {
@@ -46,7 +118,7 @@ async fn launch_translate(
     }
 
     let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
-        return Ok(bad_request("upload an EPUB file"));
+        return Ok(bad_request("upload an EPUB or PDF file"));
     };
     let Some(target) = field_value(&fields, "target") else {
         return Ok(bad_request("target language is required"));
@@ -166,6 +238,24 @@ async fn launch_translate(
     };
     let auto_bible = field_value(&fields, "auto_bible")
         .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "on"));
+    let bilingual_mode = match field_value(&fields, "bilingual_mode") {
+        Some(raw) => match parse_dashboard_bilingual_mode(&raw) {
+            Some(mode) => Some(mode),
+            None => return Ok(bad_request("unsupported bilingual_mode")),
+        },
+        None => None,
+    };
+    let bilingual_style = match field_value(&fields, "bilingual_style") {
+        Some(raw) => match parse_dashboard_bilingual_style(&raw) {
+            Some(style) => Some(style),
+            None => return Ok(bad_request("unsupported bilingual_style")),
+        },
+        None => None,
+    };
+    let bilingual_separator = match parse_dashboard_bilingual_separator(&fields) {
+        Ok(sep) => sep,
+        Err(message) => return Ok(bad_request(message)),
+    };
 
     let supplied_key = (provider != "mock")
         .then(|| field_value(&fields, "api_key"))
@@ -207,19 +297,31 @@ async fn launch_translate(
     // The monotonic sequence disambiguates two uploads of the same file name
     // landing within one millisecond (launch-filename-collision quality fix);
     // the run directory itself stays job-id keyed once the child registers.
-    let stem = sanitize_component(strip_epub_suffix(&file_name));
+    let stem = sanitize_component(strip_book_suffix(&file_name));
     let tag = format!("{}-{}-{stem}", now_ms(), next_launch_seq());
     let upload_dir = state.upload_dir.clone();
     let input_path = upload_dir.join(format!("{tag}.epub"));
     let out_path = upload_dir.join(format!("{tag}.{}.epub", sanitize_component(&target)));
     let write_input_path = input_path.clone();
-    // A 64 MB EPUB must not be memcpy'd to disk on an async worker thread.
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    let upload_file_name = file_name.clone();
+    let upload_source = field_value(&fields, "source");
+    // A 64 MB EPUB (or PDF converted via poppler + reflow) must not run on an
+    // async worker thread.
+    let pdf_summary = match tokio::task::spawn_blocking(move || -> Result<_> {
         ensure_private_dir_under(Path::new(".bookforge"), &upload_dir)?;
-        write_private_file(&write_input_path, &bytes)?;
-        Ok(())
+        pdf_ingest::prepare_uploaded_epub(
+            &upload_dir,
+            &bytes,
+            &upload_file_name,
+            upload_source.as_deref(),
+            &write_input_path,
+        )
     })
-    .await??;
+    .await?
+    {
+        Ok(summary) => summary,
+        Err(err) => return Ok(bad_request(&err.to_string())),
+    };
 
     let exe = std::env::current_exe()?;
     let mut command = tokio::process::Command::new(exe);
@@ -299,6 +401,21 @@ async fn launch_translate(
     if auto_bible {
         command.arg("--auto-bible");
     }
+    if let Some(mode) = bilingual_mode {
+        command.arg("--mode").arg(bilingual_mode_arg(mode));
+        if mode != bookforge_core::config::BilingualMode::Replace {
+            if let Some(style) = bilingual_style {
+                command
+                    .arg("--bilingual-style")
+                    .arg(bilingual_style_arg(style));
+            }
+            if mode == bookforge_core::config::BilingualMode::AppendText
+                && let Some(ref sep) = bilingual_separator
+            {
+                command.arg("--bilingual-separator").arg(sep);
+            }
+        }
+    }
     if field_value(&fields, "validate_output")
         .is_some_and(|value| matches!(value.as_str(), "true" | "on" | "1"))
     {
@@ -365,6 +482,9 @@ async fn launch_translate(
         "input_path": input_path.display().to_string(),
         "output_path": out_path.display().to_string(),
         "provider": provider,
+        "bilingual_mode": bilingual_mode.map(bilingual_mode_arg).unwrap_or("replace"),
+        "converted_from_pdf": pdf_summary.is_some(),
+        "pdf_conversion": pdf_summary,
         "pid": pid,
         "completed_immediately": completed_immediately,
         "completed_with_failures": completed_with_failures,
@@ -428,10 +548,16 @@ async fn estimate_translate(
     }
 
     let mut file_bytes: Option<Vec<u8>> = None;
+    let mut file_name = "upload.epub".to_string();
     let mut fields: HashMap<String, String> = HashMap::new();
     while let Some(field) = multipart.next_field().await? {
         let name = field.name().unwrap_or_default().to_string();
         if name == "file" {
+            if let Some(fname) = field.file_name()
+                && !fname.is_empty()
+            {
+                file_name = fname.to_string();
+            }
             file_bytes = Some(field.bytes().await?.to_vec());
         } else {
             fields.insert(name, field.text().await?);
@@ -439,7 +565,7 @@ async fn estimate_translate(
     }
 
     let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
-        return Ok(bad_request("upload an EPUB file"));
+        return Ok(bad_request("upload an EPUB or PDF file"));
     };
     let provider = field_value(&fields, "provider").unwrap_or_else(|| "mock".to_string());
     if !supported_provider(&provider) {
@@ -508,13 +634,20 @@ async fn estimate_translate(
         None => None,
     };
     let store_path_for_est = state.store_path.clone();
+    let upload_dir_for_est = state.upload_dir.clone();
     let provider_for_passes = provider.clone();
     let provider_for_json = provider.clone();
 
     let result = tokio::task::spawn_blocking(move || {
         let temp = PrivateTempDir::create().context("failed to create a private temp directory")?;
         let path = temp.path.join("book.epub");
-        write_private_file(&path, &bytes)?;
+        let pdf_summary = pdf_ingest::prepare_uploaded_epub(
+            &upload_dir_for_est,
+            &bytes,
+            &file_name,
+            source.as_deref(),
+            &path,
+        )?;
         let options = super::estimate::EstimateOptions {
             source_language: source.as_deref(),
             target_language: &target,
@@ -542,12 +675,13 @@ async fn estimate_translate(
             book_id: book_id.as_deref(),
             store_path: Some(&store_path_for_est),
         };
-        super::estimate::estimate_epub_with_options(&path, &options)
+        let est = super::estimate::estimate_epub_with_options(&path, &options)?;
+        Ok::<_, anyhow::Error>((est, pdf_summary))
     })
     .await?;
 
-    let est = match result {
-        Ok(est) => est,
+    let (est, pdf_summary) = match result {
+        Ok(pair) => pair,
         Err(err) => return Ok(bad_request(&format!("could not estimate: {err}"))),
     };
     // Pass-cost planning surcharges (same heuristics and catalog as
@@ -566,6 +700,29 @@ async fn estimate_translate(
     let cost_usd_range = match (est.cost_low_usd, est.cost_high_usd) {
         (Some(low), Some(high)) => Some(json!({ "low": low, "high": high })),
         _ => None,
+    };
+    let deepseek_pricing_window = if provider_for_json == "deepseek" {
+        let win = bookforge_core::providers::deepseek_off_peak_window_now(&est.model);
+        let standard_usd = est_cost_usd_total.or(est.cost_usd);
+        let off_peak_usd = standard_usd.map(|c| c * win.discount_multiplier);
+        let effective_usd = if win.is_off_peak {
+            off_peak_usd
+        } else {
+            standard_usd
+        };
+        Some(json!({
+            "is_off_peak": win.is_off_peak,
+            "window_utc": win.window_utc,
+            "multiplier": win.discount_multiplier,
+            "discount_percent": win.discount_percent,
+            "standard_cost_usd": standard_usd,
+            "off_peak_cost_usd": off_peak_usd,
+            "effective_cost_usd": effective_usd,
+            "minutes_until_change": win.minutes_until_change,
+            "next_off_peak_start_ms": win.next_off_peak_start_ms,
+        }))
+    } else {
+        None
     };
     Ok(Json(json!({
         "segments": est.segments,
@@ -593,6 +750,9 @@ async fn estimate_translate(
         "est_cost_usd_passes": est_cost_usd_passes,
         "est_cost_usd_optional_passes": surcharge_total,
         "est_cost_usd_total": est_cost_usd_total,
+        "deepseek_pricing_window": deepseek_pricing_window,
+        "converted_from_pdf": pdf_summary.is_some(),
+        "pdf_conversion": pdf_summary,
     }))
     .into_response())
 }
@@ -640,6 +800,55 @@ pub(super) fn parse_dashboard_reasoning(raw: &str) -> Option<bookforge_core::Rea
         "high" => Some(bookforge_core::ReasoningMode::High),
         _ => None,
     }
+}
+
+fn parse_dashboard_bilingual_mode(raw: &str) -> Option<bookforge_core::config::BilingualMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "replace" => Some(bookforge_core::config::BilingualMode::Replace),
+        "append-block" | "append_block" => Some(bookforge_core::config::BilingualMode::AppendBlock),
+        "append-text" | "append_text" => Some(bookforge_core::config::BilingualMode::AppendText),
+        _ => None,
+    }
+}
+
+fn bilingual_mode_arg(mode: bookforge_core::config::BilingualMode) -> &'static str {
+    match mode {
+        bookforge_core::config::BilingualMode::Replace => "replace",
+        bookforge_core::config::BilingualMode::AppendBlock => "append-block",
+        bookforge_core::config::BilingualMode::AppendText => "append-text",
+    }
+}
+
+fn parse_dashboard_bilingual_style(raw: &str) -> Option<bookforge_core::config::BilingualStyle> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(bookforge_core::config::BilingualStyle::Minimal),
+        "prominent" => Some(bookforge_core::config::BilingualStyle::Prominent),
+        "inline-only" | "inline_only" => Some(bookforge_core::config::BilingualStyle::InlineOnly),
+        _ => None,
+    }
+}
+
+fn bilingual_style_arg(style: bookforge_core::config::BilingualStyle) -> &'static str {
+    match style {
+        bookforge_core::config::BilingualStyle::Minimal => "minimal",
+        bookforge_core::config::BilingualStyle::Prominent => "prominent",
+        bookforge_core::config::BilingualStyle::InlineOnly => "inline-only",
+    }
+}
+
+fn parse_dashboard_bilingual_separator(
+    fields: &HashMap<String, String>,
+) -> std::result::Result<Option<String>, &'static str> {
+    let Some(raw) = fields.get("bilingual_separator") else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.chars().count() > 32 || raw.chars().any(|c| c.is_control()) {
+        return Err("bilingual_separator must be 1-32 printable characters");
+    }
+    Ok(Some(raw.clone()))
 }
 
 pub(super) fn supported_provider(provider: &str) -> bool {
@@ -780,10 +989,16 @@ async fn generate_book_bible_route(
     }
 
     let mut file_bytes: Option<Vec<u8>> = None;
+    let mut file_name = "upload.epub".to_string();
     let mut fields: HashMap<String, String> = HashMap::new();
     while let Some(field) = multipart.next_field().await? {
         let name = field.name().unwrap_or_default().to_string();
         if name == "file" {
+            if let Some(fname) = field.file_name()
+                && !fname.is_empty()
+            {
+                file_name = fname.to_string();
+            }
             file_bytes = Some(field.bytes().await?.to_vec());
         } else {
             fields.insert(name, field.text().await?);
@@ -791,7 +1006,7 @@ async fn generate_book_bible_route(
     }
 
     let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
-        return Ok(bad_request("upload an EPUB file first"));
+        return Ok(bad_request("upload an EPUB or PDF file first"));
     };
     let Some(target) = field_value(&fields, "target") else {
         return Ok(bad_request("target language is required"));
@@ -851,13 +1066,25 @@ async fn generate_book_bible_route(
     }
 
     let book_id = crate::commands::bible::deterministic_book_id_from_bytes(&bytes);
-    let (temp, epub_path) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let upload_dir_for_bible = state.upload_dir.clone();
+    let source_for_pdf = source.clone();
+    let (temp, epub_path) = match tokio::task::spawn_blocking(move || -> Result<_> {
         let temp = PrivateTempDir::create().context("failed to create a private temp directory")?;
         let path = temp.path.join("book.epub");
-        write_private_file(&path, &bytes)?;
+        let _ = pdf_ingest::prepare_uploaded_epub(
+            &upload_dir_for_bible,
+            &bytes,
+            &file_name,
+            source_for_pdf.as_deref(),
+            &path,
+        )?;
         Ok((temp, path))
     })
-    .await??;
+    .await?
+    {
+        Ok(pair) => pair,
+        Err(err) => return Ok(bad_request(&err.to_string())),
+    };
 
     let request = crate::commands::bible::BookBibleRequest {
         input_path: epub_path,

@@ -100,6 +100,64 @@
         }
       }
     },
+    "anthropic": {
+      "models": {
+        "claude-sonnet-4-5": {
+          "input_per_million_usd": 3.00,
+          "output_per_million_usd": 15.00,
+          "input_cache_per_million_usd": 0.30
+        },
+        "claude-opus-4-5": {
+          "input_per_million_usd": 5.00,
+          "output_per_million_usd": 25.00,
+          "input_cache_per_million_usd": 0.50
+        },
+        "claude-haiku-4-5": {
+          "input_per_million_usd": 1.00,
+          "output_per_million_usd": 5.00,
+          "input_cache_per_million_usd": 0.10
+        },
+        "claude-sonnet-4-20250514": {
+          "input_per_million_usd": 3.00,
+          "output_per_million_usd": 15.00,
+          "input_cache_per_million_usd": 0.30
+        },
+        "claude-3-7-sonnet-20250219": {
+          "input_per_million_usd": 3.00,
+          "output_per_million_usd": 15.00,
+          "input_cache_per_million_usd": 0.30
+        }
+      }
+    },
+    "gemini": {
+      "models": {
+        "gemini-2.5-flash": {
+          "input_per_million_usd": 0.30,
+          "output_per_million_usd": 2.50,
+          "input_cache_per_million_usd": 0.03
+        },
+        "gemini-2.5-flash-lite": {
+          "input_per_million_usd": 0.10,
+          "output_per_million_usd": 0.40,
+          "input_cache_per_million_usd": 0.01
+        },
+        "gemini-2.5-pro": {
+          "input_per_million_usd": 1.25,
+          "output_per_million_usd": 10.00,
+          "input_cache_per_million_usd": 0.125
+        },
+        "gemini-3-flash-preview": {
+          "input_per_million_usd": 0.50,
+          "output_per_million_usd": 3.00,
+          "input_cache_per_million_usd": 0.05
+        },
+        "gemini-3.1-pro-preview": {
+          "input_per_million_usd": 2.00,
+          "output_per_million_usd": 12.00,
+          "input_cache_per_million_usd": 0.20
+        }
+      }
+    },
     "openai-compatible": {
       "models": {
         "gpt-4o-mini": {

@@ -53,6 +53,7 @@ mod entities;
 mod glossary;
 mod jobs;
 mod options;
+mod pdf_ingest;
 mod security;
 mod styles;
 mod translation;
@@ -91,6 +92,8 @@ const ELEVENLABS_VOICE_TIMEOUT_SECONDS: u64 = 10;
 const PROVIDER_KEY_ENVS: &[(&str, &str)] = &[
     ("deepseek", "DEEPSEEK_API_KEY"),
     ("openrouter", "OPENROUTER_API_KEY"),
+    ("anthropic", "ANTHROPIC_API_KEY"),
+    ("gemini", "GEMINI_API_KEY"),
     ("openai-compatible", "OPENAI_API_KEY"),
 ];
 const AUDIO_PROVIDER_KEY_ENVS: &[(&str, &str)] = &[
@@ -155,6 +158,20 @@ const OPENROUTER_MODELS: &[&str] = &[
     "deepseek/deepseek-v4-flash",
     "google/gemini-2.5-flash-lite",
     "google/gemini-2.5-flash",
+];
+const ANTHROPIC_MODELS: &[&str] = &[
+    "claude-sonnet-4-5",
+    "claude-opus-4-5",
+    "claude-haiku-4-5",
+    "claude-sonnet-4-20250514",
+    "claude-3-7-sonnet-20250219",
+];
+const GEMINI_MODELS: &[&str] = &[
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
 ];
 const OPENAI_COMPATIBLE_MODELS: &[&str] = &["gpt-4o-mini", "gpt-4o"];
 const DASHBOARD_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'";
@@ -813,11 +830,18 @@ fn field_value(fields: &HashMap<String, String>, key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn strip_epub_suffix(name: &str) -> &str {
+fn strip_book_suffix(name: &str) -> &str {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    base.strip_suffix(".epub")
-        .or_else(|| base.strip_suffix(".EPUB"))
-        .unwrap_or(base)
+    for suffix in [".epub", ".EPUB", ".pdf", ".PDF"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            return stripped;
+        }
+    }
+    base
+}
+
+fn strip_epub_suffix(name: &str) -> &str {
+    strip_book_suffix(name)
 }
 
 /// Reduce arbitrary user text to a safe single path component.
