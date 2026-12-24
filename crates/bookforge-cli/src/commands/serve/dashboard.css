@@ -497,6 +497,33 @@ button.adv-cell:hover{border-color:var(--accentline);background:var(--card)}
 .rev-ed-batch-lbl{font:600 11px var(--sans);text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-right:2px}
 .rev-ed-cat-btn{text-transform:capitalize}
 
+/* ================= Pre-Translation Book Bible (Wizard) ================= */
+.bible-card{margin:14px 0;padding:15px 17px;border:1px solid var(--accentline);border-radius:var(--radius-md);background:var(--card);box-shadow:var(--shadow-sm)}
+.bible-card.approved{border-color:var(--goodline);background:color-mix(in srgb,var(--goodbg) 35%,var(--card))}
+.bible-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.bible-title{font:600 14.5px var(--serif);color:var(--ink);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.bible-sub{font:400 12.5px/1.5 var(--sans);color:var(--muted);margin-top:3px;max-width:640px}
+.bible-msg{margin-top:9px;padding:8px 11px;border-radius:8px;font:500 12px/1.45 var(--sans)}
+.bible-msg.good{background:var(--goodbg);border:1px solid var(--goodline);color:var(--good)}
+.bible-msg.bad{background:var(--dangerbg);border:1px solid var(--dangerline);color:var(--danger)}
+.bible-preview{margin-top:12px;padding-top:11px;border-top:1px solid var(--line)}
+.bible-brief{font:400 13.5px/1.55 var(--serif);color:var(--ink);margin-bottom:5px}
+.bible-meta{font:500 11.5px var(--sans);color:var(--muted);margin-bottom:10px}
+.bible-tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.bible-rows{display:flex;flex-direction:column;gap:7px;max-height:260px;overflow-y:auto;padding-right:2px}
+.bible-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft)}
+.bible-row.on{border-color:var(--accentline);background:var(--card)}
+.bible-inp{flex:1 1 130px;min-width:105px;padding:5px 8px;font-size:12.5px}
+.bible-sel{width:96px;flex:none;padding:5px 7px;font-size:12px}
+.bible-role{flex:0.8 1 100px;min-width:90px;padding:5px 8px;font-size:12px}
+.bible-empty{font:400 12.5px var(--sans);color:var(--muted);padding:10px 4px}
+.bible-style-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.bible-field{display:flex;flex-direction:column;gap:4px}
+.bible-field.full{grid-column:1 / -1}
+.bible-field > span{font:600 11px var(--sans);text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.bible-actions{margin-top:12px;padding-top:10px;border-top:1px dashed var(--line);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+@media (max-width:680px){.bible-style-grid{grid-template-columns:1fr}}
+
 .rev-findings{display:flex;flex-direction:column;gap:10px;margin-bottom:16px}
 .rev-finding{padding:13px 15px;border-radius:var(--radius-md);background:var(--card);border:1px solid var(--warnline);box-shadow:var(--shadow-sm)}
 .rev-finding.high{border-color:var(--dangerline)}

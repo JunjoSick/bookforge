@@ -556,3 +556,38 @@ test('editorial review drawer runs offline audit, displays consistency sheet and
     expect(errors).toEqual([]);
   });
 });
+
+test('wizard Pre-Translation Book Bible generates editable preview, binds book_id, and launches translation', async ({ page }, testInfo) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const epubPath = testInfo.outputPath('bible-e2e.epub');
+  buildMinimalEpub(epubPath, 'Book Bible Proof');
+
+  await withServer(testInfo, async ({ bootstrap }) => {
+    await page.setViewportSize({ width: 1366, height: 860 });
+    await page.goto(bootstrap);
+
+    await page.getByRole('button', { name: '+ New translation', exact: true }).first().click();
+    await page.locator('#fileinput').setInputFiles(epubPath);
+    await page.locator('#wiznext').click();
+    await page.locator('#wiznext').click();
+    await page.locator('#wiznext').click();
+
+    // Switch provider to offline mock in Advanced, then generate Book Bible.
+    await page.locator('.advtoggle').click();
+    await page.locator('.advbody .chip', { hasText: 'mock' }).first().click();
+
+    await expect(page.locator('#wiz-bible-generate')).toBeVisible();
+    await page.locator('#wiz-bible-generate').click();
+
+    await expect(page.locator('#wiz-bible-preview')).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('#wiz-bible-preview')).toContainText('Offline mock Book Bible');
+    await page.locator('#wiz-bible-approve').click();
+    await expect(page.locator('#wiz-bible-badge')).toContainText(/Active · book_/, { timeout: 10_000 });
+
+    // Launch translation with the bound Book Bible and verify completion.
+    await page.locator('#wiznext').click();
+    await expect(page.locator('#progpill')).toContainText(/Completed/i, { timeout: 25_000 });
+    expect(errors).toEqual([]);
+  });
+});

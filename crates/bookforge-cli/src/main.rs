@@ -26,9 +26,9 @@ use commands::serve;
 #[cfg(feature = "tui")]
 use commands::watch;
 use commands::{
-    audiobook, control as control_commands, convert, correct, doctor, editorial_review, entity,
-    estimate, glossary, ingest_flags, inspect, plan, reconfigure, reflow, resume, retry, review,
-    status, style, tail, translate, validate,
+    audiobook, bible, control as control_commands, convert, correct, doctor, editorial_review,
+    entity, estimate, glossary, ingest_flags, inspect, plan, reconfigure, reflow, resume, retry,
+    review, status, style, tail, translate, validate,
 };
 #[cfg(any(test, not(feature = "serve")))]
 use std::io::Write;
@@ -77,6 +77,8 @@ enum Command {
     Estimate(estimate::EstimateArgs),
     /// Inspect an EPUB offline and recommend translation settings.
     Plan(plan::PlanArgs),
+    /// Generate a pre-translation Book Bible (entities, glossary, style sheet).
+    Bible(bible::BibleArgs),
     /// Translate an EPUB and checkpoint every completed segment.
     Translate(Box<translate::TranslateArgs>),
     /// Ask a running job to pause after its current safe boundary.
@@ -196,6 +198,7 @@ async fn run_command(command: Command, cancel_token: CancellationToken) -> Resul
         Command::Audiobook(args) => audiobook::run(args, cancel_token).await,
         Command::Estimate(args) => estimate::run(args).await,
         Command::Plan(args) => plan::run(args).await,
+        Command::Bible(args) => bible::run(args, cancel_token).await,
         Command::Translate(args) => translate::run(*args, cancel_token).await,
         Command::Pause(args) => control_commands::pause(args).await,
         Command::Reconfigure(args) => reconfigure::run(args).await,

@@ -84,6 +84,11 @@ pub struct EstimateArgs {
     #[arg(long = "entities")]
     pub entities: Vec<PathBuf>,
 
+    /// Optional book ID whose saved Knowledge Base / Book Bible entries should
+    /// be included in rendered prompt sizing (read-only).
+    #[arg(long)]
+    pub book_id: Option<String>,
+
     /// Control model reasoning / thinking mode (`auto`, `off`, `on`, `low`,
     /// `medium`, `high`). Scales estimated output tokens when reasoning is
     /// active so quotes reflect hidden chain-of-thought billing.
@@ -159,6 +164,8 @@ pub(crate) struct EstimateOptions<'a> {
     pub(crate) glossary_format: GlossaryFormat,
     pub(crate) style: &'a [PathBuf],
     pub(crate) entities: &'a [PathBuf],
+    pub(crate) book_id: Option<&'a str>,
+    pub(crate) store_path: Option<&'a Path>,
 }
 
 /// Token and cost estimate for translating an EPUB. Factored out of [`run`] so
@@ -273,17 +280,39 @@ pub(crate) fn estimate_epub_with_options(
         .map(str::to_string)
         .unwrap_or_else(|| default_model_id(options.provider).to_string());
 
+    let readonly_store = options
+        .book_id
+        .filter(|id| !id.trim().is_empty())
+        .and_then(|_| {
+            let db_path = options
+                .store_path
+                .unwrap_or_else(|| Path::new(".bookforge/jobs.sqlite"));
+            db_path
+                .is_file()
+                .then(|| bookforge_store::JobStore::open_read_only(db_path).ok())
+                .flatten()
+        });
+
     let glossary_run_config = load_readonly_glossary(
         options.glossary,
+        readonly_store.as_ref(),
+        options.book_id,
         options.source_language,
         options.target_language,
         options.glossary_format,
         options.glossary_budget_tokens,
         &segments,
     )?;
-    let style_run_config = load_readonly_style(options.style, options.target_language)?;
+    let style_run_config = load_readonly_style(
+        options.style,
+        readonly_store.as_ref(),
+        options.book_id,
+        options.target_language,
+    )?;
     let entity_run_config = load_readonly_entities(
         options.entities,
+        readonly_store.as_ref(),
+        options.book_id,
         options.source_language,
         options.target_language,
     )?;
@@ -403,30 +432,60 @@ pub(crate) fn estimate_epub_with_options(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_readonly_glossary(
     files: &[PathBuf],
+    store: Option<&bookforge_store::JobStore>,
+    book_id: Option<&str>,
     source_language: Option<&str>,
     target_language: &str,
     format: GlossaryFormat,
     budget_tokens: usize,
     segments: &[bookforge_core::segment::Segment],
 ) -> Result<GlossaryRunConfig> {
-    if files.is_empty() {
+    let mut terms = Vec::new();
+    if let (Some(store), Some(book_id)) = (store, book_id) {
+        if let Some(src) = source_language {
+            terms.extend(
+                store
+                    .load_active_glossary_terms(src, target_language, Some(book_id), None)
+                    .unwrap_or_default(),
+            );
+            if !src.eq_ignore_ascii_case("auto") {
+                terms.extend(
+                    store
+                        .load_active_glossary_terms("auto", target_language, Some(book_id), None)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| t.scope_kind == bookforge_core::GlossaryScopeKind::Book),
+                );
+            }
+        } else {
+            terms.extend(
+                store
+                    .load_active_glossary_terms_for_target(target_language, Some(book_id), None)
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    for path in files {
+        terms.extend(crate::commands::glossary::read_glossary_file(path)?);
+    }
+    if terms.is_empty() {
         return Ok(GlossaryRunConfig {
             format,
             ..GlossaryRunConfig::default()
         });
-    }
-    let mut terms = Vec::new();
-    for path in files {
-        terms.extend(crate::commands::glossary::read_glossary_file(path)?);
     }
     let active: Vec<_> = terms
         .into_iter()
         .filter(|term| {
             term.active()
                 && term.target_language.eq_ignore_ascii_case(target_language)
-                && source_language.is_none_or(|src| term.source_language.eq_ignore_ascii_case(src))
+                && source_language.is_none_or(|src| {
+                    term.source_language.eq_ignore_ascii_case(src)
+                        || term.source_language.eq_ignore_ascii_case("auto")
+                })
         })
         .collect();
     let merged = merge_scope_terms(&active);
@@ -439,8 +498,23 @@ fn load_readonly_glossary(
     })
 }
 
-fn load_readonly_style(files: &[PathBuf], target_language: &str) -> Result<Option<StyleRunConfig>> {
+fn load_readonly_style(
+    files: &[PathBuf],
+    store: Option<&bookforge_store::JobStore>,
+    book_id: Option<&str>,
+    target_language: &str,
+) -> Result<Option<StyleRunConfig>> {
     let mut sheets = Vec::new();
+    if let (Some(store), Some(book_id)) = (store, book_id) {
+        for stored in store
+            .load_active_style_sheets(target_language, Some(book_id), None)
+            .unwrap_or_default()
+        {
+            if let Ok(sheet) = crate::commands::style::parse_style_toml(&stored.content_toml) {
+                sheets.push(sheet);
+            }
+        }
+    }
     for path in files {
         let sheet = crate::commands::style::read_style_file(path)?;
         if sheet.target_language.eq_ignore_ascii_case(target_language) {
@@ -462,22 +536,55 @@ fn load_readonly_style(files: &[PathBuf], target_language: &str) -> Result<Optio
 
 fn load_readonly_entities(
     files: &[PathBuf],
+    store: Option<&bookforge_store::JobStore>,
+    book_id: Option<&str>,
     source_language: Option<&str>,
     target_language: &str,
 ) -> Result<Option<EntityRunConfig>> {
-    if files.is_empty() {
-        return Ok(None);
-    }
     let mut entities = Vec::new();
+    if let (Some(store), Some(book_id)) = (store, book_id) {
+        let eff_src = source_language.unwrap_or("auto");
+        let mut stored = store
+            .load_active_entities(eff_src, target_language, Some(book_id), None)
+            .unwrap_or_default();
+        if !eff_src.eq_ignore_ascii_case("auto") {
+            stored.extend(
+                store
+                    .load_active_entities("auto", target_language, Some(book_id), None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| e.scope_kind == bookforge_core::GlossaryScopeKind::Book),
+            );
+        }
+        for r in stored {
+            entities.push(bookforge_core::entity::Entity {
+                id: Some(r.id),
+                scope_kind: r.scope_kind,
+                scope_id: r.scope_id,
+                source_name: r.source_name,
+                target_name: r.target_name,
+                gender_target: r.gender_target,
+                role: r.role,
+                notes: r.notes,
+                source_language: r.source_language,
+                target_language: r.target_language,
+            });
+        }
+    }
     for path in files {
         entities.extend(crate::commands::entity::read_entities_file(path)?);
+    }
+    if entities.is_empty() {
+        return Ok(None);
     }
     let filtered: Vec<_> = entities
         .into_iter()
         .filter(|entity| {
             entity.target_language.eq_ignore_ascii_case(target_language)
-                && source_language
-                    .is_none_or(|src| entity.source_language.eq_ignore_ascii_case(src))
+                && source_language.is_none_or(|src| {
+                    entity.source_language.eq_ignore_ascii_case(src)
+                        || entity.source_language.eq_ignore_ascii_case("auto")
+                })
         })
         .collect();
     let merged = merge_scope_entities(&filtered);
@@ -543,6 +650,8 @@ pub async fn run(args: EstimateArgs) -> Result<()> {
         glossary_format: args.glossary_format,
         style: &args.style,
         entities: &args.entities,
+        book_id: args.book_id.as_deref(),
+        store_path: None,
     };
     let result = estimate_epub_with_options(&args.input, &options)?;
 
@@ -1083,6 +1192,8 @@ category = "object"
             glossary_format: GlossaryFormat::Json,
             style: &[],
             entities: &[],
+            book_id: None,
+            store_path: None,
         };
         let compact = estimate_epub_with_options(&epub, &base_opts).unwrap();
         assert!(compact.source_tokens > 0);

@@ -159,18 +159,22 @@ pub(crate) fn prepare_entities_run_config(
         let entities = crate::commands::entity::read_entities_file(path)?;
         crate::commands::entity::upsert_entities(store, &entities)?;
     }
-    // Without a source language we can't load entities (they're keyed on
-    // both languages). The run still needs a stable fingerprint.
-    let Some(source_language) = source_language else {
-        let fp = bookforge_core::entity::entities_fingerprint(&[]);
-        return Ok(PreparedEntities {
-            run_config: None,
-            fingerprint: fp,
-            rendered_block: String::new(),
-        });
-    };
-    let stored =
-        store.load_active_entities(source_language, target_language, book_id, series_id)?;
+    let effective_source = source_language
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    let mut stored =
+        store.load_active_entities(effective_source, target_language, book_id, series_id)?;
+    // If an explicit source language was set, also include any book-scoped
+    // `"auto"` entities (for example from an auto-detected Book Bible).
+    if effective_source != "auto" && book_id.is_some() {
+        let auto_book: Vec<_> = store
+            .load_active_entities("auto", target_language, book_id, None)?
+            .into_iter()
+            .filter(|e| e.scope_kind == bookforge_core::GlossaryScopeKind::Book)
+            .collect();
+        stored.extend(auto_book);
+    }
     let active: Vec<bookforge_core::entity::Entity> = stored
         .into_iter()
         .map(|r| bookforge_core::entity::Entity {
@@ -297,7 +301,21 @@ pub(crate) fn prepare_glossary_run_config(
 ) -> Result<PreparedGlossary> {
     let imported_terms = import_glossary_files(store, glossary_files)?;
     let mut active_terms = if let Some(source_language) = source_language {
-        store.load_active_glossary_terms(source_language, target_language, book_id, series_id)?
+        let mut loaded = store.load_active_glossary_terms(
+            source_language,
+            target_language,
+            book_id,
+            series_id,
+        )?;
+        if !source_language.eq_ignore_ascii_case("auto") && book_id.is_some() {
+            loaded.extend(
+                store
+                    .load_active_glossary_terms("auto", target_language, book_id, None)?
+                    .into_iter()
+                    .filter(|t| t.scope_kind == bookforge_core::GlossaryScopeKind::Book),
+            );
+        }
+        loaded
     } else {
         store.load_active_glossary_terms_for_target(target_language, book_id, series_id)?
     };

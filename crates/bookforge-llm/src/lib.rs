@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod book_bible;
 mod budget;
 pub mod concurrency;
 pub mod double_check;
@@ -19,6 +20,10 @@ pub use batch::{
     blocking_source_copy_error, build_translation_batches, collect_repair_items,
     parse_batch_response, repack_batches_for_prompt_overhead, split_batch,
     translate_batches_with_callback, translate_batches_with_control,
+};
+pub use book_bible::{
+    BookBibleConfig, BookBibleEntity, BookBibleGlossaryTerm, BookBibleProposal, BookBibleReport,
+    BookBibleStyle, build_book_bible_digest, generate_book_bible,
 };
 pub use budget::{RenderedPrimaryEstimate, estimate_rendered_primary_requests};
 pub use concurrency::{AdaptiveLimiter, PauseSignal, PauseState};

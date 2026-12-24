@@ -560,6 +560,36 @@ impl LlmProvider for MockProvider {
                 })
                 .collect::<Vec<_>>();
             serde_json::to_string(&json!({ "items": items }))?
+        } else if template == "book_bible" {
+            serde_json::to_string(&json!({
+                "summary": format!("Offline mock Book Bible prepared for {}.", self.target_language),
+                "entities": [{
+                    "source_name": "Captain Vera",
+                    "target_name": "Captain Vera",
+                    "gender_target": "f",
+                    "role": "protagonist",
+                    "notes": "Keep spelling consistent across every chapter."
+                }],
+                "glossary_terms": [{
+                    "source_text": "Harbor Watch",
+                    "target_text": format!("Harbor Watch ({})", self.target_language),
+                    "category": "place",
+                    "notes": "Canonical institutional rendering.",
+                    "case_sensitive": false
+                }],
+                "style": {
+                    "narration": format!("Natural literary prose in {}.", self.target_language),
+                    "narration_tense": "consistent narrative past tense",
+                    "dialogue_default": "natural direct speech matching character register",
+                    "loanword_policy": "translate conceptual terms; preserve proper names",
+                    "narrator_register": "measured and clear",
+                    "preserve_anglicisms": false,
+                    "target_audience": "general readers",
+                    "do_not_translate": ["BookForge"],
+                    "preserve_punctuation": ["« »", "’"],
+                    "free_text_instructions": "Maintain consistent quotation marks, apostrophes, and terminology from Chapter 1 onward."
+                }
+            }))?
         } else if template == "editorial_consistency" {
             serde_json::to_string(&json!({
                 "summary": "Mock editorial consistency check completed with 1 canonical convention.",

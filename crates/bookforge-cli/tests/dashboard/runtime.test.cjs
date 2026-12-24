@@ -1222,3 +1222,118 @@ test('editorial review studio renders consistency sheet, redline cards, 1-click 
   assert.equal(wizFormData.get('double_check_model'), 'anthropic/claude-sonnet-4');
   assert.equal(wizFormData.get('double_check_reasoning'), 'medium');
 });
+
+test('wizard pre-translation Book Bible generates, edits, approves, and binds book_id into estimate and launch', async () => {
+  const d = await dashboard();
+  const wizbody = { innerHTML: '' };
+  d.nodes.set('#wizbody', wizbody);
+  d.nodes.set('#costbox', { innerHTML: '' });
+  d.nodes.set('#launchstatus', { textContent: '', classList: { toggle() {} } });
+  d.nodes.set('#wiznext', { disabled: false, textContent: 'Start translation' });
+
+  let generatedCalled = false;
+  let applyPayload = null;
+  let estimateBookId = null;
+  let launchBookId = null;
+
+  d.respond((url, opts) => {
+    if (url === '/api/bible/generate' && opts.method === 'POST') {
+      generatedCalled = true;
+      return {
+        ok: true,
+        json: async () => ({
+          book_id: 'book_deadbeef1234',
+          book_title: 'What Is To Be Done?',
+          source_language: 'English',
+          target_language: 'Italian',
+          provider: 'deepseek',
+          model: 'deepseek-flash',
+          detected_candidates: 24,
+          sampled_chapters: 6,
+          cost_usd: 0.012,
+          proposal: {
+            summary: 'Polemical monograph requiring consistent Russian transliterations.',
+            entities: [
+              { source_name: 'Plekhanov', target_name: 'Plechanov', gender_target: 'm', role: 'theorist', notes: '' },
+            ],
+            glossary_terms: [
+              { source_text: 'Economism', target_text: 'economicismo', category: 'style', notes: '' },
+            ],
+            style: {
+              narration: 'Crisp polemical prose',
+              narration_tense: 'passato prossimo',
+              do_not_translate: ['Iskra'],
+              preserve_punctuation: ['« »', '’'],
+              free_text_instructions: 'Use Italian guillemets.',
+            },
+          },
+        }),
+      };
+    }
+    if (url === '/api/bible/apply' && opts.method === 'POST') {
+      applyPayload = JSON.parse(opts.body);
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          book_id: applyPayload.book_id,
+          scope_kind: applyPayload.scope_kind,
+          scope_id: applyPayload.book_id,
+          glossary_saved: applyPayload.glossary_terms.length,
+          entities_saved: applyPayload.entities.length,
+          style_saved: true,
+        }),
+      };
+    }
+    if (url === '/api/estimate' && opts.method === 'POST') {
+      estimateBookId = opts.body.get('book_id');
+      return { ok: true, json: async () => ({ segments: 12, input_tokens: 4200, output_tokens: 4800, cost_usd: 0.05 }) };
+    }
+    if (url === '/api/translate' && opts.method === 'POST') {
+      launchBookId = opts.body.get('book_id');
+      return { ok: false, json: async () => ({ error: 'dry-run stop' }) };
+    }
+    if (url === '/api/providers/status') {
+      return { ok: true, json: async () => ({}) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+
+  d.run(`
+    App.options.providers = [
+      { id: 'deepseek', label: 'DeepSeek', default_model: 'deepseek-flash', models: ['deepseek-flash'], requires_key: true }
+    ];
+    App.screen = 'wizard';
+    App.wizard = freshWizard();
+    App.wizard.step = 3;
+    App.wizard.file = new Blob(['epub'], { type: 'application/epub+zip' });
+    App.wizard.fileName = 'lenin.epub';
+    App.wizard.from = 'English';
+    App.wizard.to = 'Italian';
+  `);
+
+  d.context.renderReviewStep(wizbody);
+  assert.ok(wizbody.innerHTML.includes('Pre-Translation Book Bible'), 'renders Book Bible card on step 4');
+
+  await d.context.bfGenerateBookBible();
+  assert.equal(generatedCalled, true);
+  assert.ok(wizbody.innerHTML.includes('Polemical monograph'), 'renders Book Bible brief');
+  assert.ok(wizbody.innerHTML.includes('Plechanov'), 'renders entity target in editable preview');
+
+  // Edit entity target and switch tabs before approving.
+  d.context.bfBibleEdit('entities', 0, 'target_name', 'Georgij Plechanov');
+  d.context.bfBibleTab('glossary');
+  assert.ok(wizbody.innerHTML.includes('economicismo'), 'renders glossary tab');
+  d.context.bfBibleTab('style');
+  assert.ok(wizbody.innerHTML.includes('passato prossimo'), 'renders style & typography tab');
+
+  await d.context.bfApproveBookBible();
+  assert.equal(applyPayload.book_id, 'book_deadbeef1234');
+  assert.equal(applyPayload.entities[0].target_name, 'Georgij Plechanov');
+  assert.equal(applyPayload.glossary_terms[0].target_text, 'economicismo');
+  assert.equal(d.run('App.wizard.bookId'), 'book_deadbeef1234');
+  assert.equal(estimateBookId, 'book_deadbeef1234', 'estimate re-runs with bound book_id');
+
+  await d.context.launchTranslation();
+  assert.equal(launchBookId, 'book_deadbeef1234', 'launch forwards bound book_id to /api/translate');
+});

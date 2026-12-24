@@ -387,12 +387,69 @@ where
     for diagnostic in store.take_diagnostics() {
         tracing::warn!(surface = "translate", "{diagnostic}");
     }
+    let effective_book_id: Option<String> = match cli_args.book_id.clone() {
+        Some(id) => Some(id),
+        None if cli_args.auto_bible => Some(
+            crate::commands::bible::deterministic_book_id_for_file(input)?,
+        ),
+        None => None,
+    };
+
+    if cli_args.auto_bible {
+        let bible_book_id = effective_book_id
+            .as_deref()
+            .expect("auto_bible resolves a deterministic book_id");
+        let bible_source = config.source_language.as_deref().unwrap_or("auto");
+        let existing_styles = store.list_style_sheets(
+            Some(&config.target_language),
+            Some(bookforge_core::GlossaryScopeKind::Book),
+            Some(bible_book_id),
+        )?;
+        if existing_styles.is_empty() {
+            progress.emit(bookforge_core::ProgressEvent::StageStarted {
+                stage: "book_bible".to_string(),
+                timestamp_ms: bookforge_core::progress::now_ms(),
+            });
+            let bible_cfg = bookforge_llm::BookBibleConfig::new(
+                config.source_language.clone(),
+                &config.target_language,
+                &config.provider,
+                &provider_run.model,
+            );
+            let bible_report = bookforge_llm::generate_book_bible(
+                provider_run.provider.clone(),
+                &book,
+                &bible_cfg,
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("auto Book Bible pass failed: {err}"))?;
+            let saved = crate::commands::bible::apply_book_bible_to_store(
+                &store,
+                bookforge_core::GlossaryScopeKind::Book,
+                Some(bible_book_id),
+                bible_source,
+                &config.target_language,
+                &bible_report.proposal,
+            )?;
+            if human_stdout_enabled(cli_args.ui) {
+                println!(
+                    "Book Bible ({}): {} entities · {} glossary terms · style={}",
+                    bible_book_id, saved.entities_saved, saved.glossary_saved, saved.style_saved
+                );
+            }
+            progress.emit(bookforge_core::ProgressEvent::StageFinished {
+                stage: "book_bible".to_string(),
+                timestamp_ms: bookforge_core::progress::now_ms(),
+            });
+        }
+    }
+
     let glossary = prepare_glossary_run_config(
         &store,
         &cli_args.glossary,
         config.source_language.as_deref(),
         &config.target_language,
-        cli_args.book_id.as_deref(),
+        effective_book_id.as_deref(),
         cli_args.series_id.as_deref(),
         cli_args.glossary_format,
         cli_args.glossary_budget_tokens,
@@ -415,7 +472,7 @@ where
         &store,
         &cli_args.style,
         &config.target_language,
-        cli_args.book_id.as_deref(),
+        effective_book_id.as_deref(),
         cli_args.series_id.as_deref(),
     )?;
     let entities = prepare_entities_run_config(
@@ -423,7 +480,7 @@ where
         &cli_args.entities,
         config.source_language.as_deref(),
         &config.target_language,
-        cli_args.book_id.as_deref(),
+        effective_book_id.as_deref(),
         cli_args.series_id.as_deref(),
     )?;
     let job = store.create_job(CreateJob {
@@ -435,7 +492,7 @@ where
         model: &provider_run.model,
         base_url: provider_run.base_url.as_deref(),
         api_key_env: provider_run.api_key_env.as_deref(),
-        book_id: cli_args.book_id.as_deref(),
+        book_id: effective_book_id.as_deref(),
         series_id: cli_args.series_id.as_deref(),
     })?;
     if human_stdout_enabled(cli_args.ui) {

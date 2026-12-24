@@ -6654,3 +6654,156 @@ async fn editorial_review_endpoints_run_audit_persist_redlines_and_apply_with_ep
             .any(|e| e.source_name == "Plekhanov" && e.target_name == "Plechanov")
     );
 }
+
+#[tokio::test]
+async fn book_bible_endpoints_generate_apply_and_affect_estimate_prompt_overhead() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let epub_path = temp.path().join("bible-book.epub");
+    build_fixture_epub(&epub_path);
+    let epub = std::fs::read(&epub_path).unwrap();
+    let store_path = temp.path().join("jobs.sqlite");
+    let _ = JobStore::open(&store_path).expect("store initializes");
+    let session = "book-bible-session";
+    let router = dashboard_router(test_state_with_store(session, store_path.clone()));
+
+    let multipart_post = |uri: &'static str, fields: Vec<(&'static str, String)>| {
+        let router = router.clone();
+        let epub = epub.clone();
+        async move {
+            let boundary = "----bf-bible-boundary";
+            let mut body = Vec::new();
+            for (name, value) in fields {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bible-book.epub\"\r\nContent-Type: application/epub+zip\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&epub);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", TEST_HOST)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header("cookie", session_cookie_value(session))
+                .body(Body::from(body))
+                .expect("request builds");
+            router.oneshot(req).await.expect("route responds")
+        }
+    };
+
+    // Baseline estimate without a Book Bible bound.
+    let est_before_resp = multipart_post(
+        "/api/estimate",
+        vec![
+            ("target", "Italian".to_string()),
+            ("provider", "mock".to_string()),
+            ("model", "mock-identity".to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(est_before_resp.status(), StatusCode::OK);
+    let est_before = response_json(est_before_resp).await;
+    let overhead_before = est_before["prompt_overhead_tokens"].as_u64().unwrap_or(0);
+
+    // Generate Book Bible via POST /api/bible/generate with mock provider.
+    let gen_resp = multipart_post(
+        "/api/bible/generate",
+        vec![
+            ("target", "Italian".to_string()),
+            ("source", "English".to_string()),
+            ("provider", "mock".to_string()),
+            ("model", "mock-identity".to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+    let gen_body = response_json(gen_resp).await;
+    let book_id = gen_body["book_id"].as_str().unwrap().to_string();
+    assert!(book_id.starts_with("book_"));
+    assert!(
+        !gen_body["proposal"]["entities"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !gen_body["proposal"]["glossary_terms"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Reject traversal / invalid book_id cleanly.
+    let bad_apply = post_json(
+        &router,
+        "/api/bible/apply",
+        Some(session),
+        json!({
+            "book_id": "../escape",
+            "target_language": "Italian",
+            "entities": [],
+            "glossary_terms": [],
+            "style": {}
+        }),
+    )
+    .await;
+    assert_eq!(bad_apply.status(), StatusCode::BAD_REQUEST);
+
+    // Approve & persist the generated Book Bible via POST /api/bible/apply.
+    let apply_resp = post_json(
+        &router,
+        "/api/bible/apply",
+        Some(session),
+        json!({
+            "book_id": book_id,
+            "scope_kind": "book",
+            "source_language": "English",
+            "target_language": "Italian",
+            "entities": gen_body["proposal"]["entities"],
+            "glossary_terms": gen_body["proposal"]["glossary_terms"],
+            "style": gen_body["proposal"]["style"],
+        }),
+    )
+    .await;
+    assert_eq!(apply_resp.status(), StatusCode::OK);
+    let apply_body = response_json(apply_resp).await;
+    assert_eq!(apply_body["ok"], json!(true));
+    assert_eq!(apply_body["entities_saved"], json!(1));
+    assert_eq!(apply_body["glossary_saved"], json!(1));
+    assert_eq!(apply_body["style_saved"], json!(true));
+
+    // Estimate with book_id bound now includes the Book Bible's style + entity prompt overhead.
+    let est_after_resp = multipart_post(
+        "/api/estimate",
+        vec![
+            ("target", "Italian".to_string()),
+            ("source", "English".to_string()),
+            ("provider", "mock".to_string()),
+            ("model", "mock-identity".to_string()),
+            ("book_id", book_id.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(est_after_resp.status(), StatusCode::OK);
+    let est_after = response_json(est_after_resp).await;
+    let overhead_after = est_after["prompt_overhead_tokens"].as_u64().unwrap_or(0);
+    assert!(
+        overhead_after > overhead_before,
+        "bound Book Bible should raise prompt_overhead_tokens ({overhead_after} <= {overhead_before})"
+    );
+}
