@@ -340,6 +340,20 @@ impl JobStore {
               FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS translation_revisions (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              job_id TEXT NOT NULL,
+              segment_id TEXT NOT NULL,
+              origin TEXT NOT NULL,
+              provider TEXT NOT NULL,
+              model TEXT NOT NULL,
+              prompt_version TEXT NOT NULL,
+              translated_text TEXT NOT NULL,
+              blocks_json TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(job_id, segment_id) REFERENCES segments(job_id, id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS entities (
               id INTEGER PRIMARY KEY,
               scope_kind TEXT NOT NULL CHECK(scope_kind IN ('global', 'series', 'book')),
@@ -437,6 +451,8 @@ impl JobStore {
              ON translation_attempts(job_id);
              CREATE INDEX IF NOT EXISTS idx_translation_attempt_segments_job_segment
              ON translation_attempt_segments(job_id, segment_id);
+             CREATE INDEX IF NOT EXISTS idx_translation_revisions_segment
+             ON translation_revisions(job_id, segment_id, id DESC);
              CREATE INDEX IF NOT EXISTS idx_jobs_created_at
              ON jobs(created_at);",
         )?;
@@ -530,6 +546,13 @@ impl JobStore {
             ensure_column(&conn, "qa_findings", "suggested_translation", "TEXT")?;
             ensure_column(&conn, "qa_findings", "reviewer_model", "TEXT")?;
             record_migration(&conn, 15, "v3_0_editorial_review_suggestions")?;
+        }
+
+        // Version 16 (editorial review studio v2) introduces
+        // `translation_revisions` to snapshot pre-correction translations so
+        // manual edits and applied redlines can be undone or reverted cleanly.
+        if !migration_applied(&conn, 16)? {
+            record_migration(&conn, 16, "v3_0_translation_revisions")?;
         }
 
         Ok(())

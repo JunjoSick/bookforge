@@ -8,10 +8,10 @@ pub use db::{
     NewGlossaryCandidate, NewSegmentFlag, NewStyleSheet, PendingPublicationFile,
     PendingPublicationRecord, PruneJobDeletion, PruneJobsOptions, PruneJobsReport, QaFinding,
     QaFindingCount, QaFindingKind, QaFindingSeverity, RecordTranslationAttempt, RetryScope,
-    SaveCachedTranslation, SaveEditorialReview, SaveManualCorrection, SaveNeedsReview,
-    SaveTranslation, SegmentRecord, SegmentStatus, StorageDoctor, StoreError,
+    RevertRevisionResult, SaveCachedTranslation, SaveEditorialReview, SaveManualCorrection,
+    SaveNeedsReview, SaveTranslation, SegmentRecord, SegmentStatus, StorageDoctor, StoreError,
     StoredBlockTranslation, StoredEditorialReview, StoredEntity, StoredGlossaryCandidate,
     StoredQaFinding, StoredSegmentTranslation, StoredStyleSheet, TranslationAttemptOutcome,
     TranslationAttemptPhase, TranslationAttemptRecord, TranslationAttemptSummary,
-    aggregate_findings, classify_segment_error, run_doctor,
+    TranslationRevision, aggregate_findings, classify_segment_error, run_doctor,
 };

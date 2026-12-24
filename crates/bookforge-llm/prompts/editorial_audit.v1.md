@@ -23,12 +23,14 @@ Strict editorial discipline:
   - You MUST preserve EVERY marker listed in `required_markers` (exact tag names, exact counts, properly nested `<m1>...</m1>` / self-closing `<br1/>`) and EVERY literal listed in `protected_spans` verbatim.
   - If multiple issues affect the same block, put the combined clean replacement in the highest-severity issue's `suggested_translation` (and set `suggested_translation` to `null` on secondary issues for the same block, or give the same clean combined replacement).
   - Never invent new markers, never drop markers, never alter URLs or protected identifiers.
+- Commentary language: write ALL `message` explanations exclusively in {{review_language}}. Do NOT switch languages mid-book or mix languages inside `message`. Keep `source_excerpt`, `translation_excerpt`, and `suggested_translation` in their actual source/target text.
 - Return ONLY valid JSON matching the exact schema requested. No markdown fences or commentary outside JSON.
 
 ## User
 
 Source language: "{{source_language}}"
 Target language: "{{target_language}}"
+Editorial commentary language: "{{review_language}}"
 {{glossary_block}}{{style_block}}{{entities_block}}{{consistency_block}}
 Review these translated blocks in reading order:
 {{items_json}}

@@ -33,6 +33,14 @@ pub(super) fn routes() -> Router<AppState> {
             post(apply_high_editorial_suggestions),
         )
         .route(
+            "/api/jobs/{id}/editorial-review/apply-batch",
+            post(apply_batch_editorial_suggestions),
+        )
+        .route(
+            "/api/jobs/{id}/editorial-review/promote-rules",
+            post(promote_editorial_rules),
+        )
+        .route(
             "/api/jobs/{id}/findings/{finding_id}/apply",
             post(apply_finding_suggestion),
         )
@@ -43,6 +51,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/api/jobs/{id}/segments/{segment_id}/translation",
             post(save_manual_translation),
+        )
+        .route(
+            "/api/jobs/{id}/segments/{segment_id}/revert",
+            post(revert_segment_translation),
         )
         .route(
             "/api/jobs/{id}/segments/{segment_id}/flag",
@@ -1473,6 +1485,8 @@ struct StartEditorialReviewRequest {
     #[serde(default = "default_editorial_consistency_pass")]
     consistency_pass: bool,
     #[serde(default)]
+    review_language: Option<String>,
+    #[serde(default)]
     concurrency: Option<usize>,
 }
 
@@ -1792,6 +1806,14 @@ async fn start_editorial_review(
     let runs_map = state.editorial_runs.clone();
     let store_path = state.store_path.clone();
     let job_id_task = id.clone();
+    let review_language = body
+        .review_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| "English".to_string());
+
     let request = super::editorial_review::EditorialReviewRequest {
         job_id: id.clone(),
         provider: Some(provider.clone()),
@@ -1802,6 +1824,7 @@ async fn start_editorial_review(
         reasoning: Some(reasoning),
         auto_fix,
         consistency_pass: body.consistency_pass,
+        review_language,
         concurrency,
         batch_target_tokens: 6_000,
     };
@@ -1983,10 +2006,46 @@ async fn apply_finding_suggestion(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ApplyBatchEditorialRequest {
+    #[serde(default)]
+    severity: Option<String>,
+    #[serde(default)]
+    kinds: Option<Vec<String>>,
+}
+
 async fn apply_high_editorial_suggestions(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
     headers: HeaderMap,
+) -> Result<Response, AppError> {
+    apply_filtered_editorial_suggestions(
+        id,
+        state,
+        headers,
+        ApplyBatchEditorialRequest {
+            severity: Some("high".to_string()),
+            kinds: None,
+        },
+    )
+    .await
+}
+
+async fn apply_batch_editorial_suggestions(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: Option<Json<ApplyBatchEditorialRequest>>,
+) -> Result<Response, AppError> {
+    let body = request.map(|Json(b)| b).unwrap_or_default();
+    apply_filtered_editorial_suggestions(id, state, headers, body).await
+}
+
+async fn apply_filtered_editorial_suggestions(
+    id: String,
+    state: AppState,
+    headers: HeaderMap,
+    body: ApplyBatchEditorialRequest,
 ) -> Result<Response, AppError> {
     if let Some(response) = reject_invalid_job_id(&id) {
         return Ok(response);
@@ -1994,6 +2053,38 @@ async fn apply_high_editorial_suggestions(
     if let Some(response) = reject_mutation(&headers, &state) {
         return Ok(response);
     }
+
+    let kind_filter: Option<std::collections::HashSet<String>> = body.kinds.and_then(|list| {
+        let normalized: std::collections::HashSet<String> = list
+            .into_iter()
+            .map(|raw| raw.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.starts_with("editorial_") {
+                    s
+                } else {
+                    format!("editorial_{s}")
+                }
+            })
+            .collect();
+        (!normalized.is_empty()).then_some(normalized)
+    });
+
+    let high_only = match body
+        .severity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) if raw.eq_ignore_ascii_case("high") || raw.eq_ignore_ascii_case("error") => true,
+        Some(raw) if raw.eq_ignore_ascii_case("all") => false,
+        Some(_) => {
+            return Ok(bad_request(
+                "unsupported severity filter (expected 'high' or 'all')",
+            ));
+        }
+        None => kind_filter.is_none(),
+    };
 
     let store_path = state.store_path.clone();
     let lock = job_correction_lock(&state, &id)?;
@@ -2006,7 +2097,15 @@ async fn apply_high_editorial_suggestions(
             let mut seen_blocks = std::collections::HashSet::new();
             let mut edits = Vec::new();
             for finding in findings {
-                if !finding.kind.starts_with("editorial_") || finding.severity != "error" {
+                if !finding.kind.starts_with("editorial_") {
+                    continue;
+                }
+                if high_only && finding.severity != "error" && finding.severity != "high" {
+                    continue;
+                }
+                if let Some(ref allowed) = kind_filter
+                    && !allowed.contains(&finding.kind.to_ascii_lowercase())
+                {
                     continue;
                 }
                 let (Some(block_id), Some(suggested)) = (
@@ -2027,7 +2126,7 @@ async fn apply_high_editorial_suggestions(
                 }
             }
             if edits.is_empty() {
-                anyhow::bail!("no high-severity editorial suggestions are available to apply");
+                anyhow::bail!("no matching editorial suggestions are available to apply");
             }
             let outcome = super::correct::correct_job_blocks_batch(&store, &id, &edits)?;
             let remaining = store
@@ -2056,6 +2155,277 @@ async fn apply_high_editorial_suggestions(
 
     match outcome {
         Ok(resp) => Ok(Json(resp).into_response()),
+        Err(err) => Ok(bad_request(&err.to_string())),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RevertSegmentRequest {
+    #[serde(default)]
+    to_original: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct RevertSegmentResponse {
+    #[serde(flatten)]
+    outcome: super::correct::RevertOutcome,
+    output_path: Option<String>,
+    output_exists: bool,
+    output_is_draft: bool,
+    download_url: Option<String>,
+    download_filename: Option<String>,
+    output_sha256: Option<String>,
+}
+
+async fn revert_segment_translation(
+    AxumPath((id, segment_id)): AxumPath<(String, String)>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: Option<Json<RevertSegmentRequest>>,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_invalid_job_id(&id) {
+        return Ok(response);
+    }
+    if !valid_segment_id(&segment_id) {
+        return Ok(bad_request("invalid segment id"));
+    }
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+    let to_original = request.map(|Json(r)| r.to_original).unwrap_or(false);
+    let store_path = state.store_path.clone();
+    let lock = job_correction_lock(&state, &id)?;
+    let evict_job_id = id.clone();
+    let outcome = {
+        let _guard = lock.lock().await;
+        tokio::task::spawn_blocking(move || -> Result<RevertSegmentResponse> {
+            let store = JobStore::open(store_path)?;
+            let outcome =
+                super::correct::revert_job_segment(&store, &id, &segment_id, to_original)?;
+            let job = store.get_job(&id)?;
+            let export = job.as_ref().map(|j| export_info_for_job(j, true));
+            Ok(RevertSegmentResponse {
+                outcome,
+                output_path: job.map(|j| j.output_path.display().to_string()),
+                output_exists: export.as_ref().is_some_and(|e| e.exists),
+                output_is_draft: export.as_ref().is_some_and(|e| e.is_draft),
+                download_url: export.as_ref().and_then(|e| e.download_url.clone()),
+                download_filename: export.as_ref().map(|e| e.download_filename.clone()),
+                output_sha256: export.and_then(|e| e.sha256),
+            })
+        })
+        .await?
+    };
+    if outcome.is_ok() {
+        evict_idle_correction_lock(&state, &evict_job_id);
+    }
+
+    match outcome {
+        Ok(resp) => Ok(Json(resp).into_response()),
+        Err(err) => Ok(bad_request(&err.to_string())),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PromoteRulesRequest {
+    #[serde(default)]
+    scope_kind: Option<String>,
+    items: Vec<PromoteRuleItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromoteRuleItem {
+    #[serde(default)]
+    target_type: Option<String>,
+    source_text: String,
+    target_text: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    gender_target: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+async fn promote_editorial_rules(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PromoteRulesRequest>,
+) -> Result<Response, AppError> {
+    if let Some(response) = reject_invalid_job_id(&id) {
+        return Ok(response);
+    }
+    if let Some(response) = reject_mutation(&headers, &state) {
+        return Ok(response);
+    }
+    if body.items.is_empty() {
+        return Ok(bad_request(
+            "select at least one consistency rule to promote",
+        ));
+    }
+
+    let scope_kind_raw = body
+        .scope_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("book");
+    let scope_kind = match scope_kind_raw.to_ascii_lowercase().as_str() {
+        "book" => bookforge_core::glossary::GlossaryScopeKind::Book,
+        "global" => bookforge_core::glossary::GlossaryScopeKind::Global,
+        _ => return Ok(bad_request("scope_kind must be 'book' or 'global'")),
+    };
+
+    let store_path = state.store_path.clone();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+        let store = JobStore::open(store_path)?;
+        let Some(job) = store.get_job(&id)? else {
+            anyhow::bail!("job '{id}' was not found");
+        };
+        let scope_id = if scope_kind == bookforge_core::glossary::GlossaryScopeKind::Global {
+            None
+        } else {
+            Some(
+                job.book_id
+                    .clone()
+                    .or_else(|| {
+                        job.input_sha256
+                            .as_deref()
+                            .filter(|h| h.len() >= 12)
+                            .map(|h| format!("book_{}", &h[..12]))
+                    })
+                    .unwrap_or_else(|| job.id.clone()),
+            )
+        };
+        let source_language = job
+            .source_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string();
+        let target_language = job.target_lang.clone();
+
+        let mut seen_glossary = std::collections::HashSet::new();
+        let mut glossary_terms = Vec::new();
+        struct OwnedEntity {
+            source_name: String,
+            target_name: String,
+            gender_target: Option<bookforge_core::entity::EntityGender>,
+            role: Option<String>,
+            notes: Option<String>,
+        }
+        let mut seen_entities = std::collections::HashSet::new();
+        let mut owned_entities = Vec::new();
+
+        for item in body.items {
+            let source = item.source_text.trim().to_string();
+            let target = item.target_text.trim().to_string();
+            if source.is_empty() || target.is_empty() {
+                continue;
+            }
+            let target_type = item
+                .target_type
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("glossary");
+            let notes = item
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if target_type.eq_ignore_ascii_case("entity") {
+                if seen_entities.insert(source.to_lowercase()) {
+                    let gender_target = item.gender_target.as_deref().and_then(|g| {
+                        match g.trim().to_ascii_lowercase().as_str() {
+                            "m" | "masculine" => {
+                                Some(bookforge_core::entity::EntityGender::Masculine)
+                            }
+                            "f" | "feminine" => {
+                                Some(bookforge_core::entity::EntityGender::Feminine)
+                            }
+                            "n" | "neuter" => Some(bookforge_core::entity::EntityGender::Neuter),
+                            _ => None,
+                        }
+                    });
+                    let role = item
+                        .role
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    owned_entities.push(OwnedEntity {
+                        source_name: source,
+                        target_name: target,
+                        gender_target,
+                        role,
+                        notes,
+                    });
+                }
+            } else if seen_glossary.insert(source.to_lowercase()) {
+                let category = item
+                    .category
+                    .as_deref()
+                    .map(super::glossary::parse_glossary_category)
+                    .unwrap_or(bookforge_core::glossary::GlossaryCategory::Other);
+                glossary_terms.push(bookforge_core::GlossaryTerm {
+                    id: None,
+                    scope_kind,
+                    scope_id: scope_id.clone(),
+                    source_text: source,
+                    target_text: target,
+                    category,
+                    notes,
+                    case_sensitive: false,
+                    always_active: false,
+                    status: bookforge_core::glossary::GlossaryStatus::UserSeeded,
+                    source_language: source_language.clone(),
+                    target_language: target_language.clone(),
+                    source_count: 1,
+                });
+            }
+        }
+
+        if glossary_terms.is_empty() && owned_entities.is_empty() {
+            anyhow::bail!("no non-empty consistency rules to save");
+        }
+
+        let glossary_saved = store.upsert_glossary_terms(&glossary_terms)?;
+        let entity_rows: Vec<bookforge_store::NewEntity<'_>> = owned_entities
+            .iter()
+            .map(|e| bookforge_store::NewEntity {
+                scope_kind,
+                scope_id: scope_id.as_deref(),
+                source_name: &e.source_name,
+                target_name: &e.target_name,
+                gender_target: e.gender_target,
+                role: e.role.as_deref(),
+                notes: e.notes.as_deref(),
+                source_language: &source_language,
+                target_language: &target_language,
+            })
+            .collect();
+        let entities_saved = store.upsert_entities(&entity_rows)?;
+
+        Ok(json!({
+            "ok": true,
+            "scope_kind": scope_kind.as_str(),
+            "scope_id": scope_id,
+            "source_language": source_language,
+            "target_language": target_language,
+            "glossary_saved": glossary_saved,
+            "entities_saved": entities_saved,
+            "total_saved": glossary_saved + entities_saved,
+        }))
+    })
+    .await?;
+
+    match outcome {
+        Ok(payload) => Ok(Json(payload).into_response()),
         Err(err) => Ok(bad_request(&err.to_string())),
     }
 }

@@ -1941,7 +1941,7 @@ async function renderProgress(stage) {
         <button type="button" class="btn btn-ghost btn-sm" id="resumebtn" ${canResume && !isRunning ? "" : "disabled"} onclick="bfJobControl('${esc(d.id)}','resume')">Resume</button>
         <button type="button" class="btn btn-ghost btn-sm" id="stopbtn" ${(isRunning || isPaused) ? "" : "disabled"} onclick="bfJobControl('${esc(d.id)}','stop')">Stop</button>
         <button type="button" class="btn ${hasUnresolved ? "btn-primary" : "btn-ghost"} btn-sm" onclick="bfGo('review',{selected:'${esc(d.id)}'})">Open review →</button>
-        ${!isRunning && !isPaused ? `<button type="button" class="btn btn-ghost btn-sm" id="prog-editorial-btn" onclick="bfOpenEditorialReview('${esc(d.id)}')">✦ Editorial review</button>` : ""}
+        <button type="button" class="btn btn-ghost btn-sm" id="prog-editorial-btn" ${(isRunning || isPaused) ? "hidden" : ""} onclick="bfOpenEditorialReview('${esc(d.id)}')">✦ Editorial review</button>
         <button type="button" class="btn btn-ghost btn-sm" id="retrybtn" ${hasUnresolved ? "" : "disabled"} onclick="bfRetry('${esc(d.id)}')">Retry failed / needs-review</button>
       </div>
       <div class="prog-toast" id="toast"></div>
@@ -2073,11 +2073,12 @@ function syncProgressControls(status, summary, runtime) {
     st === "needsreview" || st === "failed"
   );
   const canResume = isPaused || st === "stopped" || st === "failed" || st === "needsreview" || Boolean(runtime && runtime.resumable_work);
-  const pauseBtn = $("#pausebtn"), resumeBtn = $("#resumebtn"), stopBtn = $("#stopbtn"), retryBtn = $("#retrybtn");
+  const pauseBtn = $("#pausebtn"), resumeBtn = $("#resumebtn"), stopBtn = $("#stopbtn"), retryBtn = $("#retrybtn"), edBtn = $("#prog-editorial-btn");
   if (pauseBtn) pauseBtn.disabled = !isRunning;
   if (stopBtn) stopBtn.disabled = !(isRunning || isPaused);
   if (resumeBtn) resumeBtn.disabled = isRunning || !canResume;
   if (retryBtn) retryBtn.disabled = !hasUnresolved;
+  if (edBtn) edBtn.hidden = isRunning || isPaused;
 }
 
 function updateState(s, detailHint) {
@@ -2491,6 +2492,7 @@ function segApplicableEditorialRedlines(seg) {
 function docEditorialStats(doc) {
   const segs = (doc && doc.segments) || [];
   let totalFindings = 0, segmentsWithFindings = 0, applicableHigh = 0, applicableAll = 0;
+  const kindCounts = Object.create(null);
   for (const s of segs) {
     const ef = segEditorialFindings(s);
     if (ef.length) {
@@ -2500,11 +2502,86 @@ function docEditorialStats(doc) {
         if (f.block_id && f.suggested_translation && String(f.suggested_translation).trim()) {
           applicableAll += 1;
           if (f.severity === "error" || f.severity === "high") applicableHigh += 1;
+          const k = String(f.kind || "editorial_style").toLowerCase();
+          kindCounts[k] = (kindCounts[k] || 0) + 1;
         }
       }
     }
   }
-  return { totalFindings, segmentsWithFindings, applicableHigh, applicableAll };
+  const byKind = Object.keys(kindCounts)
+    .map(kind => ({ kind, label: fmtFindingKindLabel(kind), count: kindCounts[kind] }))
+    .sort((a, b) => (b.count - a.count) || a.kind.localeCompare(b.kind));
+  return { totalFindings, segmentsWithFindings, applicableHigh, applicableAll, byKind };
+}
+
+function tokenizeDiffText(text) {
+  const str = String(text || "");
+  if (!str) return [];
+  return str.match(/<[^>]+>|[\p{L}\p{N}_’'-]+|\s+|[^\s]/gu) || [str];
+}
+
+function computeWordDiff(oldText, newText) {
+  const a = tokenizeDiffText(oldText);
+  const b = tokenizeDiffText(newText);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length - 1, endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) { endA--; endB--; }
+
+  const ops = [];
+  const pushOp = (type, text) => {
+    if (!text) return;
+    if (ops.length && ops[ops.length - 1].type === type) ops[ops.length - 1].text += text;
+    else ops.push({ type, text });
+  };
+  if (start > 0) pushOp("eq", a.slice(0, start).join(""));
+
+  const midA = a.slice(start, endA + 1);
+  const midB = b.slice(start, endB + 1);
+  if (midA.length === 0) {
+    if (midB.length) pushOp("ins", midB.join(""));
+  } else if (midB.length === 0) {
+    pushOp("del", midA.join(""));
+  } else if (midA.length * midB.length > 250000) {
+    pushOp("del", midA.join(""));
+    pushOp("ins", midB.join(""));
+  } else {
+    const m = midA.length, n = midB.length;
+    const cols = n + 1;
+    const dp = new Int32Array((m + 1) * cols);
+    for (let i = m - 1; i >= 0; i--) {
+      const row = i * cols, nextRow = (i + 1) * cols;
+      for (let j = n - 1; j >= 0; j--) {
+        dp[row + j] = midA[i] === midB[j]
+          ? dp[nextRow + j + 1] + 1
+          : Math.max(dp[nextRow + j], dp[row + j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        pushOp("eq", midA[i]); i++; j++;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+        pushOp("del", midA[i]); i++;
+      } else {
+        pushOp("ins", midB[j]); j++;
+      }
+    }
+    while (i < m) { pushOp("del", midA[i]); i++; }
+    while (j < n) { pushOp("ins", midB[j]); j++; }
+  }
+
+  if (endA + 1 < a.length) pushOp("eq", a.slice(endA + 1).join(""));
+  return ops;
+}
+
+function renderWordDiffHtml(oldText, newText) {
+  const ops = computeWordDiff(oldText, newText);
+  return ops.map(op => {
+    if (op.type === "del") return `<del class="diff-del">${esc(op.text)}</del>`;
+    if (op.type === "ins") return `<ins class="diff-ins">${esc(op.text)}</ins>`;
+    return esc(op.text);
+  }).join("");
 }
 function segTag(seg, flagged, hasDraft) {
   if (hasDraft) return { label:"draft", cls:"warn" };
@@ -2603,6 +2680,7 @@ async function renderReview(stage) {
     jobId: id, doc, jobMeta, idx: savedIdx, filter: "all", search: "",
     hintOpen: false, hintText: "", notice: "", canResume: false, resumeKeyPrompt: null,
     drafts: reviewDraftsFor(id),
+    diffRaw: {},
     editorial: {
       open: openDrawer,
       provider: edProv,
@@ -2612,12 +2690,17 @@ async function renderReview(stage) {
       reasoning: edReasoning,
       autoFix: "off",
       consistencyPass: true,
+      reviewLanguage: "English",
       modelSearch: "",
       modelTab: "all",
       starting: false,
       busy: false,
       error: "",
       needsKeyPrompt: null,
+      promoteScope: "book",
+      promoteBusy: false,
+      promoteNotice: "",
+      ruleDrafts: null,
       live: (edStatus && edStatus.live) || null,
       persisted: (edStatus && edStatus.persisted) || null,
     },
@@ -2984,12 +3067,16 @@ function buildReviewMainHtml(R) {
        </div>`
     : "";
 
+  const revCount = Number(cur.revision_count || 0);
+  const revertBusy = Boolean(R.editorial && R.editorial.busy);
+
   return `
     <div class="rev-bar">
       <div class="rev-bar-left">
         <span class="ref">${esc(ref)}</span>
         <span class="badge ${badgeClass(cur.status)}">${esc(fmtStatus(cur.status))}</span>
         ${cur.human_corrected ? `<span class="badge info">Manual</span>` : ""}
+        ${revCount > 0 ? `<span class="badge" title="Saved revision history available for 1-click undo">${revCount} prior rev${revCount === 1 ? "" : "s"}</span>` : ""}
         <span class="rev-draft-pill" id="rev-draft-badge">${hasDraft ? "unsaved draft" : ""}</span>
       </div>
       <div class="rev-nav">
@@ -3013,6 +3100,8 @@ function buildReviewMainHtml(R) {
     <div class="rev-footer">
       <div class="rev-save-row">
         <button type="button" class="btn btn-primary" id="rev-save" title="Save & rebuild (Ctrl/Cmd+S)" onclick="bfReviewSave()">Save & rebuild</button>
+        ${revCount > 0 ? `<button type="button" class="btn btn-ghost" id="rev-undo-btn" ${revertBusy ? "disabled" : ""} onclick="bfReviewRevert(false)">↺ Undo edit</button>` : ""}
+        ${revCount > 1 ? `<button type="button" class="btn btn-subtle btn-sm" id="rev-revert-orig-btn" ${revertBusy ? "disabled" : ""} onclick="bfReviewRevert(true)">Revert to model original</button>` : ""}
         <button type="button" class="btn btn-ghost" onclick="bfReviewRetry()" ${cur.human_corrected ? "disabled" : ""}>Re-translate with hint</button>
         ${resumeInlineBtn}
         <span class="rev-save-status" id="rev-save-status">${esc(R.notice || (cur.human_corrected ? "human correction saved" : ""))}</span>
@@ -3176,12 +3265,42 @@ function buildEditorialDrawerHtml(R) {
           `<button type="button" class="chip ${(ed.autoFix || "off") === id ? "on" : ""}" onclick="bfEdAutoFix('${id}')">${esc(label)}</button>`).join("")}</div>
       </div>
     </div>
+    <div style="margin:8px 0">
+      <div class="field-label">Reviewer commentary language</div>
+      <div class="chips">
+        <button type="button" class="chip ${(ed.reviewLanguage || "English") === "English" ? "on" : ""}" onclick="bfEdReviewLanguage('English')">English (consistent)</button>
+        <button type="button" class="chip ${ed.reviewLanguage === "target" ? "on" : ""}" onclick="bfEdReviewLanguage('target')">Target language (${esc(R.doc && R.doc.target_language || "book")})</button>
+      </div>
+    </div>
     <label class="audio-check" style="margin:10px 0"><input type="checkbox" id="ed-consistency" ${ed.consistencyPass !== false ? "checked" : ""} onchange="App.review.editorial.consistencyPass=this.checked"> Include Pass 1 whole-book consistency scan (proper nouns, terminology, quotes)</label>
     <div class="rev-ed-foot">
       <button type="button" class="btn btn-primary" id="ed-start-btn" ${(isRunning || ed.starting) ? "disabled" : ""} onclick="bfStartEditorialReview()">${isRunning ? "Review in progress…" : (ed.starting ? "Starting…" : "Start editorial review")}</button>
       <span class="rev-save-status" id="ed-status-msg" style="${ed.error ? "color:var(--danger)" : ""}">${esc(ed.error || "")}</span>
     </div>
   </div>`;
+}
+function ensureEditorialRuleDrafts(R, rules) {
+  const ed = R.editorial;
+  const signature = JSON.stringify((rules || []).map(r => [r.topic, r.canonical_form]));
+  if (ed.ruleDrafts && ed.ruleDraftsSig === signature) return ed.ruleDrafts;
+  const typoRe = /\b(quote|quotation|guillemet|apostroph|dash|hyphen|punctuation|spacing|italics|title formatting|capitaliz)/i;
+  const personRe = /\b(person|name|author|character|transliterat|surname|place|city|journal|newspaper|periodical)\b/i;
+  ed.ruleDraftsSig = signature;
+  ed.ruleDrafts = (rules || []).map(r => {
+    const topic = String(r.topic || "").trim();
+    const canonical = String(r.canonical_form || "").trim();
+    const isTypo = typoRe.test(topic) || typoRe.test(r.guidance || "");
+    const isEntity = !isTypo && (personRe.test(topic) || personRe.test(r.guidance || ""));
+    return {
+      checked: !isTypo && Boolean(topic && canonical),
+      targetType: isEntity ? "entity" : "glossary",
+      sourceText: topic,
+      targetText: canonical,
+      notes: String(r.guidance || "").trim(),
+      variants: Array.isArray(r.variants_found) ? r.variants_found : [],
+    };
+  });
+  return ed.ruleDrafts;
 }
 function buildEditorialSummaryBannerHtml(R) {
   const doc = R && R.doc;
@@ -3194,8 +3313,16 @@ function buildEditorialSummaryBannerHtml(R) {
   }
   const edStats = docEditorialStats(doc);
   const rules = rev.consistency_rules || [];
+  const ruleDrafts = rules.length ? ensureEditorialRuleDrafts(R, rules) : [];
+  const selectedRuleCount = ruleDrafts.filter(d => d.checked && d.sourceText.trim() && d.targetText.trim()).length;
   const costText = rev.cost_estimate != null ? ` · ${fmtEstimatePrice(rev.cost_estimate)}` : "";
   const reasoningTag = rev.reasoning_mode ? ` · reasoning ${esc(rev.reasoning_mode)}` : "";
+  const categoryBar = edStats.byKind.length
+    ? `<div class="rev-ed-batch-bar" id="rev-ed-batch-bar">
+         <span class="rev-ed-batch-lbl">Quick-apply category:</span>
+         ${edStats.byKind.slice(0, 6).map(item => `<button type="button" class="btn btn-subtle btn-sm rev-ed-cat-btn" data-batch-kind="${esc(item.kind)}" ${ed.busy ? "disabled" : ""} onclick="bfApplyBatchEditorial('all',['${esc(item.kind)}'])">${esc(item.label)} (${item.count})</button>`).join("")}
+       </div>`
+    : "";
   return `<div class="rev-ed-summary" id="rev-ed-summary">
     <div class="rev-ed-summary-top">
       <div>
@@ -3204,17 +3331,36 @@ function buildEditorialSummaryBannerHtml(R) {
         <div class="rev-ed-summary-meta">${num(rev.findings_count || 0)} finding${rev.findings_count === 1 ? "" : "s"} found (${num(rev.high_severity_count || 0)} high) · ${num(edStats.totalFindings)} remaining${rev.auto_fixed_count ? ` · ${num(rev.auto_fixed_count)} auto-fixed` : ""}</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        ${edStats.applicableHigh > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="rev-apply-high-btn" ${ed.busy ? "disabled" : ""} onclick="bfApplyAllHighEditorial()">Apply all high-severity fixes (${edStats.applicableHigh})</button>` : ""}
+        ${edStats.applicableHigh > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="rev-apply-high-btn" ${ed.busy ? "disabled" : ""} onclick="bfApplyAllHighEditorial()">Apply high (${edStats.applicableHigh})</button>` : ""}
+        ${edStats.applicableAll > edStats.applicableHigh && edStats.applicableAll > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="rev-apply-all-btn" ${ed.busy ? "disabled" : ""} onclick="bfApplyBatchEditorial('all',null)">Apply all safe (${edStats.applicableAll})</button>` : ""}
         ${edStats.segmentsWithFindings > 0 && R.filter !== "editorial" ? `<button type="button" class="btn btn-ghost btn-sm" onclick="bfReviewFilter('editorial')">Show redlines (${edStats.segmentsWithFindings})</button>` : ""}
       </div>
     </div>
-    ${rules.length ? `<details class="rev-ed-rules">
+    ${categoryBar}
+    ${rules.length ? `<details class="rev-ed-rules" id="rev-ed-rules-details">
       <summary>Book-wide consistency sheet (${rules.length} canonical rule${rules.length === 1 ? "" : "s"})</summary>
-      <div class="rev-ed-rules-list">${rules.map(r => `<div class="rev-ed-rule">
-        <b>${esc(r.topic)}</b> → <code>${esc(r.canonical_form)}</code>
-        ${(r.variants_found && r.variants_found.length) ? `<span class="rev-ed-variants">variants: ${esc(r.variants_found.join(", "))}</span>` : ""}
-        ${r.guidance ? `<div class="rev-ed-rule-g">${esc(r.guidance)}</div>` : ""}
+      <div class="rev-ed-rules-list">${ruleDrafts.map((d, idx) => `<div class="rev-ed-rule ${d.checked ? "selected" : ""}">
+        <div class="rev-ed-rule-row">
+          <input type="checkbox" class="rev-ed-rule-chk" aria-label="Select rule ${esc(d.sourceText)}" ${d.checked ? "checked" : ""} onchange="bfTogglePromoteRule(${idx},this.checked)">
+          <input class="inp rev-ed-rule-inp" aria-label="Source term" value="${esc(d.sourceText)}" placeholder="Source term / topic" oninput="bfUpdatePromoteRule(${idx},'sourceText',this.value)">
+          <span class="rev-ed-arrow">→</span>
+          <input class="inp rev-ed-rule-inp" aria-label="Canonical target" value="${esc(d.targetText)}" placeholder="Canonical rendering" oninput="bfUpdatePromoteRule(${idx},'targetText',this.value)">
+          <select class="inp rev-ed-rule-type" aria-label="Knowledge Base type" onchange="bfUpdatePromoteRule(${idx},'targetType',this.value)">
+            <option value="glossary" ${d.targetType === "glossary" ? "selected" : ""}>Glossary</option>
+            <option value="entity" ${d.targetType === "entity" ? "selected" : ""}>Entity</option>
+          </select>
+        </div>
+        ${d.variants.length ? `<div class="rev-ed-variants" style="margin:4px 0 0 26px">variants found: ${esc(d.variants.join(", "))}</div>` : ""}
+        ${d.notes ? `<div class="rev-ed-rule-g" style="margin-left:26px">${esc(d.notes)}</div>` : ""}
       </div>`).join("")}</div>
+      <div class="rev-ed-promote-bar">
+        <div class="chips">
+          <button type="button" class="chip ${(ed.promoteScope || "book") === "book" ? "on" : ""}" onclick="bfSetPromoteScope('book')">This book</button>
+          <button type="button" class="chip ${ed.promoteScope === "global" ? "on" : ""}" onclick="bfSetPromoteScope('global')">Global</button>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="rev-promote-rules-btn" ${(ed.promoteBusy || selectedRuleCount === 0) ? "disabled" : ""} onclick="bfPromoteConsistencyRules()">${ed.promoteBusy ? "Saving…" : `Save ${selectedRuleCount} rule${selectedRuleCount === 1 ? "" : "s"} to Knowledge Base`}</button>
+        ${ed.promoteNotice ? `<span class="rev-save-status" id="rev-promote-status">${esc(ed.promoteNotice)}</span>` : ""}
+      </div>
     </details>` : ""}
   </div>`;
 }
@@ -3228,11 +3374,20 @@ function buildSegmentFindingsHtml(R, seg) {
   const findings = (seg && seg.findings) || [];
   if (!findings.length) return "";
   const busy = Boolean(R.editorial && R.editorial.busy);
+  const blocksById = Object.create(null);
+  for (const b of (seg.blocks || [])) blocksById[b.block_id] = b.target_text || "";
+  const diffRaw = R.diffRaw || {};
   return `<div class="rev-findings" id="rev-findings">
     ${findings.map(f => {
       const isHigh = f.severity === "error" || f.severity === "high";
       const isEditorial = String(f.kind || "").startsWith("editorial_");
       const hasSugg = Boolean(f.block_id && f.suggested_translation && String(f.suggested_translation).trim());
+      const curText = f.block_id ? (blocksById[f.block_id] || "") : "";
+      const canDiff = hasSugg && Boolean(curText) && curText !== f.suggested_translation;
+      const showRaw = Boolean(f.id && diffRaw[f.id]);
+      const suggBodyHtml = (canDiff && !showRaw)
+        ? `<div class="rev-finding-diff">${renderWordDiffHtml(curText, f.suggested_translation)}</div>`
+        : `<div class="rev-finding-sugg-txt">${esc(f.suggested_translation)}</div>`;
       return `<div class="rev-finding ${isHigh ? "high" : "med"}" data-finding-id="${esc(f.id || "")}">
         <div class="rev-finding-head">
           <span class="badge ${isHigh ? "failed" : "warn"}">${isHigh ? "High" : "Note"}</span>
@@ -3246,8 +3401,11 @@ function buildSegmentFindingsHtml(R, seg) {
           ${f.translation_excerpt ? `<div><span>Current:</span> ${esc(f.translation_excerpt)}</div>` : ""}
         </div>` : ""}
         ${hasSugg ? `<div class="rev-finding-sugg">
-          <div class="rev-finding-sugg-lbl">Suggested marker-safe redline</div>
-          <div class="rev-finding-sugg-txt">${esc(f.suggested_translation)}</div>
+          <div class="rev-finding-sugg-head">
+            <span class="rev-finding-sugg-lbl">${canDiff && !showRaw ? "Inline redline diff (marker-safe)" : "Suggested marker-safe redline"}</span>
+            ${canDiff ? `<button type="button" class="btn btn-subtle btn-sm rev-diff-toggle" data-diff-toggle="${esc(f.id)}" onclick="bfToggleFindingDiff('${esc(f.id)}')">${showRaw ? "Show inline diff" : "Full text"}</button>` : ""}
+          </div>
+          ${suggBodyHtml}
           <div class="rev-finding-actions">
             <button type="button" class="btn btn-primary btn-sm" data-apply-finding="${esc(f.id)}" ${busy ? "disabled" : ""} onclick="bfApplyEditorialFinding('${esc(f.id)}')">Apply suggestion</button>
             <button type="button" class="btn btn-ghost btn-sm" onclick="bfLoadSuggestionIntoEditor('${esc(seg.segment_id)}','${esc(f.block_id)}','${esc(f.id)}')">Copy into editor</button>
@@ -3257,6 +3415,84 @@ function buildSegmentFindingsHtml(R, seg) {
       </div>`;
     }).join("")}
   </div>`;
+}
+function bfToggleFindingDiff(findingId) {
+  const R = App.review; if (!R || !findingId) return;
+  R.diffRaw = R.diffRaw || {};
+  R.diffRaw[findingId] = !R.diffRaw[findingId];
+  drawReview(false);
+}
+function bfEdReviewLanguage(lang) {
+  const R = App.review; if (!R || !R.editorial) return;
+  R.editorial.reviewLanguage = lang || "English";
+  drawReview(false);
+}
+function bfTogglePromoteRule(idx, checked) {
+  const R = App.review; if (!R || !R.editorial || !Array.isArray(R.editorial.ruleDrafts)) return;
+  if (R.editorial.ruleDrafts[idx]) R.editorial.ruleDrafts[idx].checked = Boolean(checked);
+  const count = R.editorial.ruleDrafts.filter(d => d.checked && d.sourceText.trim() && d.targetText.trim()).length;
+  const btn = $("#rev-promote-rules-btn");
+  if (btn) {
+    btn.disabled = R.editorial.promoteBusy || count === 0;
+    btn.textContent = R.editorial.promoteBusy ? "Saving…" : `Save ${count} rule${count === 1 ? "" : "s"} to Knowledge Base`;
+  }
+}
+function bfUpdatePromoteRule(idx, field, val) {
+  const R = App.review; if (!R || !R.editorial || !Array.isArray(R.editorial.ruleDrafts)) return;
+  if (R.editorial.ruleDrafts[idx]) R.editorial.ruleDrafts[idx][field] = String(val || "");
+  const count = R.editorial.ruleDrafts.filter(d => d.checked && d.sourceText.trim() && d.targetText.trim()).length;
+  const btn = $("#rev-promote-rules-btn");
+  if (btn) {
+    btn.disabled = R.editorial.promoteBusy || count === 0;
+    btn.textContent = R.editorial.promoteBusy ? "Saving…" : `Save ${count} rule${count === 1 ? "" : "s"} to Knowledge Base`;
+  }
+}
+function bfSetPromoteScope(scope) {
+  const R = App.review; if (!R || !R.editorial) return;
+  R.editorial.promoteScope = scope === "global" ? "global" : "book";
+  const wasOpen = Boolean($("#rev-ed-rules-details") && $("#rev-ed-rules-details").open);
+  drawReview(false);
+  const details = $("#rev-ed-rules-details");
+  if (details && wasOpen) details.open = true;
+}
+async function bfPromoteConsistencyRules() {
+  const R = App.review, id = App.selected;
+  if (!R || !R.editorial || !id || !Array.isArray(R.editorial.ruleDrafts)) return;
+  const items = R.editorial.ruleDrafts
+    .filter(d => d.checked && d.sourceText.trim() && d.targetText.trim())
+    .map(d => ({
+      target_type: d.targetType || "glossary",
+      source_text: d.sourceText.trim(),
+      target_text: d.targetText.trim(),
+      notes: d.notes || undefined,
+    }));
+  if (!items.length) return;
+  const wasOpen = Boolean($("#rev-ed-rules-details") && $("#rev-ed-rules-details").open);
+  R.editorial.promoteBusy = true;
+  R.editorial.promoteNotice = "Saving to Knowledge Base…";
+  drawReview(false);
+  if ($("#rev-ed-rules-details") && wasOpen) $("#rev-ed-rules-details").open = true;
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/editorial-review/promote-rules`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scope_kind: R.editorial.promoteScope || "book", items }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error || "Could not save consistency rules");
+    const parts = [];
+    if (body.glossary_saved) parts.push(`${body.glossary_saved} glossary term${body.glossary_saved === 1 ? "" : "s"}`);
+    if (body.entities_saved) parts.push(`${body.entities_saved} entit${body.entities_saved === 1 ? "y" : "ies"}`);
+    const scopeLbl = body.scope_kind === "global" ? "global Knowledge Base" : `book scope (${body.scope_id || "this book"})`;
+    R.editorial.promoteNotice = `Saved ${parts.join(" & ") || "rules"} to ${scopeLbl}.`;
+    R.notice = R.editorial.promoteNotice;
+  } catch (e) {
+    R.editorial.promoteNotice = e.message || "Could not save rules";
+  } finally {
+    if (App.review && App.review.editorial) App.review.editorial.promoteBusy = false;
+    drawReview(false);
+    if ($("#rev-ed-rules-details") && wasOpen) $("#rev-ed-rules-details").open = true;
+  }
 }
 function bfToggleEditorialDrawer() {
   const R = App.review; if (!R || !R.editorial) return;
@@ -3361,6 +3597,7 @@ async function bfStartEditorialReview() {
       reasoning: ed.reasoning || "auto",
       auto_fix: ed.autoFix || "off",
       consistency_pass: ed.consistencyPass !== false,
+      review_language: ed.reviewLanguage || "English",
     };
     const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/editorial-review`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
@@ -3486,16 +3723,36 @@ async function bfApplyEditorialFinding(findingId) {
   }
 }
 async function bfApplyAllHighEditorial() {
+  return bfApplyBatchEditorial("high", null);
+}
+async function bfApplyBatchEditorial(severity, kinds) {
   const R = App.review, id = App.selected;
   if (!R || !id) return;
   R.editorial.busy = true;
+  const label = Array.isArray(kinds) && kinds.length
+    ? `${kinds.map(fmtFindingKindLabel).join(", ")} fixes`
+    : (severity === "high" ? "high-severity fixes" : "safe suggestions");
   const status = $("#rev-save-status");
-  if (status) status.textContent = "Applying all high-severity suggestions and rebuilding EPUB…";
+  if (status) status.textContent = `Applying ${label} and rebuilding EPUB…`;
   drawReview(false);
   try {
-    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/editorial-review/apply-high`, { method: "POST" });
+    const useHighEndpoint = severity === "high" && (!kinds || !kinds.length);
+    const url = useHighEndpoint
+      ? `/api/jobs/${encodeURIComponent(id)}/editorial-review/apply-high`
+      : `/api/jobs/${encodeURIComponent(id)}/editorial-review/apply-batch`;
+    const fetchOpts = useHighEndpoint
+      ? { method: "POST" }
+      : {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            severity: severity || undefined,
+            kinds: Array.isArray(kinds) && kinds.length ? kinds : undefined,
+          }),
+        };
+    const r = await bfFetch(url, fetchOpts);
     const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.error || "Could not apply high-severity suggestions");
+    if (!r.ok) throw new Error(body.error || `Could not apply ${label}`);
     if (App.validation) delete App.validation[id];
     if (body.output_path || body.output_sha256 || body.download_url) {
       R.jobMeta = Object.assign({}, R.jobMeta || {}, {
@@ -3510,10 +3767,50 @@ async function bfApplyAllHighEditorial() {
     }
     const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review");
     if (refreshed.ok) R.doc = await refreshed.json();
-    R.notice = `Applied ${body.applied_blocks || 0} high-severity fix${body.applied_blocks === 1 ? "" : "es"} across ${body.updated_segments || 0} segment${body.updated_segments === 1 ? "" : "s"} & rebuilt EPUB.`;
+    R.notice = `Applied ${body.applied_blocks || 0} fix${body.applied_blocks === 1 ? "" : "es"} across ${body.updated_segments || 0} segment${body.updated_segments === 1 ? "" : "s"} & rebuilt EPUB.`;
     syncReviewJobMeta(id, R.doc, R.jobMeta);
   } catch (e) {
-    R.notice = e.message || "Could not apply high-severity fixes";
+    R.notice = e.message || `Could not apply ${label}`;
+  } finally {
+    if (App.review && App.review.editorial) App.review.editorial.busy = false;
+    drawReview(false);
+  }
+}
+async function bfReviewRevert(toOriginal) {
+  const R = App.review, id = App.selected;
+  const seg = R && R.doc && R.doc.segments && R.doc.segments[R.idx];
+  if (!R || !id || !seg) return;
+  R.editorial.busy = true;
+  const status = $("#rev-save-status");
+  if (status) status.textContent = toOriginal ? "Reverting to model original & rebuilding EPUB…" : "Undoing last edit & rebuilding EPUB…";
+  drawReview(false);
+  try {
+    const r = await bfFetch(`/api/jobs/${encodeURIComponent(id)}/segments/${encodeURIComponent(seg.segment_id)}/revert`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ to_original: Boolean(toOriginal) }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error || "Could not revert segment");
+    if (R.drafts) delete R.drafts[seg.segment_id];
+    if (App.validation) delete App.validation[id];
+    if (body.output_path || body.output_sha256 || body.download_url) {
+      R.jobMeta = Object.assign({}, R.jobMeta || {}, {
+        status: body.job_status || (R.jobMeta && R.jobMeta.status),
+        output_path: body.output_path || (R.jobMeta && R.jobMeta.output_path),
+        output_exists: body.output_exists != null ? body.output_exists : (R.jobMeta && R.jobMeta.output_exists),
+        output_is_draft: body.output_is_draft != null ? body.output_is_draft : (R.jobMeta && R.jobMeta.output_is_draft),
+        download_url: body.download_url != null ? body.download_url : (R.jobMeta && R.jobMeta.download_url),
+        download_filename: body.download_filename || (R.jobMeta && R.jobMeta.download_filename),
+        output_sha256: body.output_sha256 || (R.jobMeta && R.jobMeta.output_sha256),
+      });
+    }
+    const refreshed = await bfFetch("/api/jobs/" + encodeURIComponent(id) + "/review");
+    if (refreshed.ok) R.doc = await refreshed.json();
+    R.notice = toOriginal ? "Reverted segment to original model translation & rebuilt EPUB." : "Undid last edit & rebuilt EPUB.";
+    syncReviewJobMeta(id, R.doc, R.jobMeta);
+  } catch (e) {
+    R.notice = e.message || "Could not revert segment";
   } finally {
     if (App.review && App.review.editorial) App.review.editorial.busy = false;
     drawReview(false);

@@ -6501,4 +6501,156 @@ async fn editorial_review_endpoints_run_audit_persist_redlines_and_apply_with_ep
         updated_target.contains("(reviewed)"),
         "expected applied text in review doc, got: {updated_target}"
     );
+    assert_eq!(
+        rev_after_body["segments"][0]["revision_count"],
+        json!(1),
+        "applying a redline must snapshot the pre-edit translation revision"
+    );
+
+    // 1-click Undo / Revert restores the original model translation and rebuilds the EPUB.
+    let seg_id = rev_after_body["segments"][0]["segment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reverted = post_json(
+        &router,
+        &format!("/api/jobs/{}/segments/{seg_id}/revert", fixture.job_id),
+        Some(&fixture.session),
+        json!({ "to_original": false }),
+    )
+    .await;
+    assert_eq!(reverted.status(), StatusCode::OK);
+    let reverted_body = response_json(reverted).await;
+    assert_eq!(reverted_body["published"], json!(true));
+    assert_eq!(reverted_body["remaining_revisions"], json!(0));
+    assert_eq!(reverted_body["human_corrected"], json!(false));
+
+    let rev_reverted = get_route_with_token(
+        &router,
+        &format!("/api/jobs/{}/review", fixture.job_id),
+        Some(&fixture.session),
+    )
+    .await;
+    let rev_reverted_body = response_json(rev_reverted).await;
+    let restored_target = rev_reverted_body["segments"][0]["target_text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !restored_target.contains("(reviewed)"),
+        "reverted segment should restore original text, got: {restored_target}"
+    );
+    assert_eq!(rev_reverted_body["segments"][0]["revision_count"], json!(0));
+
+    // Seed two editorial findings of different categories and test selective batch apply by kind.
+    {
+        let store = JobStore::open(&fixture.store_path).expect("store reopens");
+        let blocks = store.load_block_translations(&fixture.job_id).unwrap();
+        let first = blocks
+            .iter()
+            .find(|b| b.segment_id == seg_id)
+            .expect("segment block exists");
+        let punct_text = format!("{} — punct", first.text);
+        let style_text = format!("{} — style", first.text);
+        let inputs = vec![
+            bookforge_store::EditorialQaFindingInput {
+                segment_id: &seg_id,
+                block_id: Some(&first.block_id),
+                kind: "punctuation",
+                severity: "medium",
+                message: "Normalize dash",
+                source_excerpt: None,
+                translation_excerpt: None,
+                suggested_translation: Some(&punct_text),
+                reviewer_model: Some("mock-identity"),
+            },
+            bookforge_store::EditorialQaFindingInput {
+                segment_id: &seg_id,
+                block_id: Some(&first.block_id),
+                kind: "style",
+                severity: "low",
+                message: "Minor style tweak",
+                source_excerpt: None,
+                translation_excerpt: None,
+                suggested_translation: Some(&style_text),
+                reviewer_model: Some("mock-identity"),
+            },
+        ];
+        store
+            .replace_editorial_findings(&fixture.job_id, &inputs)
+            .expect("editorial findings seeded");
+    }
+
+    let batch_applied = post_json(
+        &router,
+        &format!("/api/jobs/{}/editorial-review/apply-batch", fixture.job_id),
+        Some(&fixture.session),
+        json!({ "severity": "all", "kinds": ["punctuation"] }),
+    )
+    .await;
+    assert_eq!(batch_applied.status(), StatusCode::OK);
+    let batch_body = response_json(batch_applied).await;
+    assert_eq!(batch_body["applied_blocks"], json!(1));
+    assert_eq!(batch_body["published"], json!(true));
+
+    // Promote consistency rules to Knowledge Base (both glossary & entity) cleanly.
+    let promoted = post_json(
+        &router,
+        &format!(
+            "/api/jobs/{}/editorial-review/promote-rules",
+            fixture.job_id
+        ),
+        Some(&fixture.session),
+        json!({
+            "scope_kind": "book",
+            "items": [
+                {
+                    "target_type": "glossary",
+                    "source_text": "Economism",
+                    "target_text": "economicismo",
+                    "notes": "Keep canonical term"
+                },
+                {
+                    "target_type": "entity",
+                    "source_text": "Plekhanov",
+                    "target_text": "Plechanov",
+                    "gender_target": "m",
+                    "role": "theorist"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(promoted.status(), StatusCode::OK);
+    let promoted_body = response_json(promoted).await;
+    assert_eq!(promoted_body["glossary_saved"], json!(1));
+    assert_eq!(promoted_body["entities_saved"], json!(1));
+    assert_eq!(promoted_body["scope_kind"], json!("book"));
+
+    let store = JobStore::open(&fixture.store_path).expect("store reopens");
+    let scope_id = promoted_body["scope_id"].as_str().unwrap();
+    let terms = store
+        .list_glossary_terms(bookforge_store::GlossaryFilter {
+            scope_kind: Some(bookforge_core::glossary::GlossaryScopeKind::Book),
+            scope_id: Some(scope_id),
+            ..bookforge_store::GlossaryFilter::default()
+        })
+        .expect("glossary readable");
+    assert!(
+        terms
+            .iter()
+            .any(|t| t.source_text == "Economism" && t.target_text == "economicismo")
+    );
+    let entities = store
+        .list_entities(
+            None,
+            None,
+            Some(bookforge_core::glossary::GlossaryScopeKind::Book),
+            Some(scope_id),
+        )
+        .expect("entities readable");
+    assert!(
+        entities
+            .iter()
+            .any(|e| e.source_name == "Plekhanov" && e.target_name == "Plechanov")
+    );
 }
