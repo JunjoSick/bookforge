@@ -44,6 +44,11 @@ records, the canonical pair is:
 | 9       | `v2_7_1_global_scope_unique_indexes` | `0009_v2_7_1_global_scope_unique_indexes.sql` |
 | 10      | `v2_8_status_check_constraints` *(gated, see below)* | documented in this README |
 | 11      | `v3_0_qa_finding_block_attribution` *(gated, see below)* | `0011_v3_0_qa_finding_block_attribution.sql` |
+| 12      | `v3_0_translation_attempts_cache_identity` | `0012_v3_0_translation_attempts_cache_identity.sql` |
+| 13      | `v3_0_pending_publications`  | `0013_v3_0_pending_publications.sql`        |
+| 14      | `v3_0_attempt_ledger_details` | `0014_v3_0_attempt_ledger_details.sql`     |
+| 15      | `v3_0_editorial_review_suggestions` | `0015_v3_0_editorial_review_suggestions.sql` |
+| 16      | `v3_0_translation_revisions` | `0016_v3_0_translation_revisions.sql`       |
 
 Version 3 is the one historical drift: files document what the ledger has
 always called `v1_1_segment_flags` under its more descriptive stem. New

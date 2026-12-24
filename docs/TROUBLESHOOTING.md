@@ -43,9 +43,10 @@ bookforge serve --open
 ```
 
 The default address is `http://127.0.0.1:8765`. BookForge intentionally
-accepts only a loopback bind, and the dashboard requires a session token by
-default: the console prints a one-time bootstrap URL containing it, and every
-other request needs the token header (see the dashboard notes in
+accepts only a loopback bind, and the dashboard requires authentication by
+default: the console prints a one-time bootstrap URL (`?token=…`, valid for
+five minutes), which the browser exchanges once for an `HttpOnly`,
+`SameSite=Strict` `bookforge_session` cookie (see the dashboard notes in
 [CLI_REFERENCE.md](CLI_REFERENCE.md#local-browser-dashboard)). Open that printed
 URL rather than typing a bare address — with `--no-auth` any local process could
 reach remembered provider keys. Do not expose the port through a public
@@ -93,6 +94,8 @@ Bash or zsh:
 ```bash
 export DEEPSEEK_API_KEY="..."
 export OPENROUTER_API_KEY="..."
+export ANTHROPIC_API_KEY="..."
+export GEMINI_API_KEY="..."
 export OPENAI_API_KEY="..."
 ```
 
@@ -101,6 +104,8 @@ PowerShell:
 ```powershell
 $env:DEEPSEEK_API_KEY = "..."
 $env:OPENROUTER_API_KEY = "..."
+$env:ANTHROPIC_API_KEY = "..."
+$env:GEMINI_API_KEY = "..."
 $env:OPENAI_API_KEY = "..."
 ```
 
@@ -108,6 +113,8 @@ Check the exact provider and model before translating:
 
 ```bash
 bookforge doctor --provider openrouter --model google/gemini-2.5-flash-lite
+bookforge doctor --provider anthropic --model claude-sonnet-4-5
+bookforge doctor --provider gemini --model gemini-2.5-flash
 ```
 
 For a custom OpenAI-compatible endpoint, make the key variable explicit with

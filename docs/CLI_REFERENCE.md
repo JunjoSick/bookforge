@@ -29,6 +29,7 @@ or supplied to CLI commands through environment variables. See
 | `inspect` | Report EPUB structure, metadata, and translatable text coverage. |
 | `plan` | Inspect an EPUB offline and recommend translation settings with reasons. |
 | `estimate` | Estimate input/output tokens and price before a hosted-provider run. |
+| `bible` | Generate a 1-call Pre-Translation Book Bible (entities, glossary, style sheet). |
 | `translate` | Start a checkpointed EPUB translation. |
 | `watch` | Monitor and control a job in a full-screen terminal UI. |
 | `status` | Print persisted progress, settings, token use, artifacts, and performance. |
@@ -39,8 +40,9 @@ or supplied to CLI commands through environment variables. See
 | `resume` | Continue a paused, stopped, interrupted, or incomplete job. |
 | `retry` | Mark failed or review-needed segments as `retry_pending`. |
 | `review` | Generate a private, side-by-side HTML review page. |
+| `editorial-review` | Run a two-pass editorial consistency scan and marker-safe redline audit on a translated job. |
 | `ingest-flags` | Import flags exported by the static review page. |
-| `correct` | Save a validated human correction and rebuild the output EPUB. |
+| `correct` | Save a validated human correction (or `--revert` / `--revert-original`) and rebuild the output EPUB. |
 | `validate` | Run BookForge structural checks and EPUBCheck when available. |
 | `convert` | Convert a PDF into a translation-ready EPUB. |
 | `reflow` | Repair paragraph flow in an EPUB without translating it. |
@@ -72,13 +74,23 @@ milliseconds — the same floor (`MIN_REFRESH_MS`, 20 ms) that
 bookforge serve --bind 127.0.0.1:9000 --refresh-ms 500
 ```
 
-The dashboard lists jobs and shows their details and live events. It can
-estimate and launch translations, review and validate results, save manual
-translations, flag or retry segments, and manage glossary entries. It also
-routes the reconfigure, pause, resume, and stop controls described below. The
-audiobook flow can estimate and launch a run, report its status, cancel it, and
-download its artifact. The dashboard is therefore a control surface, not only
-a monitor.
+The dashboard lists jobs and shows their details and live events. Its 4-step
+translation wizard accepts `.epub` or `.pdf` files (dropped PDFs are
+automatically converted via Poppler and reflowed into a SHA-256 cache under
+`.bookforge/serve-uploads/pdf-cache/`), discovers live searchable model
+catalogs (`POST /api/providers/models`) across DeepSeek, OpenRouter, direct
+Anthropic (Claude), direct Google Gemini, OpenAI-compatible endpoints, and
+Mock, exposes reasoning/thinking chips with live wire hints, estimates cost
+(including DeepSeek UTC `16:30–00:30` off-peak savings and optional scheduled
+launch), optionally generates an editable Pre-Translation Book Bible, and lets
+you pick Translated-only, Bilingual interleaved, or Bilingual inline output.
+After translation, the Review Studio provides side-by-side editing, a two-pass
+Editorial Reviewer drawer with inline word-level diffs, selective batch apply,
+1-click Undo/Revert, Knowledge Base rule promotion, baseline-aware Validation,
+and direct browser retry/resume/reconfigure controls. The audiobook flow can
+estimate and launch a run, report its status, cancel it, and download its
+artifact. The dashboard is therefore a complete control surface, not only a
+monitor.
 
 Before binding, `serve` checks whether the current working directory can hold
 `.bookforge/`. A writable directory is left unchanged. On Windows, an
@@ -96,30 +108,29 @@ shared location today, so treat relocation notices as the signal to start other
 commands from the printed directory.
 
 The dashboard is authenticated by default. At startup the server generates a
-per-session token, prints a bootstrap URL of the form
-`http://127.0.0.1:8765/?token=…` on its console, and requires that token on
-every route outside that one bootstrap page: API and mutating requests must
-carry it in the `x-bookforge-csrf` header, which is also what mutation requests
-always used; wrong or missing tokens get a bare 401. The bootstrap URL is the
-console equivalent of handing the browser the session — never share or re-print
-it (and redact it in screenshots). `--no-auth` disables the token check as an
-escape hatch for environments where the console is unreachable (for example a
-container orchestrator that only forwards the port); with the token disabled,
-any local process can spend remembered provider keys, so prefer an SSH tunnel
-plus the default token flow instead.
+128-bit single-use bootstrap token (valid for five minutes), prints a
+bootstrap URL of the form `http://127.0.0.1:8765/?token=…` on its console, and
+exchanges that link once for an in-memory `HttpOnly`, `SameSite=Strict`
+`bookforge_session` cookie (never exposed to browser JS, HTML, or JSON).
+Every API and mutating request validates that session cookie (plus loopback
+`Host` and same-site `Origin`/`Sec-Fetch-Site` checks); wrong or missing
+sessions receive a bare `401`, and signing out revokes the session immediately.
+Never share or re-print the bootstrap URL (and redact it in screenshots).
+`--no-auth` disables authentication as an escape hatch for environments where
+the console is unreachable (for example a container orchestrator that only
+forwards the port); with auth disabled, any local process can spend remembered
+provider keys, so prefer an SSH tunnel plus the default token flow instead.
 
-Because only loopback processes should hold session tokens anyway, `--bind`
-rejects every non-loopback address and directs remote users to an SSH tunnel.
-Keys pasted into the dashboard remain in server memory only for the lifetime
-of the process. They are never written to disk, logged, or placed on a child
-process's command line; spawned runs receive them through their environment.
+Because only loopback processes should hold session credentials anyway,
+`--bind` rejects every non-loopback address and directs remote users to an SSH
+tunnel. Keys pasted into the dashboard remain in server memory only for the
+lifetime of the process. They are never written to disk, logged, or placed on a
+child process's command line; spawned runs receive them through their
+environment.
 
-Mutating requests require the per-server CSRF token in the
-`x-bookforge-csrf` header, and Host-header middleware rejects requests that do
-not name the bound loopback port. Request bodies are capped at 64 MiB. The
-dashboard page carries a content security policy, `X-Frame-Options: DENY`,
-`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
-`Cache-Control: no-store`.
+Request bodies are capped at 64 MiB. The dashboard page carries a content
+security policy, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
 
 `watch` and `serve` are default-on build features (`tui` / `serve`); build with
 `--no-default-features` for a minimal binary without them. Such a build has no
@@ -207,16 +218,21 @@ not send for translation.
 bookforge inspect book.epub
 ```
 
-Test storage and provider access, then estimate the run:
+Test storage and provider access, then estimate the run (including optional
+`--reasoning` and `--book-id` to reflect a bound Book Bible's prompt tokens):
 
 ```bash
 bookforge doctor --storage
 bookforge doctor --provider openrouter --model google/gemini-2.5-flash-lite
+bookforge doctor --provider anthropic --model claude-sonnet-4-5
+bookforge doctor --provider gemini --model gemini-2.5-flash
 bookforge estimate book.epub \
   --source English \
   --target Italian \
-  --provider openrouter \
-  --model google/gemini-2.5-flash-lite
+  --provider deepseek \
+  --model deepseek-v4-flash \
+  --reasoning off \
+  --pass-costs
 ```
 
 The printed estimate prices the primary translation pass only. QA review,
@@ -268,14 +284,37 @@ packing and avoids paying prompt overhead for extra requests. If a response
 body still fails to decode after a retry, BookForge bisects a multi-item batch;
 a single item remains the recovery floor.
 
-`--no-thinking` asks DeepSeek-family endpoints to disable thinking mode: BookForge
-adds the provider-appropriate suppression parameter — OpenRouter's
-`reasoning.enabled=false`, OpenAI Chat Completions' `reasoning_effort=none`, or
-DeepSeek's `thinking.type=disabled` — selected from the base URL or a known
-OpenRouter/DeepSeek preset credential identity. The flag is ignored elsewhere:
-other OpenAI-compatible endpoints receive no guessed suppression field and
-produce a warning. This includes the bundled local Ollama and llama.cpp
-endpoints until they expose a compatible, documented control.
+`--reasoning <MODE>` controls provider-native reasoning / thinking across
+`translate`, `estimate`, `bible`, and `editorial-review` (`auto`, `off`, `on`,
+`low`, `medium`, `high`). BookForge maps each mode to the endpoint's native
+wire parameter:
+
+- OpenRouter (`openrouter.ai`): `reasoning.enabled` or `reasoning.effort`
+- DeepSeek (`api.deepseek.com`): `thinking.type` (`enabled` / `disabled`)
+- Anthropic (`api.anthropic.com`): `thinking: {"type": "enabled", "budget_tokens": ...}`
+  (omitted when `auto` or `off`)
+- Google Gemini (`generativelanguage.googleapis.com`): `generationConfig.thinkingConfig.thinkingBudget`
+  (`0` omitted on `gemini-2.5-pro`, which always thinks)
+- OpenAI (`api.openai.com`): `reasoning_effort`
+
+The legacy `--no-thinking` flag remains accepted as an alias for
+`--reasoning off`. Other `openai-compatible` endpoints receive no guessed
+field and log a one-time warning.
+
+Whole-job guardrails and cache controls on `translate`:
+
+- `--max-job-requests <N>`, `--max-job-tokens <N>`, `--max-job-cost-usd <USD>`:
+  persistent ceilings enforced across concurrency and `resume` before every
+  wire send (fail-closed if pricing is unknown when `--max-job-cost-usd` is
+  set).
+- `--no-cache` (alias `--fresh`): bypass cached translations for this run.
+- `--model-revision <REV>`: pin a provider/model revision string in the cache
+  identity so model updates never silently reuse stale cache rows.
+- `--auto-bible`: automatically generate and bind a 1-call Pre-Translation
+  Book Bible before Segment 1 (see below).
+- `--double-check-provider`, `--double-check-model`, `--double-check-base-url`,
+  `--double-check-api-key-env`, `--double-check-reasoning`: route inline
+  double-check passes to a distinct reviewer model.
 
 Provider-reported `completion_tokens` is the billable output aggregate and
 already includes any `completion_tokens_details.reasoning_tokens` breakdown.
@@ -455,6 +494,42 @@ bookforge reconfigure <job-id> --validate-output        # same as =true
 The bare form is equivalent to passing `true`; passing the flag with no value
 never leaves it "unset".
 
+## Pre-Translation Book Bible (`bible`)
+
+Before translating Segment 1, `bookforge bible` analyzes the EPUB's metadata,
+chapter TOC, deterministically mined recurring proper nouns and terms, and 4–6
+stratified chapter excerpts in a single LLM call to generate a book-specific
+**Book Bible**: named entities (with grammatical gender and narrative roles),
+conceptual glossary renderings (including do-not-translate items), and a style
+& typography sheet (register, narrative tense, dialogue tone, quotation marks).
+
+```bash
+# Preview without saving to SQLite:
+bookforge bible book.epub --target Italian --provider deepseek --dry-run
+
+# Persist under a deterministic book_<sha12> ID and export canonical TOML files:
+bookforge bible book.epub \
+  --target Italian \
+  --provider anthropic \
+  --model claude-sonnet-4-5 \
+  --out-dir ./bible-toml
+
+# Or run automatically at the start of a translation:
+bookforge translate book.epub \
+  --target Italian \
+  --provider deepseek \
+  --auto-bible \
+  --out book.it.epub
+```
+
+Key flags: `--book-id <ID>` (defaults to deterministic `book_<sha12>`),
+`--scope book|global`, `--max-entities` (default 35), `--max-glossary-terms`
+(default 40), `--reasoning`, `--dry-run`, `--out-dir <DIR>`, and `--json`.
+Pass the printed `book_id` to `bookforge estimate --book-id <ID>` to include
+the Book Bible's prompt tokens in cost estimates. In the browser dashboard,
+Wizard Step 4 includes an interactive **Generate Book Bible** card where you
+can inspect, edit, uncheck, and bind entries before launch.
+
 ## Review, flag, and correct
 
 The static review page can export `flags.json`. Importing the file persists the
@@ -490,9 +565,57 @@ block in that segment:
 bookforge correct <job-id> --segment <segment-id> --from-file correction.json
 ```
 
-BookForge validates marker constraints, stages and validates a rebuilt EPUB,
+BookForge validates marker constraints, snapshots the previous block text into
+`translation_revisions` (Migration 16), stages and validates a rebuilt EPUB,
 then persists the correction and atomically replaces the output. Saved human
 corrections are protected from later cache, QA, and model overwrites.
+
+Undo the most recent manual or editorial correction on a segment (or revert
+all the way back to the original model translation) and rebuild the EPUB:
+
+```bash
+bookforge correct <job-id> --segment <segment-id> --revert
+bookforge correct <job-id> --segment <segment-id> --revert-original
+```
+
+## Two-pass Editorial Review (`editorial-review`)
+
+Run a smart reviewer model over a finished translation job without
+re-translating from scratch. Pass 1 reads stratified chapters to synthesize a
+whole-book consistency sheet (proper-noun transliterations, terminology,
+register, and typography); Pass 2 audits the book in parallel chunks and emits
+block-targeted, marker-validated redline suggestions.
+
+```bash
+bookforge editorial-review <job-id> \
+  --provider anthropic \
+  --model claude-sonnet-4-5 \
+  --reasoning low \
+  --review-language English \
+  --auto-fix off
+```
+
+Key flags:
+
+- `--provider`, `--model`, `--base-url`, `--api-key-env`, `--reasoning`:
+  defaults to the job's provider/model; override to review with a stronger
+  model (for example translating with DeepSeek Flash and auditing with Claude
+  Sonnet or Gemini Pro).
+- `--auto-fix off|high|all`: `off` (default) saves every redline for 1-click
+  inspection in the browser Review Studio; `high` or `all` automatically
+  applies validated suggestions and rebuilds the EPUB in a single pass.
+- `--review-language <LANG>`: locks all editorial commentary (`summary`,
+  `guidance`, finding explanations) to one language (default `English`; pass
+  `target` to match the book's target language).
+- `--no-consistency-pass`: skip Pass 1 and run chunk auditing only.
+- `--concurrency <N>` (default 4), `--batch-tokens <N>` (default 6000),
+  `--json`.
+
+In the browser **Review Studio**, editorial findings show inline word-level
+LCS diffs (keeping `<m1>` / `<br1/>` markers atomic) with a Full-text toggle,
+selective batch apply (by severity or category), 1-click Undo/Revert, and a
+**Save rules to Knowledge Base** panel to promote Pass 1 consistency rules
+into reusable book-scoped or global glossary/entity records.
 
 ## Bilingual output
 
@@ -508,13 +631,21 @@ bookforge translate book.epub \
   --out book.bilingual.epub
 ```
 
-Available modes are `replace`, `append-text`, and `append-block`. Because mode
-is a rebuild concern, compatible translations can be reused when you switch
-between them.
+Available modes are `replace`, `append-text` (inline, with
+`--bilingual-separator`, default `" / "`), and `append-block` (interleaved
+paragraphs). Available CSS styles are `minimal`, `prominent`, and
+`inline-only` (or supply custom CSS via `--bilingual-css`). The same controls
+are exposed in the browser dashboard's Wizard Step 4 **Output layout** card.
+Because mode is a rebuild concern, compatible translations can be reused when
+you switch between them.
 
 ## PDF ingestion and EPUB reflow
 
-PDF conversion requires Poppler. Check the dependency before a large run:
+PDF conversion requires Poppler. In the browser dashboard, dropping a `.pdf`
+into Wizard Step 1 automatically runs PDF conversion and `reflow --pdf-cleanup`
+with a content-addressed SHA-256 cache under `.bookforge/serve-uploads/pdf-cache/`
+(shared across preview, estimate, Book Bible, and translation). For explicit
+CLI conversion, OCR, or custom chapter boundaries:
 
 ```bash
 bookforge doctor --pdf
