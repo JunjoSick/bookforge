@@ -591,3 +591,49 @@ test('wizard Pre-Translation Book Bible generates editable preview, binds book_i
     expect(errors).toEqual([]);
   });
 });
+
+test('wizard exposes PDF accept, Anthropic & Gemini native providers, DeepSeek off-peak banner, and bilingual interleaved output', async ({ page }, testInfo) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const epubPath = testInfo.outputPath('bilingual-e2e.epub');
+  buildMinimalEpub(epubPath, 'Bilingual Proof');
+
+  await withServer(testInfo, async ({ bootstrap }) => {
+    await page.setViewportSize({ width: 1366, height: 860 });
+    await page.goto(bootstrap);
+
+    await page.getByRole('button', { name: '+ New translation', exact: true }).first().click();
+    await expect(page.locator('#fileinput')).toHaveAttribute('accept', '.epub,.pdf');
+    await page.locator('#fileinput').setInputFiles(epubPath);
+    await page.locator('#wiznext').click();
+    await page.locator('#wiznext').click();
+    await page.locator('#wiznext').click();
+
+    // Verify DeepSeek off-peak pricing banner renders when DeepSeek (default Balanced tier) estimate resolves.
+    await expect(page.locator('#wiz-deepseek-window')).toBeVisible({ timeout: 10_000 });
+
+    // Open Advanced and verify direct Anthropic (Claude) and Google Gemini providers + native wire hints.
+    await page.locator('.advtoggle').click();
+    await page.locator('.advbody .chip', { hasText: 'Anthropic (Claude)' }).first().click();
+    await page.locator('#w_reasoning_chips button[data-reasoning="high"]').click();
+    await expect(page.locator('#w_reasoning_hint')).toContainText('budget_tokens": 8192');
+    await expect(page.locator('#w_modelid')).toHaveValue('claude-sonnet-4-5');
+
+    await page.locator('.advbody .chip', { hasText: 'Google Gemini' }).first().click();
+    await page.locator('#w_reasoning_chips button[data-reasoning="low"]').click();
+    await expect(page.locator('#w_reasoning_hint')).toContainText('thinkingBudget": 1024');
+    await expect(page.locator('#w_modelid')).toHaveValue('gemini-2.5-flash');
+
+    // Switch to mock-prefix-target + Bilingual interleaved layout + Prominent style and run to completion.
+    await page.locator('.advbody .chip', { hasText: 'mock' }).first().click();
+    await page.locator('#w_model_browser .modelcard', { hasText: 'mock-prefix-target' }).first().click();
+    await page.locator('#w_bilingual_modes button[data-bilingual-mode="append-block"]').click();
+    await expect(page.locator('#w_bilingual_badge')).toHaveText('Bilingual interleaved');
+    await page.locator('#w_bilingual_card button[data-bilingual-style="prominent"]').click();
+
+    await page.locator('#wiznext').click();
+    await expect(page.locator('#progpill')).toContainText(/Completed/i, { timeout: 25_000 });
+    await expect(page.locator('#download-epub-btn')).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+});

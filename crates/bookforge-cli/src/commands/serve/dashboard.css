@@ -668,6 +668,31 @@ button.adv-cell:hover{border-color:var(--accentline);background:var(--card)}
 .gl-foot{padding:11px 16px;font:400 12px var(--sans);color:var(--faint);border-top:1px solid var(--line);background:var(--panel)}
 .toml-editor{font:400 13px/1.55 var(--mono);min-height:150px}
 
+/* ================= PDF Auto-Convert, Bilingual Layout & DeepSeek Off-Peak ================= */
+.pdf-banner{margin:12px 0 0;padding:11px 14px;border-radius:10px;border:1px solid var(--line);background:var(--soft);font:500 12.5px/1.5 var(--sans);color:var(--ink)}
+.pdf-banner.loading{border-color:var(--accentline);background:var(--accentsoft)}
+.pdf-banner.good{border-color:color-mix(in srgb,var(--good) 40%,var(--line));background:var(--goodbg)}
+.pdf-banner.bad{border-color:color-mix(in srgb,var(--danger) 45%,var(--line));background:var(--dangerbg);color:var(--danger)}
+.pdf-warn{color:var(--warn);font-weight:600}
+
+.layout-card{margin:14px 0;padding:15px 17px;border:1px solid var(--line);border-radius:13px;background:var(--card);box-shadow:var(--shadow-sm)}
+.layout-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px}
+.layout-title{font:600 14px var(--sans);color:var(--ink);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.layout-sub{font:400 12.5px/1.45 var(--sans);color:var(--muted);margin-top:3px}
+.layout-opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line);align-items:end}
+.layout-opt{min-width:0}
+
+.ds-window{margin:0 0 14px;padding:11px 14px;border-radius:11px;border:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font:400 12.5px/1.5 var(--sans);color:var(--ink)}
+.ds-window.active{background:var(--goodbg);border-color:color-mix(in srgb,var(--good) 42%,var(--line))}
+.ds-window.peak{background:var(--warnbg);border-color:var(--warnline)}
+.ds-window-main{display:flex;align-items:center;gap:9px;flex-wrap:wrap;flex:1;min-width:220px}
+.ds-window-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ds-pill{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font:600 11.5px var(--sans);white-space:nowrap}
+.ds-pill.active{background:color-mix(in srgb,var(--good) 18%,transparent);color:var(--good)}
+.ds-pill.peak{background:color-mix(in srgb,var(--warn) 18%,transparent);color:var(--warn)}
+.ds-strike{text-decoration:line-through;color:var(--muted);margin-left:4px;font-size:12px}
+.ds-countdown{font:600 12px var(--mono);color:var(--warn)}
+
 /* ================= Responsive Breakpoints ================= */
 @media (max-width:1180px){
   .wiz{flex-direction:column;min-height:0}

@@ -627,16 +627,13 @@ pub(crate) fn provider_config(
     max_idle_per_host: usize,
     json_mode: bookforge_core::JsonMode,
 ) -> Result<OpenAiCompatibleConfig> {
-    let defaults_for_named = match provider {
-        "deepseek" | "openrouter" | "openai-compatible" => {
-            bookforge_core::providers::provider_defaults(provider)
-                .expect("allow-list above matches registry entries")
-        }
-        _ => {
-            return Err(anyhow::anyhow!(
-                "unsupported translation provider '{provider}'"
-            ));
-        }
+    let defaults_for_named = if bookforge_core::providers::is_supported_cloud_provider(provider) {
+        bookforge_core::providers::provider_defaults(provider)
+            .expect("supported cloud provider matches registry entry")
+    } else {
+        return Err(anyhow::anyhow!(
+            "unsupported translation provider '{provider}'"
+        ));
     };
     let resolved_base_url = match defaults_for_named.base_url {
         Some(default_url) => base_url
@@ -1048,7 +1045,7 @@ pub(crate) async fn run_fallback_pass_instrumented(
             )
             .await
         }
-        "deepseek" | "openrouter" | "openai-compatible" => {
+        p if bookforge_core::providers::is_supported_cloud_provider(p) => {
             let provider_config = provider_config(
                 provider_str,
                 Some(model_str),

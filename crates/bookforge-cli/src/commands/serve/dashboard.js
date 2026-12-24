@@ -32,7 +32,7 @@ function baseFilename(path) { return String(path || "").split(/[\\/]/).pop() || 
 function titleFromPath(path) {
   let base = baseFilename(path) || "book";
   base = base
-    .replace(/\.epub$/i, "")
+    .replace(/\.(epub|pdf)$/i, "")
     .replace(/^\d{6,}-(?:\d+-)?/, "")
     .replace(/\b(z[\s._-]*lib(?:rary)?[\s._-]*sk|1lib[\s._-]*sk|z-lib\.org)\b/gi, "")
     .replace(/[._-]+/g, " ")
@@ -173,6 +173,10 @@ function freshBookBible() {
   };
 }
 
+function freshPdfConvertState() {
+  return { active: false, loading: false, summary: null, error: "" };
+}
+
 function freshWizard() {
   const rec = QUALITY.find(q => q.id === "balanced") || QUALITY[0];
   const opt = providerOption(rec.provider);
@@ -181,6 +185,8 @@ function freshWizard() {
     : rec.model;
   return { step:0, file:null, fileName:"", fileSize:0, from:"", to:"Italian", quality:rec.id,
     provider:rec.provider, model, profile:rec.profile, reasoning:"auto",
+    bilingualMode:"replace", bilingualStyle:"minimal", bilingualSeparator:" / ",
+    pdfConvert:freshPdfConvertState(), scheduledLaunch:null,
     advancedOpen:false, modelSearch:"", modelTab:"all",
     concurrency:4, qa:rec.qa, context:rec.context, validate:false,
     bookId:"", bible:freshBookBible(),
@@ -246,6 +252,7 @@ function confirmLeaveDirtyReview(nextScreen, opts) {
 }
 function bfGo(screen, opts) {
   if (!confirmLeaveDirtyReview(screen, opts)) return;
+  if (screen !== "wizard") bfCancelScheduledLaunch(true);
   Object.assign(App, opts || {});
   App.screen = screen;
   App.drawerOpen = false;
@@ -255,6 +262,7 @@ function bfGo(screen, opts) {
 }
 function bfStartNew() {
   if (!confirmLeaveDirtyReview("wizard")) return;
+  bfCancelScheduledLaunch(true);
   invalidateWizardEstimate();
   App.wizard = freshWizard();
   App.screen = "wizard";
@@ -625,13 +633,13 @@ async function bfNarrateJob(id) {
 
 /* ---------------- Translation Wizard ---------------- */
 const WIZ_STEPS = [
-  { label:"Book", hint:"Source EPUB" },
+  { label:"Book", hint:"EPUB or PDF" },
   { label:"Languages", hint:"Source & target" },
   { label:"Quality", hint:"Tier & QA" },
   { label:"Review & start", hint:"Estimate & launch" },
 ];
 const WIZ_META = [
-  ["Step 1 of 4 · Source book","Choose your EPUB","Structure, footnotes, links, and inline formatting markers are preserved automatically."],
+  ["Step 1 of 4 · Source book","Choose your EPUB or PDF","Structure, footnotes, links, and inline formatting markers are preserved automatically. Dropped PDFs are auto-converted and reflowed into clean EPUBs."],
   ["Step 2 of 4 · Languages","Choose the language pair","Select a target language. Source language can be auto-detected from the book."],
   ["Step 3 of 4 · Quality tier","Balance fidelity, QA, and cost","Each preset configures profile, QA verification, and context window. Override any detail on the next step."],
   ["Step 4 of 4 · Confirm plan","Ready to translate","Review your rendered prompt estimate and launch. Progress is checkpointed every chapter."],
@@ -658,7 +666,7 @@ function renderWizard(stage) {
       <div style="flex:1;min-width:0"><div class="lbl">${st.label}</div><div class="hint">${isMissing ? "Required" : st.hint}</div></div>
     </button>`;
   }).join("");
-  const summaryTitle = w.fileName ? titleFromPath(w.fileName) : "No EPUB selected";
+  const summaryTitle = w.fileName ? titleFromPath(w.fileName) : "No book selected";
   stage.innerHTML = `<div class="wiz">
     <div class="rail">
       <div class="kicker">New translation</div>
@@ -690,7 +698,7 @@ function bfWizGo(i) {
   const w = App.wizard;
   const target = Math.max(0, Math.min(3, i));
   if (target > 0 && !w.file && target > w.step) {
-    toastWiz("Choose an EPUB file first.");
+    toastWiz("Choose an EPUB or PDF file first.");
     return;
   }
   w.status = "";
@@ -699,13 +707,21 @@ function bfWizGo(i) {
 }
 function bfWizBack() { syncWizInputs(); App.wizard.status = ""; if (App.wizard.step > 0) { App.wizard.step--; renderWizard($("#stage")); } }
 
+function bilingualModeLabel(mode) {
+  if (mode === "append-block") return "Bilingual interleaved";
+  if (mode === "append-text") return "Bilingual inline";
+  return "Translated only";
+}
+
 function syncWizardSummary() {
   const w = App.wizard; if (!w) return;
   const reasoning = w.reasoning || "auto";
+  const bMode = w.bilingualMode || "replace";
   const sum = $("#wiz-summary-m");
   if (sum) {
     const rTag = w.provider !== "mock" && reasoning !== "auto" ? ` · reasoning ${esc(reasoning)}` : "";
-    sum.innerHTML = `${esc(w.from || "auto")} → ${esc(w.to || "?")}<br>${esc(qualityName(w.quality))} · ${esc(w.model)}${rTag}`;
+    const bTag = bMode !== "replace" ? ` · ${esc(bilingualModeLabel(bMode))}` : "";
+    sum.innerHTML = `${esc(w.from || "auto")} → ${esc(w.to || "?")}<br>${esc(qualityName(w.quality))} · ${esc(w.model)}${rTag}${bTag}`;
   }
   const eng = $("#wiz-fact-engine");
   if (eng) {
@@ -713,18 +729,25 @@ function syncWizardSummary() {
     eng.textContent = `${w.provider} · ${w.model}${rSuffix}`;
   }
   const qual = $("#wiz-fact-quality");
-  if (qual) qual.textContent = `${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}`;
+  if (qual) {
+    const bSuffix = bMode !== "replace" ? ` · ${bilingualModeLabel(bMode)}` : "";
+    qual.textContent = `${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}${bSuffix}`;
+  }
 }
 
 function reasoningTargetKind(provider, baseUrl) {
   if (provider === "mock") return "mock";
   if (provider === "openrouter") return "openrouter";
   if (provider === "deepseek") return "deepseek";
+  if (provider === "anthropic") return "anthropic";
+  if (provider === "gemini") return "gemini";
   if (baseUrl) {
     try {
       const host = new URL(baseUrl).hostname.toLowerCase();
       if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) return "openrouter";
       if (host === "api.deepseek.com") return "deepseek";
+      if (host === "api.anthropic.com") return "anthropic";
+      if (host === "generativelanguage.googleapis.com") return "gemini";
       if (host === "api.openai.com") return "openai";
     } catch (e) {}
   }
@@ -736,6 +759,23 @@ function reasoningWireHintHtml(provider, baseUrl, mode) {
   const kind = reasoningTargetKind(provider, baseUrl);
   if (kind === "mock") {
     return "Offline mock provider ignores reasoning settings.";
+  }
+  if (kind === "anthropic") {
+    if (m === "auto" || m === "off") {
+      return "Anthropic: omits <code>thinking</code> (extended thinking off) and enables ephemeral system-prompt caching.";
+    }
+    const budget = m === "low" ? 2048 : (m === "high" ? 8192 : 4096);
+    return `Anthropic: sends <code>thinking: {"type": "enabled", "budget_tokens": ${budget}}</code> with ephemeral system-prompt caching.`;
+  }
+  if (kind === "gemini") {
+    if (m === "auto") {
+      return "Google Gemini: omits <code>thinkingConfig</code> and uses the model's upstream default.";
+    }
+    if (m === "off") {
+      return 'Google Gemini: sends <code>thinkingConfig: {"thinkingBudget": 0}</code> (omitted on <code>gemini-2.5-pro</code>, which always thinks).';
+    }
+    const budget = m === "low" ? 1024 : (m === "high" ? 8192 : 4096);
+    return `Google Gemini: sends <code>thinkingConfig: {"thinkingBudget": ${budget}}</code>.`;
   }
   if (m === "auto") {
     if (kind === "openrouter") return "OpenRouter: omits <code>reasoning</code> and inherits the model's upstream default.";
@@ -757,7 +797,7 @@ function reasoningWireHintHtml(provider, baseUrl, mode) {
     const eff = m === "off" ? "none" : (m === "on" ? "medium" : m);
     return `OpenAI: sends <code>reasoning_effort: "${esc(eff)}"</code>.`;
   }
-  return "Custom endpoint: only recognized OpenRouter, DeepSeek, and OpenAI (<code>api.openai.com</code>) hosts receive a native reasoning parameter; other endpoints omit it.";
+  return "Custom endpoint: only recognized OpenRouter, DeepSeek, Anthropic, Gemini, and OpenAI hosts receive a native reasoning parameter; other endpoints omit it.";
 }
 
 function updateReasoningUi() {
@@ -787,16 +827,42 @@ function bfPickReasoning(mode) {
   if (App.wizard.file) requestEstimate();
 }
 
+function buildWizardPdfStatusHtml(w) {
+  const pdf = w && w.pdfConvert;
+  if (!pdf || !pdf.active) return "";
+  if (pdf.loading) {
+    return `<div class="pdf-banner loading" id="wiz-pdf-status" role="status"><b>Converting PDF → EPUB…</b> Extracting layout and reflowing paragraphs automatically.</div>`;
+  }
+  if (pdf.error) {
+    return `<div class="pdf-banner bad" id="wiz-pdf-status" role="alert"><b>PDF conversion error:</b> ${esc(pdf.error)}</div>`;
+  }
+  if (pdf.summary) {
+    const s = pdf.summary;
+    const parts = [
+      `${num(s.pages || 0)} page${s.pages === 1 ? "" : "s"}`,
+      `${num(s.chapters || 1)} chapter${s.chapters === 1 ? "" : "s"}`,
+    ];
+    if (s.reflow_merges > 0) parts.push(`${num(s.reflow_merges)} paragraphs reflowed`);
+    if (s.removed_furniture > 0) parts.push(`${num(s.removed_furniture)} headers/footers cleaned`);
+    const warn = s.low_confidence_pages > 0
+      ? ` <span class="pdf-warn">(${num(s.low_confidence_pages)} low-confidence page${s.low_confidence_pages === 1 ? "" : "s"} — scanned PDFs may need CLI OCR)</span>`
+      : "";
+    return `<div class="pdf-banner good" id="wiz-pdf-status" role="status"><b>✓ PDF converted &amp; reflowed</b> · ${esc(parts.join(" · "))}${warn}</div>`;
+  }
+  return "";
+}
+
 function renderWizBody() {
   const w = App.wizard, body = $("#wizbody"); if (!body) return;
   if (w.step === 0) {
+    const isPdf = /\.pdf$/i.test(w.fileName || "");
     body.innerHTML = `<button type="button" class="drop ${w.file ? "has" : ""}" id="epub-dropzone" onclick="$('#fileinput').click()"
         ondragover="bfDragOver(event)" ondragenter="bfDragOver(event)" ondragleave="bfDragLeave(event)" ondrop="bfDropFile(event)">
       <span class="drop-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></span>
       ${w.file
-        ? `<div class="fname">${esc(w.fileName)}</div><div class="fmeta">${esc(fmtBytes(w.fileSize) || "EPUB ready")} · Click or drop another file to replace</div>`
-        : `<div>Drop an <b>EPUB</b> file here, or click to browse.</div><div class="fmeta">Your book stays on this machine except for text sent to your chosen provider.</div>`}
-    </button><input type="file" id="fileinput" accept=".epub" hidden onchange="bfPickFile(this)">`;
+        ? `<div class="fname">${esc(w.fileName)}</div><div class="fmeta">${esc(fmtBytes(w.fileSize) || (isPdf ? "PDF selected" : "EPUB ready"))}${isPdf ? " · PDF auto-convert" : ""} · Click or drop another file to replace</div>`
+        : `<div>Drop an <b>EPUB</b> or <b>PDF</b> file here, or click to browse.</div><div class="fmeta">PDFs are automatically converted and reflowed into clean EPUBs. Your book stays on this machine except for text sent to your chosen provider.</div>`}
+    </button><input type="file" id="fileinput" accept=".epub,.pdf" hidden onchange="bfPickFile(this)">${buildWizardPdfStatusHtml(w)}`;
   } else if (w.step === 1) {
     const chips = ["Italian","Spanish","French","German","Japanese","Korean","Portuguese","Chinese (Simplified)"];
     body.innerHTML = `<div class="lang-row">
@@ -823,7 +889,7 @@ function renderWizBody() {
         <div class="tm">${esc(q.provider)} · ${esc(q.model)}</div>
       </button>`).join("")}</div>
       <div class="tier-browse-bar">
-        <span>Want to choose a specific model across OpenRouter, DeepSeek, an OpenAI-compatible API, or the offline <b>mock</b> engine?</span>
+        <span>Want to choose a specific model across Anthropic, Gemini, OpenRouter, DeepSeek, an OpenAI-compatible API, or the offline <b>mock</b> engine?</span>
         <button type="button" class="btn btn-ghost btn-sm" onclick="bfBrowseAllModels()">Browse &amp; search all models →</button>
       </div>`;
   } else {
@@ -857,15 +923,56 @@ function syncWizInputs() {
   const revModel = $("#w_rev_model"); if (revModel) w.reviewerModel = revModel.value.trim();
   const revBase = $("#w_rev_base"); if (revBase) w.reviewerBaseUrl = revBase.value.trim();
   const revKey = $("#w_rev_key"); if (revKey) w.reviewerApiKey = revKey.value;
+  const biSep = $("#w_bilingual_sep"); if (biSep) w.bilingualSeparator = biSep.value || " / ";
   if (wizardEstimateKey(w) !== before) invalidateWizardEstimate();
+}
+function bfAttachWizardFile(f) {
+  if (!f || !App.wizard) return;
+  bfCancelScheduledLaunch(true);
+  const w = App.wizard;
+  w.file = f;
+  w.fileName = f.name || "upload.epub";
+  w.fileSize = f.size || 0;
+  w.status = "";
+  w.bookId = "";
+  w.bible = freshBookBible();
+  const isPdf = /\.pdf$/i.test(w.fileName);
+  w.pdfConvert = isPdf
+    ? { active: true, loading: true, summary: null, error: "" }
+    : freshPdfConvertState();
+  invalidateWizardEstimate();
+  renderWizard($("#stage"));
+  if (isPdf) convertWizardPdf(f);
+}
+async function convertWizardPdf(file) {
+  const w = App.wizard;
+  if (!w || w.file !== file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  if (w.from) fd.append("source", w.from);
+  try {
+    const r = await bfFetch("/api/upload/convert-pdf", { method: "POST", body: fd });
+    const data = await r.json().catch(() => ({}));
+    if (App.wizard !== w || w.file !== file) return;
+    if (!r.ok) {
+      w.pdfConvert = { active: true, loading: false, summary: null, error: data.error || "Could not convert PDF" };
+    } else {
+      w.pdfConvert = { active: true, loading: false, summary: data, error: "" };
+    }
+  } catch (e) {
+    if (App.wizard !== w || w.file !== file) return;
+    w.pdfConvert = { active: true, loading: false, summary: null, error: e.message || "Could not convert PDF" };
+  }
+  if (App.screen === "wizard") {
+    const el = $("#wiz-pdf-status");
+    if (el && w.step === 0) renderWizBody();
+    else if (w.step === 3) renderReviewStep($("#wizbody"));
+  }
 }
 function bfPickFile(input) {
   const f = input.files && input.files[0];
   if (!f) return;
-  App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.fileSize = f.size || 0; App.wizard.status = "";
-  App.wizard.bookId = ""; App.wizard.bible = freshBookBible();
-  invalidateWizardEstimate();
-  renderWizard($("#stage"));
+  bfAttachWizardFile(f);
 }
 function bfDragOver(e) { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = "copy"; e.currentTarget.classList.add("dragging"); }
 function bfDragLeave(e) { e.currentTarget.classList.remove("dragging"); }
@@ -874,16 +981,13 @@ function bfDroppedEpub(e) {
   if (e.currentTarget) e.currentTarget.classList.remove("dragging");
   const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
   if (!f) return null;
-  if (!/\.epub$/i.test(f.name)) return null;
+  if (!/\.(epub|pdf)$/i.test(f.name)) return null;
   return f;
 }
 function bfDropFile(e) {
   const f = bfDroppedEpub(e);
-  if (!f) { toastWiz("Please drop an EPUB (.epub) file."); return; }
-  App.wizard.file = f; App.wizard.fileName = f.name; App.wizard.fileSize = f.size || 0; App.wizard.status = "";
-  App.wizard.bookId = ""; App.wizard.bible = freshBookBible();
-  invalidateWizardEstimate();
-  renderWizard($("#stage"));
+  if (!f) { toastWiz("Please drop an EPUB (.epub) or PDF (.pdf) file."); return; }
+  bfAttachWizardFile(f);
 }
 function bfSwapLangs() { syncWizInputs(); const w = App.wizard; const t = w.from; w.from = w.to; w.to = t; w.bookId = ""; w.bible = freshBookBible(); invalidateWizardEstimate(); renderWizBody(); }
 function bfPickTo(name) {
@@ -1194,17 +1298,180 @@ function renderEstimateSummaryHtml(est, w) {
     <div class="cm"><span id="esttokens">${num(totalTokens)}</span> rendered tokens${overhead}<br>${num(est.segments || 0)} segments · ${esc(est.profile || w.profile)} · ctx ${esc(String(est.context_window ?? w.context))}${reasoningNote}<br>${catalog}</div>`;
 }
 
+function fmtWindowMinutes(mins) {
+  const total = Math.max(0, Math.round(Number(mins || 0)));
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  if (h > 0 && m > 0) return `${h}h ${m}m`;
+  if (h > 0) return `${h}h`;
+  return `${m}m`;
+}
+
+function fmtCountdownMs(ms) {
+  const totalSecs = Math.max(0, Math.ceil(Number(ms || 0) / 1000));
+  const h = Math.floor(totalSecs / 3600);
+  const m = Math.floor((totalSecs % 3600) / 60);
+  const s = totalSecs % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+function renderDeepSeekWindowHtml(est, w) {
+  if (!w || w.provider !== "deepseek" || !est || !est.deepseek_pricing_window) return "";
+  const win = est.deepseek_pricing_window;
+  const pctOff = Number(win.discount_percent || 50);
+  if (win.is_off_peak) {
+    const eff = win.effective_cost_usd != null ? fmtEstimatePrice(win.effective_cost_usd) : null;
+    const std = win.standard_cost_usd != null ? fmtEstimatePrice(win.standard_cost_usd) : null;
+    const pricePart = eff && std
+      ? ` · Est. now: <b>${eff}</b> <span class="ds-strike">${std}</span>`
+      : "";
+    return `<div class="ds-window active" id="wiz-deepseek-window">
+      <div class="ds-window-main">
+        <span class="ds-pill active">🌙 Off-peak active (−${pctOff}%)</span>
+        <span>DeepSeek off-peak window (${esc(win.window_utc || "16:30–00:30 UTC")})${pricePart} · ends in ${esc(fmtWindowMinutes(win.minutes_until_change))}.</span>
+      </div>
+    </div>`;
+  }
+  const offPrice = win.off_peak_cost_usd != null ? fmtEstimatePrice(win.off_peak_cost_usd) : null;
+  let localTime = "";
+  if (win.next_off_peak_start_ms) {
+    try {
+      const dt = new Date(win.next_off_peak_start_ms);
+      if (!Number.isNaN(dt.getTime())) {
+        localTime = dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      }
+    } catch (_) {}
+  }
+  const localNote = localTime ? ` (${localTime} local)` : "";
+  const savingsNote = offPrice ? ` — est. <b>${offPrice}</b> off-peak` : "";
+  const sched = w.scheduledLaunch;
+  const actionHtml = sched
+    ? `<div class="ds-window-actions">
+        <span class="ds-countdown" id="wiz-schedule-countdown">⏱ Starting in ${esc(fmtCountdownMs(sched.targetMs - Date.now()))} (keep tab open)</span>
+        <button type="button" class="btn btn-subtle btn-sm" id="wiz-cancel-schedule" onclick="bfCancelScheduledLaunch()">Cancel schedule</button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="bfCancelScheduledLaunch(true);launchTranslation()">Start now</button>
+      </div>`
+    : `<div class="ds-window-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="wiz-schedule-offpeak" onclick="bfScheduleOffPeakLaunch()">⏱ Schedule for 16:30 UTC</button>
+      </div>`;
+  return `<div class="ds-window peak" id="wiz-deepseek-window">
+    <div class="ds-window-main">
+      <span class="ds-pill peak">☀ Standard pricing</span>
+      <span>DeepSeek off-peak (−${pctOff}%) starts at <b>16:30 UTC</b>${esc(localNote)}, in ${esc(fmtWindowMinutes(win.minutes_until_change))}${savingsNote}.</span>
+    </div>
+    ${actionHtml}
+  </div>`;
+}
+
+function bfScheduleOffPeakLaunch() {
+  syncWizInputs();
+  const w = App.wizard;
+  if (!w || !w.file) return toastWiz("Choose a book first.");
+  const win = w.estimate && w.estimate.deepseek_pricing_window;
+  if (!win || win.is_off_peak || !win.next_off_peak_start_ms) return;
+  bfCancelScheduledLaunch(true);
+  const targetMs = Number(win.next_off_peak_start_ms);
+  const delayMs = Math.max(500, targetMs - Date.now());
+  const timerId = setTimeout(() => {
+    bfCancelScheduledLaunch(true);
+    if (App.wizard === w && !w.launching) launchTranslation();
+  }, delayMs);
+  const intervalId = setInterval(() => {
+    const el = $("#wiz-schedule-countdown");
+    if (!el || !w.scheduledLaunch) return;
+    el.textContent = `⏱ Starting in ${fmtCountdownMs(w.scheduledLaunch.targetMs - Date.now())} (keep tab open)`;
+  }, 1000);
+  w.scheduledLaunch = { targetMs, timerId, intervalId };
+  const dsBox = $("#deepseek-window-box");
+  if (dsBox) {
+    dsBox.innerHTML = renderDeepSeekWindowHtml(w.estimate, w);
+    dsBox.hidden = false;
+  }
+  toastWiz("Scheduled to start automatically when DeepSeek off-peak opens.");
+}
+
+function bfCancelScheduledLaunch(silent) {
+  const w = App.wizard;
+  if (!w || !w.scheduledLaunch) return;
+  try { clearTimeout(w.scheduledLaunch.timerId); } catch (_) {}
+  try { clearInterval(w.scheduledLaunch.intervalId); } catch (_) {}
+  w.scheduledLaunch = null;
+  if (!silent) {
+    const dsBox = $("#deepseek-window-box");
+    if (dsBox) {
+      const html = renderDeepSeekWindowHtml(w.estimate, w);
+      dsBox.innerHTML = html;
+      dsBox.hidden = !html;
+    }
+    toastWiz("Off-peak schedule cancelled.");
+  }
+}
+
+function buildWizardBilingualHtml(w) {
+  const mode = w.bilingualMode || "replace";
+  const style = w.bilingualStyle || "minimal";
+  const sep = w.bilingualSeparator != null ? w.bilingualSeparator : " / ";
+  const modes = [
+    ["replace", "Translated only"],
+    ["append-block", "Bilingual interleaved"],
+    ["append-text", "Bilingual inline"],
+  ];
+  const styles = [
+    ["minimal", "Minimal"],
+    ["prominent", "Prominent"],
+    ["inline-only", "Inline only"],
+  ];
+  return `<div class="layout-card" id="w_bilingual_card">
+    <div class="layout-head">
+      <div>
+        <div class="layout-title">Output layout <span class="reasoning-badge" id="w_bilingual_badge">${esc(bilingualModeLabel(mode))}</span></div>
+        <div class="layout-sub">Keep only the translated text, or produce a side-by-side bilingual EPUB pairing each source passage with its translation.</div>
+      </div>
+    </div>
+    <div class="chips" id="w_bilingual_modes">${modes.map(([id, label]) =>
+      `<button type="button" class="chip ${mode === id ? "on" : ""}" data-bilingual-mode="${id}" aria-pressed="${mode === id ? "true" : "false"}" onclick="bfPickBilingualMode('${id}')">${esc(label)}</button>`).join("")}</div>
+    ${mode !== "replace" ? `<div class="layout-opts">
+      <div class="layout-opt">
+        <span class="field-label">Bilingual CSS style</span>
+        <div class="chips">${styles.map(([id, label]) =>
+          `<button type="button" class="chip ${style === id ? "on" : ""}" data-bilingual-style="${id}" aria-pressed="${style === id ? "true" : "false"}" onclick="bfPickBilingualStyle('${id}')">${esc(label)}</button>`).join("")}</div>
+      </div>
+      ${mode === "append-text" ? `<div class="layout-opt">
+        <label class="field-label" for="w_bilingual_sep">Inline separator</label>
+        <input class="inp" id="w_bilingual_sep" maxlength="32" value="${esc(sep)}" placeholder=" / " oninput="App.wizard.bilingualSeparator=this.value">
+      </div>` : ""}
+    </div>` : ""}
+  </div>`;
+}
+
+function bfPickBilingualMode(mode) {
+  syncWizInputs();
+  if (!App.wizard) return;
+  App.wizard.bilingualMode = String(mode || "replace");
+  renderReviewStep($("#wizbody"));
+}
+
+function bfPickBilingualStyle(style) {
+  syncWizInputs();
+  if (!App.wizard) return;
+  App.wizard.bilingualStyle = String(style || "minimal");
+  renderReviewStep($("#wizbody"));
+}
+
 function renderReviewStep(body) {
   const w = App.wizard;
   const opt = providerOption(w.provider);
   const needsKey = opt.requires_key === true && App.providerKeys[w.provider] !== true;
   const needsBase = opt.requires_base_url === true;
+  const bMode = w.bilingualMode || "replace";
   const facts = [
     { k:"Languages", v:`${w.from || "Auto-detect"} → ${w.to || "?"}` },
-    { k:"Quality & profile", v:`${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}`, id:"wiz-fact-quality" },
+    { k:"Quality & profile", v:`${qualityName(w.quality)} (${w.profile}) · QA ${w.qa}${bMode !== "replace" ? ` · ${bilingualModeLabel(bMode)}` : ""}`, id:"wiz-fact-quality" },
     { k:"Engine", v:`${w.provider} · ${w.model}${w.provider !== "mock" ? ` · reasoning: ${w.reasoning || "auto"}` : ""}`, mono:true, id:"wiz-fact-engine" },
   ];
   const est = w.estimate;
+  const dsWindowHtml = renderDeepSeekWindowHtml(est, w);
   const providerChips = (App.options.providers || []).map(p =>
     `<button type="button" class="chip ${w.provider === p.id ? "on" : ""}" aria-pressed="${w.provider === p.id ? "true" : "false"}" onclick="bfPickProvider('${p.id}')">${esc(p.label || p.id)}</button>`).join("");
   const reasoningMode = w.reasoning || "auto";
@@ -1218,8 +1485,11 @@ function renderReviewStep(body) {
     : `Filter ${opt.label || opt.id} models…`;
   body.innerHTML = `
     <div class="facts">${facts.map(f => `<div class="fact"><div class="k">${esc(f.k)}</div><div class="v ${f.mono ? "mono" : ""}"${f.id ? ` id="${f.id}"` : ""}>${esc(f.v)}</div></div>`).join("")}</div>
+    ${buildWizardPdfStatusHtml(w)}
     <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
+    <div id="deepseek-window-box"${dsWindowHtml ? "" : " hidden"}>${dsWindowHtml}</div>
     ${buildWizardBookBibleHtml(w)}
+    ${buildWizardBilingualHtml(w)}
     <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen ? "true" : "false"}" onclick="bfToggleAdvanced()">
       <span><span style="color:var(--accent)">⚙</span> Advanced — provider, searchable model catalog, reasoning, concurrency, QA, context, validation</span>
       <span>${w.advancedOpen ? "▾" : "▸"}</span>
@@ -1289,6 +1559,7 @@ function bfToggleAdvanced() {
 }
 function bfPickProvider(id) {
   syncWizInputs();
+  bfCancelScheduledLaunch(true);
   const w = App.wizard;
   w.provider = id;
   w.modelSearch = "";
@@ -1651,6 +1922,12 @@ async function requestEstimate() {
       w.estimate = j;
       const box = $("#costbox");
       if (box) box.innerHTML = renderEstimateSummaryHtml(j, w);
+      const dsBox = $("#deepseek-window-box");
+      if (dsBox) {
+        const html = renderDeepSeekWindowHtml(j, w);
+        dsBox.innerHTML = html;
+        dsBox.hidden = !html;
+      }
     }
   } catch (e) {} finally {
     if (controller && App.estimateAbort === controller) App.estimateAbort = null;
@@ -1661,7 +1938,7 @@ async function bfWizNext() {
   syncWizInputs();
   const w = App.wizard;
   w.status = "";
-  if (w.step === 0) { if (!w.file) { toastWiz("Choose an EPUB file to continue."); return; } w.step = 1; return renderWizard($("#stage")); }
+  if (w.step === 0) { if (!w.file) { toastWiz("Choose an EPUB or PDF file to continue."); return; } w.step = 1; return renderWizard($("#stage")); }
   if (w.step === 1) { if (!w.to) { toastWiz("Choose a target language to continue."); return; } w.step = 2; return renderWizard($("#stage")); }
   if (w.step === 2) { w.step = 3; return renderWizard($("#stage")); }
   return launchTranslation();
@@ -1670,7 +1947,8 @@ function toastWiz(msg) { const el = $("#launchstatus"); if (el) { el.textContent
 
 async function launchTranslation() {
   const w = App.wizard;
-  if (!w.file) { w.step = 0; renderWizard($("#stage")); return toastWiz("Choose an EPUB file first."); }
+  bfCancelScheduledLaunch(true);
+  if (!w.file) { w.step = 0; renderWizard($("#stage")); return toastWiz("Choose an EPUB or PDF file first."); }
   const opt = providerOption(w.provider);
   if (opt.requires_base_url && !w.baseUrl) { w.advancedOpen = true; renderWizBody(); return toastWiz("Base URL is required for this provider."); }
   if (w.launching) return;
@@ -1678,7 +1956,7 @@ async function launchTranslation() {
   const btn = $("#wiznext");
   const reenable = () => { w.launching = false; if (btn) { btn.disabled = false; btn.textContent = "Start translation"; } };
   if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
-  toastWiz("Uploading EPUB…");
+  toastWiz(/\.pdf$/i.test(w.fileName || "") ? "Converting PDF & starting…" : "Uploading EPUB…");
   const fd = new FormData();
   fd.append("file", w.file);
   fd.append("target", w.to);
@@ -1687,6 +1965,13 @@ async function launchTranslation() {
   if (w.model) fd.append("model", w.model);
   fd.append("profile", w.profile);
   if (w.reasoning) fd.append("reasoning", w.reasoning);
+  if (w.bilingualMode && w.bilingualMode !== "replace") {
+    fd.append("bilingual_mode", w.bilingualMode);
+    if (w.bilingualStyle) fd.append("bilingual_style", w.bilingualStyle);
+    if (w.bilingualMode === "append-text" && w.bilingualSeparator) {
+      fd.append("bilingual_separator", w.bilingualSeparator);
+    }
+  }
   fd.append("concurrency", String(w.concurrency));
   fd.append("qa", w.qa);
   if (w.doubleCheckMode && w.doubleCheckMode !== "off") {

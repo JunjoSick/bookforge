@@ -8,6 +8,7 @@ pub mod glossary_proposal;
 pub mod latency;
 pub mod prompt;
 pub mod provider;
+pub mod provider_dialects;
 pub mod qa_batch;
 pub mod rate_controller;
 pub mod scheduler;
@@ -47,6 +48,7 @@ pub use provider::{
     RequestMetadata, ResponseFormat, WireAttemptFinish, WireAttemptObserver, WireAttemptOutcome,
     WireAttemptStart, model_is_dedicated_reasoner_id, model_ships_with_thinking,
 };
+pub use provider_dialects::WireDialect;
 pub use qa_batch::{qa_segments_parallel, qa_segments_parallel_with_max_output_tokens};
 pub use rate_controller::{
     ProviderRateController, RateControllerConfig, RequestObservation, RequestStatus,

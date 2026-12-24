@@ -88,7 +88,7 @@ pub async fn run(
                 )
                 .await
             }
-            "deepseek" | "openrouter" | "openai-compatible" => {
+            p if bookforge_core::providers::is_supported_cloud_provider(p) => {
                 run_openai_compatible_translation(
                     &args.input,
                     &config,

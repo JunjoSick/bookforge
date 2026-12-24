@@ -81,6 +81,13 @@ pub(super) fn dashboard_options_payload() -> DashboardOptions {
                 "openrouter/auto",
             ),
             provider_option(
+                "anthropic",
+                "Anthropic (Claude)",
+                ANTHROPIC_MODELS,
+                "claude-sonnet-4-5",
+            ),
+            provider_option("gemini", "Google Gemini", GEMINI_MODELS, "gemini-2.5-flash"),
+            provider_option(
                 "openai-compatible",
                 "openai-compatible",
                 OPENAI_COMPATIBLE_MODELS,
@@ -324,16 +331,21 @@ async fn provider_models(
     let bearer = resolve_transient_provider_credential(&state, &provider, req.api_key.as_deref())?;
     let authenticated = bearer.is_some();
 
-    if provider == "deepseek" && !authenticated {
+    if matches!(provider.as_str(), "deepseek" | "anthropic" | "gemini") && !authenticated {
+        let label = match provider.as_str() {
+            "deepseek" => "DeepSeek",
+            "anthropic" => "Anthropic",
+            "gemini" => "Gemini",
+            _ => "provider",
+        };
         return Ok(Json(ProviderModelsResponse {
             provider,
             source: "curated",
             live_count: 0,
             fetched_at_ms: now_ms(),
-            note: Some(
-                "Showing curated models — configure or paste a DeepSeek API key and click Refresh to fetch live models."
-                    .to_string(),
-            ),
+            note: Some(format!(
+                "Showing curated models — configure or paste a {label} API key and click Refresh to fetch live models."
+            )),
             models: curated,
         })
         .into_response());
@@ -361,7 +373,7 @@ async fn provider_models(
         .into_response());
     }
 
-    match fetch_live_provider_models(&endpoint, bearer.as_deref()).await {
+    match fetch_live_provider_models(&provider, &endpoint, bearer.as_deref()).await {
         Ok(live_models) => {
             let live_count = live_models.len();
             let merged = merge_curated_and_live_models(&provider, curated, live_models);
@@ -428,7 +440,7 @@ fn resolve_models_endpoint(
     let _ = state;
 
     match provider {
-        "openrouter" | "deepseek" => {
+        "openrouter" | "deepseek" | "anthropic" | "gemini" => {
             let base = bookforge_core::providers::provider_defaults(provider)
                 .and_then(|defaults| defaults.base_url)
                 .ok_or("unsupported provider")?;
@@ -481,6 +493,8 @@ fn curated_provider_models(provider: &str) -> Vec<ProviderModelItem> {
         "mock" => MOCK_MODELS,
         "deepseek" => DEEPSEEK_MODELS,
         "openrouter" => OPENROUTER_MODELS,
+        "anthropic" => ANTHROPIC_MODELS,
+        "gemini" => GEMINI_MODELS,
         "openai-compatible" => OPENAI_COMPATIBLE_MODELS,
         _ => &[],
     };
@@ -536,14 +550,17 @@ fn owner_from_model_id(provider: &str, id: &str) -> Option<String> {
     }
     match provider {
         "deepseek" => Some("deepseek".to_string()),
+        "anthropic" => Some("anthropic".to_string()),
+        "gemini" => Some("google".to_string()),
         "mock" => Some("mock".to_string()),
         _ => None,
     }
 }
 
 async fn fetch_live_provider_models(
+    provider: &str,
     endpoint: &str,
-    bearer: Option<&str>,
+    credential: Option<&str>,
 ) -> std::result::Result<Vec<ProviderModelItem>, LiveModelsFetchError> {
     let client = reqwest::Client::builder()
         .timeout(PROVIDER_MODELS_TIMEOUT)
@@ -556,8 +573,25 @@ async fn fetch_live_provider_models(
     let mut request = client
         .get(endpoint)
         .header(reqwest::header::ACCEPT, "application/json");
-    if let Some(credential) = bearer {
-        request = request.bearer_auth(credential);
+    match provider {
+        "anthropic" => {
+            request = request.header("anthropic-version", "2023-06-01");
+            if let Some(secret) = credential {
+                request = request.header("x-api-key", secret);
+            }
+        }
+        "gemini" => {
+            // Always send Gemini API keys via header — never as a `?key=` URL query
+            // parameter where credentials could leak into logs or error messages.
+            if let Some(secret) = credential {
+                request = request.header("x-goog-api-key", secret);
+            }
+        }
+        _ => {
+            if let Some(secret) = credential {
+                request = request.bearer_auth(secret);
+            }
+        }
     }
 
     let mut response = request
@@ -587,10 +621,68 @@ async fn fetch_live_provider_models(
 
     let payload: serde_json::Value =
         serde_json::from_slice(&body).map_err(|_| LiveModelsFetchError::Unavailable)?;
-    parse_provider_models_json(&payload).ok_or(LiveModelsFetchError::Unavailable)
+    parse_provider_models_json(provider, &payload).ok_or(LiveModelsFetchError::Unavailable)
 }
 
-fn parse_provider_models_json(payload: &serde_json::Value) -> Option<Vec<ProviderModelItem>> {
+fn parse_provider_models_json(
+    provider: &str,
+    payload: &serde_json::Value,
+) -> Option<Vec<ProviderModelItem>> {
+    // Google Gemini `/v1beta/models` shape:
+    // `{ "models": [{ "name": "models/gemini-2.5-flash", "displayName": "...", "inputTokenLimit": 1048576, "supportedGenerationMethods": ["generateContent"] }] }`
+    if let Some(gemini_models) = payload.get("models").and_then(|v| v.as_array()) {
+        let mut seen = std::collections::HashSet::new();
+        let mut parsed = Vec::with_capacity(gemini_models.len().min(PROVIDER_MODELS_MAX_ITEMS));
+        for entry in gemini_models {
+            if parsed.len() >= PROVIDER_MODELS_MAX_ITEMS {
+                break;
+            }
+            let supports_generate = entry
+                .get("supportedGenerationMethods")
+                .and_then(|v| v.as_array())
+                .is_none_or(|methods| {
+                    methods
+                        .iter()
+                        .any(|m| m.as_str() == Some("generateContent"))
+                });
+            if !supports_generate {
+                continue;
+            }
+            let Some(raw_name) = entry
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
+            if id.is_empty() || id.len() > 256 || !seen.insert(id.to_ascii_lowercase()) {
+                continue;
+            }
+            let name = entry
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(id))
+                .map(str::to_string);
+            let context_length = entry
+                .get("inputTokenLimit")
+                .and_then(|v| v.as_u64())
+                .filter(|&len| len > 0);
+            parsed.push(ProviderModelItem {
+                id: id.to_string(),
+                name,
+                owned_by: Some("google".to_string()),
+                context_length,
+                input_per_million_usd: None,
+                output_per_million_usd: None,
+                curated: false,
+            });
+        }
+        return Some(parsed);
+    }
+
     let raw_list = payload
         .get("data")
         .and_then(|v| v.as_array())
@@ -617,6 +709,7 @@ fn parse_provider_models_json(payload: &serde_json::Value) -> Option<Vec<Provide
 
         let name = entry
             .get("name")
+            .or_else(|| entry.get("display_name"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(id))
@@ -631,7 +724,8 @@ fn parse_provider_models_json(payload: &serde_json::Value) -> Option<Vec<Provide
                 id.split_once('/')
                     .map(|(prefix, _)| prefix.to_string())
                     .filter(|s| !s.is_empty())
-            });
+            })
+            .or_else(|| owner_from_model_id(provider, id));
         let context_length = entry
             .get("context_length")
             .and_then(|v| v.as_u64())
