@@ -12,16 +12,23 @@ the milestones below.
 > endpoint foundations. v2.6.1 was prepared and merged to `main` on 2026-07-21
 > with security-audit remediation and two ElevenLabs fixes, and was tagged and
 > released on 2026-07-22.
-> **Status note (2026-10-23):** v3.0.0 ships the 2026-08 deep-audit
+> **Status note (2026-12-24):** v3.0.0 shipped the 2026-08 deep-audit
 > remediation (merged to `main` in #112 on 2026-09-06) together with the
-> September-October PDF and translation-reliability work. See
-> `docs/AUDIT-2026-08-31.md` for the remediation ledger; §17 remains proposal,
-> not a shipping commitment.
+> September-October PDF and translation-reliability work. Post-3.0.0 work on
+> `main` (PRs #195, #201–#207) delivered durable publication & wire-attempt
+> accounting, the overhauled web dashboard + Playwright E2E suite, live
+> searchable model catalogs, end-to-end `ReasoningMode`, `v3`/`batch_v5`
+> literary prompts, the Two-Pass Smart Editorial Reviewer + Review Studio v2
+> (inline word diffs, selective batch apply, 1-click Undo/Revert via Migration
+> 16, Knowledge Base rule promotion, `--review-language`), the 1-call
+> Pre-Translation Book Bible (`bookforge bible` + `--auto-bible`), Wizard PDF
+> drop-in auto-convert with SHA-256 caching, Wizard Bilingual layout controls,
+> direct native Anthropic & Google Gemini wire adapters, and DeepSeek off-peak
+> UTC (`16:30–00:30`) pricing awareness. See `CHANGELOG.md` and
+> `docs/CLI_REFERENCE.md` for current user behavior.
 > This document is kept for architectural invariants, shipped-milestone
-> context, and deferred follow-up work. For current user behavior, start
-> with `README.md`, `CHANGELOG.md`, and `docs/v2-web-dashboard-plan.md`;
-> older milestone sections below are historical unless explicitly marked
-> as follow-up.
+> context, and deferred follow-up work; older milestone sections below are
+> historical unless explicitly marked as follow-up.
 >
 > **Milestone numbers vs. release versions.** The `v1.x` labels below are
 > roadmap *milestone names*, frozen when this plan was written; they no
@@ -135,6 +142,7 @@ via `java`, but the BookForge binary itself does not need Java to run.
 | v2.6.0 | Audiobook narration quality & UI parity (§16) | 8–12 days | release notes and updated audiobook guide | **shipped 2026-07-21 as release v2.6.0** |
 | v2.6.1 | Security-audit remediation + ElevenLabs fixes | patch release | release notes | **released 2026-07-22 as v2.6.1** |
 | v3.0.0 | 2026-08 audit remediation; PDF conversion of typeset books; translation reliability | major release | release notes | **v3.0.0, 2026-10-23** |
+| v3.x (`main`, #195–#207) | Durable publication & attempt ledger; Dashboard UI overhaul & Playwright E2E; live model picker + `ReasoningMode` + `v3`/`batch_v5` prompts; Two-Pass Editorial Reviewer & Studio v2 (inline diffs, batch apply, Migration 16 undo/revert, rule promotion); Pre-Translation Book Bible (`bible`, `--auto-bible`); Wizard PDF auto-convert + Bilingual toggle; direct Anthropic & Gemini adapters; DeepSeek off-peak window | feature wave | release notes + v3 docs catch-up | **shipped on `main`, 2026-12-24** |
 
 Priority note (2026-06): the owner needs PDF translation more than
 bilingual output — scientific papers (figures/tables must survive) and

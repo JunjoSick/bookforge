@@ -1,5 +1,29 @@
 # Choosing a translation model
 
+> **v3 Update Note:** The measured multi-model benchmark tables below preserve
+> the real 2026-07 empirical runs verbatim (we never fabricate benchmark
+> numbers). Several operational conditions have changed since those runs:
+>
+> - **Script-aware token estimation is now shipped** (`bookforge_core::token_estimate`),
+>   fixing the whitespace/Latin-only CJK mis-sizing documented in the historical
+>   Chinese section below.
+> - **Direct native providers** (`--provider anthropic` and `--provider gemini`)
+>   are now first-class alongside `deepseek`, `openrouter`, and
+>   `openai-compatible` — with Anthropic ephemeral system-prompt caching,
+>   native extended thinking / Gemini `thinkingConfig`, and live searchable
+>   model discovery in the browser wizard.
+> - **Two-stage quality workflow:** Instead of paying top-tier prices for every
+>   paragraph of a whole book, v3 supports translating bulk prose with a fast
+>   tier (e.g., `deepseek-v4-flash` / `deepseek-flash` — especially during the
+>   UTC `16:30–00:30` off-peak window at **-50%** / **-75%** — or
+>   `gemini-2.5-flash`), pre-seeding consistency with a 1-call **Book Bible**
+>   (`bookforge bible` / `--auto-bible`), and auditing the finished book with a
+>   stronger model via `bookforge editorial-review` (e.g. `claude-sonnet-4-5` or
+>   `gemini-2.5-pro`).
+> - **Reasoning controls:** Explicit `--reasoning auto|off|on|low|medium|high`
+>   (and literary `v3` / `batch_v5` prompts) are wired end-to-end across CLI,
+>   estimates, and the dashboard.
+
 Operational guidance from measured runs on this repo's own tooling, not from
 vendor claims or public leaderboards.
 
@@ -148,9 +172,12 @@ Luna's failures were output-cap truncation; Flash's were
 (211 blocks, zero failures), which is the proof the planner is mis-sizing rather
 than the model being weak.
 
-**Until token counting is script-aware, set batch sizes explicitly for CJK
-sources.** `bookforge estimate` also under-reports these languages badly — it
-predicted 446 input tokens for a book that consumed 37,362.
+**Historical note:** At the time of that 2026-07 run, token counting was
+whitespace- and Latin-shaped (`estimate` predicted 446 input tokens for a book
+that consumed 37,362). BookForge has since shipped script-aware token
+estimation (`bookforge_core::token_estimate`) and `bookforge plan` sizing; for
+very dense CJK sources you can still inspect `bookforge plan` before running
+and override `--batch-target-tokens` / `--batch-max-items` if needed.
 
 **Quality on Chinese, on 22 identical passages (18,865 source characters):**
 

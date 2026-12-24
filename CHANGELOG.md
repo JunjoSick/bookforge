@@ -4,48 +4,82 @@
 
 ### Compatibility & Storage Notes
 
-- **SQLite migrations 13–14:** Adds `pending_publications` for crash-safe export
-  publication recovery and expands `translation_attempts` plus
-  `translation_attempt_segments` for per-wire-send request accounting.
+- **SQLite migrations 13–16:**
+  - Migration 13 adds `pending_publications` for crash-safe export publication
+    recovery.
+  - Migration 14 expands `translation_attempts` and adds
+    `translation_attempt_segments` for per-wire-send request accounting.
+  - Migration 15 adds `editorial_review_suggestions` to store Pass 1 whole-book
+    consistency sheets and Pass 2 marker-safe editorial redlines.
+  - Migration 16 adds `translation_revisions` to preserve pre-correction block
+    snapshots for 1-click Undo/Revert in the browser Review Studio and CLI
+    `bookforge correct --revert` / `--revert-original`.
 - **Job & cache isolation:** New jobs record build identity and refuse unsafe
   cross-version rebuilds until compatibility is verified (`resume --check`).
   `CacheIdentity` v3 includes hashed primary/fallback endpoints so switching
   servers never silently reuses translations from a different endpoint.
-
-### Current Priorities (Now / Next / Later)
-
-- **Now:** Durable crash recovery, wire-attempt accounting, whole-job budgets,
-  aligned CLI/browser estimates, dashboard export/review reliability, EPUB
-  fidelity & language metadata, and responsive/keyboard browser access.
-- **Next:** Hosted Windows/macOS/MSRV 1.89 verification, fresh RustSec audit,
-  and supervised real-book editorial evaluation on two reference books.
-- **Later:** Further workflow-policy consolidation across CLI/serve entry points
-  and post-ledger query/scheduler tuning guided by real measurements.
+  Literary translation prompts moved to `v3` / `batch_v5` (and `"auto"`
+  source-language Knowledge Base lookups now load Book Bible entries cleanly).
 
 ### Highlights since v3.0.0
 
-- **Durability & path safety:** Preflight reserves outputs, sidecars, and event
-  logs before registration, prevents source/snapshot overwrites, serializes
-  concurrent manual edits, and adds a 3-phase durable publication journal with
-  idempotent crash recovery.
-- **Accounting & whole-job budgets:** Every wire send (including retries, 429s,
-  fallbacks, timeouts, cancellations, QA, and double-check) is recorded once in
-  the attempt ledger without double-counting batches or charging cache hits.
-  Added persistent `--max-job-requests`, `--max-job-tokens`, and
-  `--max-job-cost-usd` ceilings enforced across concurrency and resume.
-- **Estimates & dashboard workflow:** CLI `estimate` and `/api/estimate` quote
-  rendered prompts with profile, context, glossary/style/entity, and review
-  settings, preserve unknown pricing as unavailable, cancel superseded browser
-  quotes, add authenticated `GET /api/jobs/{id}/epub` downloads, handle fast
-  exit-3 launches cleanly, preserve review drafts across flagging/navigation,
-  invalidate validation by output SHA-256 digest, and offer direct browser
-  retry/resume controls.
-- **EPUB fidelity & CI/maintenance:** Bilingual modes avoid duplicate IDs,
-  broken fragment links, and invalid nav paragraphs; significant spaces, inline
-  code, and `translate="no"` are preserved; Chinese variants map to
-  `zh-Hans`/`zh-Hant`; `bookforge --version` and the dashboard display the live
-  package version and git revision; `scripts/verify.sh` checks every shell
-  script individually and runs Python, Node, Rust, and browser tests.
+- **Direct native Anthropic & Google Gemini providers (#207):** Added a shared
+  `WireDialect` abstraction (`OpenAiCompatible`, `Anthropic`, `Gemini`) inside
+  `OpenAiCompatibleProvider` so Anthropic Messages (`POST /v1/messages`,
+  `x-api-key`, `anthropic-version: 2023-06-01`, ephemeral system-prompt
+  caching, native extended `thinking` budgets) and Google Gemini
+  (`POST /v1beta/models/{model}:generateContent`, `x-goog-api-key` header,
+  `systemInstruction`, native `responseMimeType`, native `thinkingConfig`)
+  inherit existing HTTP pooling, latency-aware timeouts, `WireAttemptGuard`
+  accounting, retry-after/529 backoff, and cancellation across every CLI and
+  dashboard workflow. Added bundled pricing entries and live model discovery
+  in `POST /api/providers/models`.
+- **Wizard PDF drop-in auto-convert, Bilingual toggle & DeepSeek off-peak window (#207):**
+  - Wizard Step 1 accepts `.epub` and `.pdf` uploads and automatically runs
+    `bookforge-pdf` conversion + `reflow_epub --pdf-cleanup` backed by a
+    SHA-256 content-addressed cache (`<upload_dir>/pdf-cache/`) shared across
+    `POST /api/upload/convert-pdf`, `/api/estimate`, `/api/bible/generate`, and
+    `/api/translate`.
+  - Wizard Step 4 adds an **Output layout** selector (**Translated only**,
+    **Bilingual interleaved**, **Bilingual inline** with CSS style and inline
+    separator) forwarded to `--mode`, `--bilingual-style`, and
+    `--bilingual-separator`.
+  - Added UTC `16:30–00:30` DeepSeek off-peak pricing awareness (`-50%`
+    chat/flash, `-75%` reasoner/pro) in `bookforge-core`, `/api/estimate`, and
+    Wizard Step 4 with an optional cancellable **Schedule for 16:30 UTC**
+    countdown launcher.
+- **Pre-Translation "Book Bible" (#206):** Added a 1-call pre-flight Book Bible
+  engine (`crates/bookforge-llm/src/book_bible.rs`, `prompts/book_bible.v1.md`)
+  feeding EPUB metadata, TOC, deterministically mined proper nouns/terms, and
+  stratified chapter samples to produce entities, glossary terms, and a style &
+  typography sheet before Segment 1. Added `bookforge bible` (`--dry-run`,
+  `--out-dir` TOML export, `--json`), `translate --auto-bible`,
+  `estimate --book-id`, and an interactive editable Wizard Step 4 preview bound
+  by deterministic `book_<sha12>` IDs.
+- **Two-Pass Smart Editorial Reviewer & Review Studio v2 (#204, #205):** Added
+  `bookforge editorial-review` and the browser Review Studio editorial drawer:
+  Pass 1 whole-book consistency scan + Pass 2 parallel chunk redlining with
+  strict marker/placeholder validation, inline word-level LCS diffs with atomic
+  `<m1>`/`<br1/>` marker tokens, selective batch apply (`POST .../apply-batch`
+  by severity or category in one EPUB rebuild), 1-click Undo/Revert backed by
+  Migration 16 (`POST .../segments/{id}/revert` and `correct --revert` /
+  `--revert-original`), Knowledge Base rule promotion
+  (`POST .../promote-rules`), and `--review-language` commentary language lock.
+- **Web Dashboard UI overhaul, Live Model Picker, `ReasoningMode` & Literary Prompts (#202, #203):**
+  - Overhauled dashboard UI, information architecture, accessibility, keyboard
+    navigation, responsive 390–1440px layouts, dark/light theme persistence,
+    and real-server Playwright Chromium E2E test suite.
+  - Added live searchable provider model catalogs (`POST /api/providers/models`),
+    end-to-end `ReasoningMode` (`auto|off|on|low|medium|high`) across CLI,
+    estimates, and dashboard with wire-format hints, QA guards, and upgraded
+    `v3` / `batch_v5` literary translation prompts.
+- **Durability, accounting & EPUB fidelity (#195, #201):** Preflight reserves
+  outputs, sidecars, and event logs before registration; 3-phase crash-safe
+  publication journal; per-wire-send attempt ledger; persistent
+  `--max-job-requests`, `--max-job-tokens`, and `--max-job-cost-usd` ceilings;
+  calibrated estimates with `deepseek-flash` pricing; baseline-aware EPUBCheck
+  validation; bilingual ID/link hygiene; `zh-Hans`/`zh-Hant` language tags;
+  and authenticated `GET /api/jobs/{id}/epub` downloads.
 
 ## v3.0.0 - 2026-10-23
 

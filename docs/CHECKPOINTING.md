@@ -4,7 +4,24 @@ Checkpointing is segment-level and content-addressed by source hash, prompt vers
 
 ## Store
 
-Jobs live in `.bookforge/jobs.sqlite`. The store tracks job metadata, segment records, translated segment text, translated block text, report paths, retry state, glossary/style/entity data, and a JSON run snapshot.
+Jobs live in `.bookforge/jobs.sqlite` (currently at schema migration 16). The
+store tracks:
+
+- job metadata, segment records, translated segment and block text, report
+  paths, retry state, and JSON run snapshots;
+- Knowledge Base tables (`glossary_terms`, `style_sheets`, `entities`) scoped
+  to global, series, or book IDs (including Pre-Translation Book Bible entries);
+- `pending_publications` (Migration 13) for crash-safe 3-phase atomic export
+  publication and recovery;
+- `translation_attempts` and `translation_attempt_segments` (Migration 14) for
+  per-wire-send request accounting and persistent whole-job request/token/USD
+  budget enforcement;
+- `editorial_review_suggestions` (Migration 15) for Pass 1 consistency sheets
+  and Pass 2 marker-validated redlines; and
+- `translation_revisions` (Migration 16) preserving pre-correction block
+  history so manual edits and editorial redlines can be undone cleanly via
+  `bookforge correct --revert`, `--revert-original`, or 1-click Undo in Review
+  Studio.
 
 When a job is created, `translate` snapshots the input EPUB into the job directory and stores a resolved run configuration. `resume` reads that snapshot instead of trusting current CLI defaults, then rebuilds the source IR and verifies that pending segment IDs still exist.
 

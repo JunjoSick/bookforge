@@ -30,19 +30,40 @@ envelope.
   Ebooks corpus; see [docs/corpus.md](docs/corpus.md)
 - Plain, marker-safe, and run-preserving translation contracts
 - Mock provider for deterministic tests
-- OpenAI-compatible provider
-- DeepSeek and OpenRouter presets
+- Native wire protocols for **Anthropic (Claude)** (ephemeral prompt caching +
+  extended thinking) and **Google Gemini** (`generateContent` + `thinkingConfig`
+  + header-only auth), plus **DeepSeek**, **OpenRouter**, and any
+  **OpenAI-compatible** endpoint
 - Ollama and llama.cpp local-model presets
-- Bounded parallel segment translation with `--concurrency`
-- SQLite checkpoint store
+- End-to-end reasoning / thinking control (`--reasoning auto|off|on|low|medium|high`)
+  across CLI, estimates, and browser wizard
+- DeepSeek off-peak UTC (`16:30–00:30`) discount awareness in `/api/estimate`
+  and optional scheduled launch in the browser wizard
+- Pre-translation **Book Bible** (`bookforge bible` and `translate --auto-bible`):
+  one-call extraction of named entities, conceptual glossary, and style &
+  typography rules before Segment 1, with an editable Wizard preview
+- Two-pass **Smart Editorial Reviewer** (`bookforge editorial-review` and Review
+  Studio v2): whole-book consistency sheet, marker-safe redlines with inline
+  word-level diffs, selective batch apply, 1-click Undo/Revert
+  (`correct --revert` / `--revert-original`), Knowledge Base rule promotion,
+  and `--review-language` lock
+- Bounded parallel segment translation with `--concurrency` and `v3`/`batch_v5`
+  literary translation prompts
+- SQLite checkpoint store (migrations 1–16) with wire-attempt accounting,
+  whole-job budgets (`--max-job-requests`, `--max-job-tokens`,
+  `--max-job-cost-usd`), crash-safe publication journal, and segment revision
+  history
 - Cooperative pause, stop, resume, retry, and replacement-worker recovery
 - Live, cache-safe reconfiguration of concurrency, budgets, retries, and QA
 - Status and tail commands for persisted jobs
 - Live monitoring: terminal dashboard (`watch` / `--ui tui`) and a local
   browser dashboard (`serve`) over a shared, replayable run-state layer
-- Browser workflow for non-developers: upload an EPUB, pick languages,
-  choose provider/model, estimate cost, start translation, review, validate,
-  and retry from `http://127.0.0.1:8765`
+- Browser workflow for non-developers: drop an **EPUB or PDF** (PDFs are
+  auto-converted and reflowed via a content-addressed cache), pick languages,
+  browse live searchable provider model catalogs, optionally generate a
+  Book Bible, choose translated-only or bilingual interleaved/inline output,
+  estimate cost, start translation, run Editorial Review with inline diffs and
+  1-click Undo, validate, and retry from `http://127.0.0.1:8765`
 - Local-only secret handling for browser runs: pasted provider keys stay in
   server memory for the session and are never written to disk or placed on the
   command line
@@ -93,6 +114,7 @@ envelope.
 | Generate audiobooks | [Audiobooks](docs/audiobooks.md) |
 | Understand EPUB parsing and rebuilding | [EPUB pipeline](docs/EPUB_PIPELINE.md) |
 | Understand the system design and crate boundaries | [Architecture](docs/ARCHITECTURE.md) |
+| Run local verification, Playwright browser QA, and worktree workflows | [QA workflow](docs/qa-workflow.md) |
 | Measure whether a validator flag is real | [Validator tooling](docs/validator-tooling.md) |
 | Understand why the review loop produces no corrections | [Feedback loop analysis](docs/design-feedback-loop.md) |
 | Contribute code or documentation | [Contributing](CONTRIBUTING.md) |
@@ -165,17 +187,27 @@ open a new one, and try `bookforge` again.
 ### First Translation In The Browser
 
 1. Click **New translation**.
-2. Choose an `.epub` file.
+2. Drop an `.epub` or `.pdf` file (dropped PDFs are converted and reflowed into
+   a clean EPUB automatically when Poppler is installed).
 3. Pick the source language, or leave it blank to auto-detect.
 4. Pick the target language from the list.
-5. Choose a quality tier, or open **Advanced** to choose the provider and model.
-6. If the provider needs an API key, paste it into the password field. The key
+5. Choose a quality tier, or click **Browse & search all models** / open
+   **Advanced** to pick from live model catalogs across DeepSeek, OpenRouter,
+   Anthropic (Claude), Google Gemini, an OpenAI-compatible endpoint, or Mock,
+   and tune reasoning/thinking mode.
+6. Optionally click **Generate Book Bible** on Step 4 to preview, edit, and
+   bind character names, terminology, and typography rules before Segment 1.
+7. Choose **Output layout** (**Translated only**, **Bilingual interleaved**, or
+   **Bilingual inline**).
+8. If the provider needs an API key, paste it into the password field. The key
    is remembered only while this `bookforge serve` process is running.
-7. Review the estimate and click **Start translation**.
-8. Watch progress in the **Progress** screen.
-9. When it finishes, use **Review** to compare source and translation, and
-   **Validation** to check the output EPUB.
-10. If segments fail or need review, use **Retry failed / needs-review**.
+9. Review the estimate (including DeepSeek off-peak UTC `16:30–00:30` pricing
+   and optional scheduled launch) and click **Start translation**.
+10. Watch progress in the **Progress** screen.
+11. When it finishes, open **Review** to inspect source and translation, run
+    the **Editorial Reviewer** (inline word diffs, selective batch apply,
+    1-click Undo, and Knowledge Base rule promotion), and check **Validation**.
+12. If segments fail or need review, use **Retry failed / needs-review**.
 
 Outputs, uploads, checkpoints, review data, and validation reports are stored
 locally under `.bookforge/` in the folder where you started BookForge (if that
@@ -188,23 +220,31 @@ To stop the web app, return to the terminal running `bookforge` and press
 
 ### API Key Setup
 
-BookForge can use several providers:
+BookForge supports direct and OpenAI-compatible providers:
 
-- **DeepSeek**: use a DeepSeek API key. In the browser dashboard, choose the
-  DeepSeek provider or a DeepSeek-backed quality tier.
-- **OpenRouter**: use an OpenRouter API key. This is useful when you want to
-  choose from many hosted models.
-- **OpenAI-compatible**: use a server or hosted provider that exposes an
-  OpenAI-style `/v1` API. In **Advanced**, enter the base URL and model ID.
-- **Mock**: no API key, no network provider, useful for a dry run.
+- **DeepSeek**: use a DeepSeek API key (`DEEPSEEK_API_KEY`). Supports
+  native thinking toggle and UTC `16:30–00:30` off-peak pricing awareness.
+- **OpenRouter**: use an OpenRouter API key (`OPENROUTER_API_KEY`) to access
+  live searchable catalogs across hundreds of hosted models.
+- **Anthropic (Claude)**: use an Anthropic API key (`ANTHROPIC_API_KEY`) via
+  the native Messages API with ephemeral system-prompt caching and extended
+  thinking controls.
+- **Google Gemini**: use a Gemini API key (`GEMINI_API_KEY`) via the native
+  `generateContent` API (authenticated via `x-goog-api-key` header) with
+  native `thinkingConfig` controls.
+- **OpenAI-compatible**: use any server or hosted provider exposing an
+  OpenAI-style `/v1` API (including local Ollama / llama.cpp). In **Advanced**,
+  enter the HTTPS base URL and model ID.
+- **Mock**: no API key, no network provider, useful for offline dry runs.
 
 For browser-launched runs, pasting a key into the dashboard is the simplest
-path. For terminal use, you can also set environment variables before starting
-BookForge:
+path. For terminal use, set environment variables before starting BookForge:
 
 ```bash
 export DEEPSEEK_API_KEY=...
 export OPENROUTER_API_KEY=...
+export ANTHROPIC_API_KEY=...
+export GEMINI_API_KEY=...
 export OPENAI_API_KEY=...
 ```
 
@@ -355,7 +395,7 @@ cargo run -p bookforge-cli -- doctor \
   --model google/gemini-2.5-flash-lite
 ```
 
-Translate with DeepSeek:
+Translate with DeepSeek (with optional reasoning control):
 
 ```bash
 export DEEPSEEK_API_KEY=...
@@ -365,8 +405,59 @@ cargo run -p bookforge-cli -- translate book.epub \
   --target Italian \
   --provider deepseek \
   --model deepseek-v4-flash \
+  --reasoning off \
   --concurrency 4 \
   --out book.it.epub
+```
+
+Translate directly with Anthropic (Claude) or Google Gemini:
+
+```bash
+export ANTHROPIC_API_KEY=...
+cargo run -p bookforge-cli -- translate book.epub \
+  --target Italian \
+  --provider anthropic \
+  --model claude-sonnet-4-5 \
+  --reasoning low \
+  --out book.it.epub
+
+export GEMINI_API_KEY=...
+cargo run -p bookforge-cli -- translate book.epub \
+  --target Italian \
+  --provider gemini \
+  --model gemini-2.5-flash \
+  --reasoning off \
+  --out book.it.epub
+```
+
+Generate a Pre-Translation Book Bible (or run it automatically before Segment 1):
+
+```bash
+cargo run -p bookforge-cli -- bible book.epub \
+  --target Italian \
+  --provider deepseek \
+  --out-dir ./bible-toml
+
+# Or let translate generate and bind the Book Bible automatically:
+cargo run -p bookforge-cli -- translate book.epub \
+  --target Italian \
+  --provider deepseek \
+  --auto-bible \
+  --out book.it.epub
+```
+
+Run a two-pass post-translation Editorial Review (and revert a segment if needed):
+
+```bash
+cargo run -p bookforge-cli -- editorial-review <job-id> \
+  --provider anthropic \
+  --model claude-sonnet-4-5 \
+  --review-language English \
+  --auto-fix off
+
+# Undo the last manual/editorial edit on a segment (or revert to original):
+cargo run -p bookforge-cli -- correct <job-id> --segment <segment-id> --revert
+cargo run -p bookforge-cli -- correct <job-id> --segment <segment-id> --revert-original
 ```
 
 Use any OpenAI-compatible endpoint:

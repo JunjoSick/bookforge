@@ -21,13 +21,26 @@ Clippy, Rust tests, examples, dashboard Node tests, a strict no-default-feature
 CLI check, and real-server Chromium QA. Separate `fmt`, `clippy`, `test`,
 `features`, and `browser` lanes are available and used by CI.
 
-The browser test builds this checkout's binary, starts it on an OS-assigned
-loopback port, and uses a fresh writable runtime directory. It checks an
-unauthenticated request, bootstrap login, cookie authentication, rendered library,
-translation wizard navigation, and sign-out revocation. It neither uses provider
-credentials nor mocks browser fetch/DOM behavior. Existing Rust lifecycle tests
-cover synthetic-book translation, interruption/resume, and provider failures.
-The existing corpus CI validates representative EPUBs with pinned EPUBCheck.
+The browser test suite (`qa/browser/dashboard.spec.cjs`, 9 Playwright Chromium
+E2E specs, complemented by 28 Node runtime tests in
+`crates/bookforge-cli/tests/dashboard/runtime.test.cjs`) builds this checkout's
+binary, starts it on an OS-assigned loopback port, and uses a fresh writable
+runtime directory. It verifies unauthenticated rejection, single-use bootstrap
+login and `HttpOnly` cookie authentication, sign-out revocation, full upload →
+mock translation → review draft preservation → digest-invalidated validation →
+EPUB download, malformed-JSON draft recovery and browser retry/resume, keyboard
+Tab navigation and zero-overflow responsive layouts across 390/768/1024/1440px,
+searchable model picker and reasoning wire hints, long-book review scroll
+preservation, Knowledge Base CRUD (Glossary/Styles/Entities), Editorial Review
+Studio v2 (consistency sheet, inline word diffs, rule promotion, 1-click apply
+and Undo/Revert), Pre-Translation Book Bible preview and `book_id` binding,
+and Wizard Step 1/4 PDF accept, direct Anthropic/Gemini chips, DeepSeek
+off-peak window banner, and bilingual interleaved output. It uses no live
+provider credentials and never mocks browser server behavior. Existing Rust
+lifecycle tests cover synthetic-book translation, native Anthropic/Gemini wire
+dialects over loopback TCP, PDF cache ingestion, interruption/resume, and
+provider failures. The existing corpus CI validates representative EPUBs with
+pinned EPUBCheck.
 
 ## Worktrees and runtime isolation
 
