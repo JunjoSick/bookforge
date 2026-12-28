@@ -18,7 +18,7 @@ of translation quality.
 
 ## Status
 
-BookForge v3.0.0 is usable for EPUB translation, PDF-to-EPUB ingestion, and
+BookForge v3.1.0 is usable for EPUB translation, PDF-to-EPUB ingestion, and
 local browser-based translation runs. Upgrading from v2.x? Read the
 **Breaking-ish changes** in the [changelog](CHANGELOG.md) first: the dashboard
 now authenticates by default and `--ui json` output gained a versioned

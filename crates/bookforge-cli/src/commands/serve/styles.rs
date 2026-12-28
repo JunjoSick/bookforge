@@ -100,6 +100,12 @@ fn validated_style_sheet(
     if content_toml.trim().is_empty() {
         return Err("style sheet content is required".to_string());
     }
+    if content_toml.len() > crate::commands::style::MAX_STYLE_TOML_BYTES {
+        return Err(format!(
+            "style sheet exceeds the {}-byte size limit",
+            crate::commands::style::MAX_STYLE_TOML_BYTES
+        ));
+    }
     let parsed = crate::commands::style::parse_style_toml(content_toml)
         .map_err(|error| format!("invalid style sheet: {error:#}"))?;
     if parsed.target_language != target_language.trim() {

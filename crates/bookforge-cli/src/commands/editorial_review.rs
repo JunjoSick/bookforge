@@ -86,6 +86,11 @@ pub struct EditorialReviewArgs {
     #[arg(long, value_enum, default_value_t = AutoFixMode::Off)]
     pub auto_fix: AutoFixMode,
 
+    /// Apply previously saved editorial redlines from SQLite without calling
+    /// the reviewer LLM (`high` or `all`) and rebuild the output EPUB.
+    #[arg(long, value_enum)]
+    pub apply_saved: Option<AutoFixMode>,
+
     /// Skip the Pass 1 whole-book consistency scan and run only per-chunk auditing.
     #[arg(long, default_value_t = false)]
     pub no_consistency_pass: bool,
@@ -149,6 +154,9 @@ pub(crate) struct EditorialReviewRunOutcome {
 
 pub async fn run(args: EditorialReviewArgs, cancel_token: CancellationToken) -> Result<()> {
     let store_path = std::path::PathBuf::from(".bookforge/jobs.sqlite");
+    if let Some(mode) = args.apply_saved {
+        return run_apply_saved(&store_path, &args.job_id, mode, args.json).await;
+    }
     let request = EditorialReviewRequest {
         job_id: args.job_id,
         provider: args.provider,
@@ -218,6 +226,92 @@ pub async fn run(args: EditorialReviewArgs, cancel_token: CancellationToken) -> 
         "Tokens: {} in ({} cached), {} out · Est. cost: {}",
         outcome.input_tokens, outcome.input_cached_tokens, outcome.output_tokens, cost_text
     );
+    Ok(())
+}
+
+async fn run_apply_saved(
+    store_path: &Path,
+    job_id: &str,
+    mode: AutoFixMode,
+    json_output: bool,
+) -> Result<()> {
+    if mode == AutoFixMode::Off {
+        bail!("--apply-saved requires 'high' or 'all'");
+    }
+    let store_path_owned = store_path.to_path_buf();
+    let job_id_owned = job_id.to_string();
+    let result = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = JobStore::open(&store_path_owned)?;
+        let stored = store.segment_qa_findings(&job_id_owned)?;
+        let mut seen_blocks: HashSet<(String, String)> = HashSet::new();
+        let mut edits = Vec::new();
+        for finding in stored {
+            if !finding.kind.starts_with("editorial_") {
+                continue;
+            }
+            if mode == AutoFixMode::High && finding.severity != "error" {
+                continue;
+            }
+            let (Some(block_id), Some(suggested)) =
+                (finding.block_id, finding.suggested_translation)
+            else {
+                continue;
+            };
+            if seen_blocks.insert((finding.segment_id.clone(), block_id.clone())) {
+                edits.push(EditorialBlockEdit {
+                    segment_id: finding.segment_id,
+                    block_id,
+                    text: suggested,
+                    finding_id: Some(finding.id),
+                });
+            }
+        }
+        if edits.is_empty() {
+            let remaining = store
+                .segment_qa_findings(&job_id_owned)?
+                .into_iter()
+                .filter(|f| f.kind.starts_with("editorial_"))
+                .count();
+            return Ok((0usize, 0usize, false, remaining));
+        }
+        let batch = correct_job_blocks_batch(&store, &job_id_owned, &edits)?;
+        let remaining = store
+            .segment_qa_findings(&job_id_owned)?
+            .into_iter()
+            .filter(|f| f.kind.starts_with("editorial_"))
+            .count();
+        Ok((
+            batch.applied_blocks,
+            batch.updated_segments,
+            batch.published,
+            remaining,
+        ))
+    })
+    .await??;
+
+    let (applied_blocks, updated_segments, published, remaining_findings) = result;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "job_id": job_id,
+                "applied_blocks": applied_blocks,
+                "updated_segments": updated_segments,
+                "published": published,
+                "remaining_findings_count": remaining_findings,
+            }))?
+        );
+        return Ok(());
+    }
+    if applied_blocks == 0 {
+        println!(
+            "No matching saved editorial redlines to apply for {job_id} ({remaining_findings} finding(s) remaining)."
+        );
+    } else {
+        println!(
+            "Applied {applied_blocks} saved editorial redline(s) across {updated_segments} segment(s) for {job_id} (published: {published}, {remaining_findings} finding(s) remaining)."
+        );
+    }
     Ok(())
 }
 

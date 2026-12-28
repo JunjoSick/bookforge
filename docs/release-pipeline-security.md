@@ -87,7 +87,7 @@ too early must be retried after the checks complete. Repository settings must
 also require the CI/security checks before merging to the release branch, since
 the workflow can verify success but cannot enforce branch protection itself.
 
-### Code-scanning triage (2026-10-23)
+### Code-scanning triage (2026-10-23 & 2026-12-28)
 
 Pull-request checks fail only on *new* CodeQL alerts, so 15 high and critical
 alerts opened between 2026-08-31 and 2026-09-14 were never surfaced. All were
@@ -100,6 +100,7 @@ reviewed before v3.0.0:
 | #72, #74, #76 (high) | `rust/cleartext-logging` printing `api_key_env` | False positive: the *name* of the environment variable is printed, never its value. |
 | #75 (high) | `rust/cleartext-logging` in `entity list` | False positive: entity records hold names and notes, not credentials. |
 | #81 (high) | `rust/cleartext-logging` at the OCR request send | False positive: the key travels in the request's `Authorization` header to the configured OCR endpoint; nothing is logged. |
+| #128 (critical, 2026-12-28) | `rust/unsafe-deserialization` in `style::parse_style_toml` via `/api/styles` | Hardened in v3.1.0: `parse_style_toml` and `validated_style_sheet` enforce a 256 KiB payload cap, `#[serde(deny_unknown_fields)]` on every style TOML struct, and explicit upper bounds on list fields (`translate_terms`, `preserve_punctuation`). Plain typed TOML deserialization carries no trait objects or polymorphic code execution. |
 
 The release gate blocks on open high and critical alerts, so false positives
 are dismissed in GitHub with the reason above rather than left open.
@@ -131,19 +132,11 @@ and the official action release pages for [checkout](https://github.com/actions/
 
 ## Dashboard authentication residuals
 
-**Status:** deliberately deferred, owner decision 2026-07-21. **Update
-2026-08-26 (release-candidate only):** the primary intended mitigation is
-implemented on the **unreleased** remediation branch (audit wave 1, H-5) — the
-dashboard mints a random session token at startup, includes it only in the
-printed bootstrap URL, and requires it on every route outside that page;
-`--no-auth` restores unauthenticated serving explicitly. It merged in #112 and
-ships in v3.0.0; v2.6.1 and earlier do not have it. The analysis below is preserved as
-written when the risk was accepted; concurrent-launch caps also landed on the
-candidate branch, while cookie exchange and spend limits remain open ideas.
-
-The remaining accepted risks are deliberately narrower: the token is not
-exchanged for an `HttpOnly; SameSite=Strict` cookie, remembered-provider-key
-spend limits are not a separate quota, and `--no-auth` provides no local API
-authentication by design. Revisit these controls before exposing the server
-outside loopback, using it on a multi-user machine, or allowing unattended
-provider spend with meaningful cost.
+**Status (updated for v3.1.0):** Both the single-use bootstrap token exchange
+into an `HttpOnly; SameSite=Strict` `bookforge_session` cookie (never exposed
+to browser JS, HTML, or JSON; bounded 5-minute TTL and failed-exchange cap)
+and persistent whole-job request/token/USD spend limits (`--max-job-requests`,
+`--max-job-tokens`, `--max-job-cost-usd`) have now shipped. `--bind` still
+enforces loopback-only addresses and `--no-auth` remains an explicit opt-out
+for console-less environments; do not expose the dashboard port directly
+outside loopback or without auth enabled on multi-user machines.

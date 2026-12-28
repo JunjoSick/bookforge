@@ -2475,6 +2475,7 @@ pub fn model_ships_with_thinking(model: &str) -> bool {
         || name.starts_with("gpt-6")
         || name.starts_with("gemini-2.5-pro")
         || name.starts_with("gemini-3.1-pro")
+        || name.starts_with("gemini-4-")
 }
 
 /// Whether a full (possibly gateway-prefixed) model ID names a dedicated
