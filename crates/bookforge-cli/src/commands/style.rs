@@ -89,7 +89,14 @@ struct ShowArgs {
     series_id: Option<String>,
 }
 
+/// Maximum style sheet TOML size accepted from disk or the local dashboard
+/// before deserialization (defense-in-depth against unbounded CWE-502 parsing).
+pub(crate) const MAX_STYLE_TOML_BYTES: usize = 256 * 1024;
+const MAX_DO_NOT_TRANSLATE_TERMS: usize = 500;
+const MAX_PRESERVE_PUNCTUATION_ENTRIES: usize = 200;
+
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct StyleToml {
     meta: StyleTomlMeta,
     #[serde(default)]
@@ -103,6 +110,7 @@ struct StyleToml {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct StyleTomlMeta {
     schema_version: u32,
     target_language: String,
@@ -110,6 +118,7 @@ struct StyleTomlMeta {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct StyleTomlScope {
     kind: GlossaryScopeKind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +126,7 @@ struct StyleTomlScope {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct FreeText {
     #[serde(default)]
     instructions: Option<String>,
@@ -134,6 +144,14 @@ pub async fn run(args: StyleArgs) -> Result<()> {
 }
 
 pub(crate) fn read_style_file(path: &PathBuf) -> Result<StyleSheet> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("failed to stat style sheet {}", path.display()))?;
+    if meta.len() > MAX_STYLE_TOML_BYTES as u64 {
+        anyhow::bail!(
+            "style sheet {} exceeds the {MAX_STYLE_TOML_BYTES}-byte size limit",
+            path.display()
+        );
+    }
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read style sheet {}", path.display()))?;
     parse_style_toml(&raw)
@@ -141,6 +159,9 @@ pub(crate) fn read_style_file(path: &PathBuf) -> Result<StyleSheet> {
 }
 
 pub(crate) fn parse_style_toml(raw: &str) -> Result<StyleSheet> {
+    if raw.len() > MAX_STYLE_TOML_BYTES {
+        anyhow::bail!("style sheet exceeds the {MAX_STYLE_TOML_BYTES}-byte size limit");
+    }
     let parsed: StyleToml = toml::from_str(raw)?;
     if parsed.meta.schema_version != 1 {
         anyhow::bail!(
@@ -149,6 +170,16 @@ pub(crate) fn parse_style_toml(raw: &str) -> Result<StyleSheet> {
         );
     }
     validate_scope(parsed.meta.scope.kind, parsed.meta.scope.id.as_deref())?;
+    if parsed.do_not.translate_terms.len() > MAX_DO_NOT_TRANSLATE_TERMS {
+        anyhow::bail!(
+            "style sheet do_not.translate_terms exceeds {MAX_DO_NOT_TRANSLATE_TERMS} entries"
+        );
+    }
+    if parsed.do_not.preserve_punctuation.len() > MAX_PRESERVE_PUNCTUATION_ENTRIES {
+        anyhow::bail!(
+            "style sheet do_not.preserve_punctuation exceeds {MAX_PRESERVE_PUNCTUATION_ENTRIES} entries"
+        );
+    }
     let free_text_instructions = parsed.free_text.and_then(|f| f.instructions);
     Ok(StyleSheet {
         scope_kind: parsed.meta.scope.kind,
@@ -282,4 +313,39 @@ fn show_style(store: &JobStore, args: ShowArgs) -> Result<()> {
         print!("{block}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_style_toml_rejects_oversized_and_unknown_fields() {
+        let valid = r#"
+[meta]
+schema_version = 1
+target_language = "Italian"
+
+[meta.scope]
+kind = "global"
+
+[register]
+narration = "Literary prose"
+"#;
+        let parsed = parse_style_toml(valid).expect("valid style sheet parses");
+        assert_eq!(parsed.target_language, "Italian");
+
+        let unknown_field = format!("{valid}\nunexpected_key = true\n");
+        assert!(
+            parse_style_toml(&unknown_field).is_err(),
+            "unknown TOML keys must be rejected"
+        );
+
+        let oversized = format!(
+            "{valid}\n[free_text]\ninstructions = \"{}\"\n",
+            "x".repeat(MAX_STYLE_TOML_BYTES + 16)
+        );
+        let err = parse_style_toml(&oversized).expect_err("oversized TOML must fail");
+        assert!(err.to_string().contains("size limit"), "{err}");
+    }
 }

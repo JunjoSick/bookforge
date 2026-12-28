@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## v3.1.0 - 2026-12-28
+
+A major feature release on top of v3.0.0 delivering the overhauled web
+dashboard, native Anthropic & Google Gemini providers, the Pre-Translation
+Book Bible, Two-Pass Smart Editorial Reviewer & Review Studio v2, end-to-end
+reasoning controls, Wizard PDF auto-convert & bilingual layout controls,
+DeepSeek off-peak window awareness, durable export publication, and
+per-wire-send accounting.
+
 ### Compatibility & Storage Notes
 
 - **SQLite migrations 13–16:**
@@ -57,7 +66,8 @@
   `estimate --book-id`, and an interactive editable Wizard Step 4 preview bound
   by deterministic `book_<sha12>` IDs.
 - **Two-Pass Smart Editorial Reviewer & Review Studio v2 (#204, #205):** Added
-  `bookforge editorial-review` and the browser Review Studio editorial drawer:
+  `bookforge editorial-review` (including `--apply-saved high|all` for offline
+  batch application of saved redlines) and the browser Review Studio editorial drawer:
   Pass 1 whole-book consistency scan + Pass 2 parallel chunk redlining with
   strict marker/placeholder validation, inline word-level LCS diffs with atomic
   `<m1>`/`<br1/>` marker tokens, selective batch apply (`POST .../apply-batch`

@@ -22,6 +22,7 @@ use crate::glossary::GlossaryScopeKind;
 /// outside this enum (`passato_remoto` etc.) without us pre-enumerating
 /// every target-language idiom.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegisterFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub narration: Option<String>,
@@ -34,6 +35,7 @@ pub struct RegisterFields {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VoiceFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub narrator_register: Option<String>,
@@ -46,6 +48,7 @@ pub struct VoiceFields {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DoNotFields {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub translate_terms: Vec<String>,

@@ -604,6 +604,9 @@ Key flags:
 - `--auto-fix off|high|all`: `off` (default) saves every redline for 1-click
   inspection in the browser Review Studio; `high` or `all` automatically
   applies validated suggestions and rebuilds the EPUB in a single pass.
+- `--apply-saved high|all`: apply previously saved editorial redlines from
+  SQLite directly from the CLI without re-running the reviewer LLM, creating
+  Migration 16 undo snapshots and rebuilding the EPUB in one pass.
 - `--review-language <LANG>`: locks all editorial commentary (`summary`,
   `guidance`, finding explanations) to one language (default `English`; pass
   `target` to match the book's target language).
